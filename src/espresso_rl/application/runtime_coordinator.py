@@ -162,6 +162,9 @@ class AutoTuningRuntimeCoordinator:
             return None
         return event
 
+    def latest_machine_state(self, install_id: str, machine_id: str) -> MachineStateEvent | None:
+        return self._latest_machine_states.get((install_id, machine_id.casefold()))
+
     def latest_machine_state_for_optimizer_settings(
         self,
         settings: OptimizerSettingsEvent,

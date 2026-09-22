@@ -25,7 +25,7 @@ from espresso_rl.domain.events import (
     PreferenceFeedbackEvent,
 )
 from espresso_rl.domain.community import PairwiseShotComparison
-from espresso_rl.domain.models import Recipe, Recommendation, ShotRecord, ShotType
+from espresso_rl.domain.models import Recipe, Recommendation, RecommendationMode, ShotRecord, ShotType
 from espresso_rl.ports.repositories import ShotRepository
 
 
@@ -51,6 +51,8 @@ class CPBOLocalOptimizationStatus:
     trust_region_success_count: int
     trust_region_failure_count: int
     last_transition_action: TrustRegionAction | None
+    stopped_by_user: bool = False
+    best_shot_id: str | None = None
 
 
 class CPBORuntimeBridge:
@@ -121,12 +123,12 @@ class CPBORuntimeBridge:
                     True,
                     "existing_preference_feedback_pending",
                 )
-            if state.trust_region_state.locally_converged:
+            if state.stopped_by_user or state.trust_region_state.locally_converged:
                 return CPBOShotOutcome(
                     run.run_id,
                     None,
                     False,
-                    "local_optimization_converged",
+                    "optimization_stopped_by_user" if state.stopped_by_user else "local_optimization_converged",
                 )
             if state.previous_valid_shot_id is None:
                 return CPBOShotOutcome(
@@ -192,13 +194,13 @@ class CPBORuntimeBridge:
         has_valid_baseline = state_before.previous_valid_shot_id is not None
         if (
             has_valid_baseline
-            and state_before.trust_region_state.locally_converged
+            and (state_before.stopped_by_user or state_before.trust_region_state.locally_converged)
         ):
             return CPBOShotOutcome(
                 run_id,
                 None,
                 False,
-                "local_optimization_converged",
+                "optimization_stopped_by_user" if state_before.stopped_by_user else "local_optimization_converged",
             )
         if has_valid_baseline and state_before.pending_shot_id is not None:
             return CPBOShotOutcome(
@@ -290,6 +292,8 @@ class CPBORuntimeBridge:
             raise ValueError("preference comparison_mode does not match the optimization run")
         if event.taste_goal.fingerprint != run.context.taste_goal.fingerprint:
             raise ValueError("preference taste goal does not match the optimization run")
+        if self._optimizer.get_state(run.run_id).stopped_by_user:
+            raise ValueError("optimization was stopped; this comparison is no longer pending")
         if event.abstained:
             updated_state = self._optimizer.record_abstention(
                 event.optimization_run_id, event.new_shot_id, event.anchor_shot_id,
@@ -330,7 +334,7 @@ class CPBORuntimeBridge:
                     taste_goal=run.context.taste_goal,
                 )
             )
-        if updated_state.trust_region_state.locally_converged:
+        if updated_state.stopped_by_user or updated_state.trust_region_state.locally_converged:
             return None
         if updated_state.pending_shot_id is not None:
             return None
@@ -371,12 +375,12 @@ class CPBORuntimeBridge:
             current_recipe = _known_recipe(current_shot)
             if current_recipe is None:
                 raise ValueError("canonical current shot no longer has complete recipe controls")
-            if state.trust_region_state.locally_converged:
+            if state.stopped_by_user or state.trust_region_state.locally_converged:
                 return CPBOShotOutcome(
                     preference_shot.optimization_run_id,
                     None,
                     False,
-                    "local_optimization_converged",
+                    "optimization_stopped_by_user" if state.stopped_by_user else "local_optimization_converged",
                 )
             suggestion = self._optimizer.suggest_next(
                 preference_shot.optimization_run_id
@@ -428,12 +432,12 @@ class CPBORuntimeBridge:
         current_recipe = _known_recipe(current_shot)
         if current_recipe is None:
             raise ValueError("canonical current shot no longer has complete recipe controls")
-        if state.trust_region_state.locally_converged:
+        if state.stopped_by_user or state.trust_region_state.locally_converged:
             return CPBOShotOutcome(
                 preference_shot.optimization_run_id,
                 None,
                 False,
-                "local_optimization_converged",
+                "optimization_stopped_by_user" if state.stopped_by_user else "local_optimization_converged",
             )
         suggestion = self._optimizer.suggest_next(preference_shot.optimization_run_id)
         recommendation = self._machine_recommendation(
@@ -469,13 +473,13 @@ class CPBORuntimeBridge:
         event: OptimizerControlEvent,
         current_machine_state: MachineStateEvent | None = None,
     ) -> CPBOShotOutcome:
-        if event.action.value != "resume_local_exploration":
-            raise ValueError("unsupported optimizer control action")
         run = self._optimizer.get_run(event.optimization_run_id)
         if run.context.install_id != event.install_id:
             raise ValueError("optimizer control install_id does not own the CPBO run")
         if not _same_machine_id(run.context.machine_id, event.machine_id):
             raise ValueError("optimizer control machine_id does not own the CPBO run")
+        if event.action.value == "stop_and_restore_best":
+            return self._stop_and_restore_best(event, current_machine_state)
         self.resume_local_exploration(
             run.run_id,
             control_event_id=event.request_id,
@@ -509,6 +513,66 @@ class CPBORuntimeBridge:
     ) -> CPBOLocalOptimizationStatus:
         return self._status_from_state(run_id, self._optimizer.get_state(run_id))
 
+    def _stop_and_restore_best(
+        self, event: OptimizerControlEvent, current: MachineStateEvent | None,
+    ) -> CPBOShotOutcome:
+        best = self._optimizer.get_best_shot(event.optimization_run_id)
+        shot = self._shots.get(best.shot_id)
+        if (shot is None or shot.exclude_from_local_optimization
+                or _physical_status(shot) != PhysicalShotStatus.VALID):
+            raise ValueError("canonical best shot is missing, excluded or invalid")
+        if current is None:
+            raise RuntimeError("waiting for current machine context before restoring best shot")
+        if not _machine_state_matches_shot(current, shot):
+            raise ValueError("best shot does not match the current machine context")
+        if current.state.value not in {"idle", "standby", "wake"}:
+            raise ValueError("finish the active process before restoring best shot")
+        recipe = _known_recipe(shot)
+        active = current.current_recipe()
+        if recipe is None or active is None:
+            raise ValueError("best or current recipe controls are incomplete")
+        if (shot.install_id != event.install_id or not _same_machine_id(shot.machine_id, event.machine_id)
+                or recipe.grinder_step_direction != active.grinder_step_direction
+                or shot.grinder_calibration_mode != current.grinder_calibration_mode
+                or shot.absolute_reference_step != current.absolute_reference_step
+                or not math.isclose(recipe.microns_per_step, active.microns_per_step)):
+            raise ValueError("best shot owner or grinder calibration no longer matches")
+        run = self._optimizer.get_run(event.optimization_run_id)
+        run.recipe_space.validate_recipe(recipe.relative_grind_steps_from_reference,
+                                        recipe.dose_g, recipe.target_yield_g)
+        delta = recipe.relative_grind_steps_from_reference - active.relative_grind_steps_from_reference
+        absolute_reference = current.absolute_reference_step
+        current_absolute = current.current_absolute_step
+        if current_absolute is None and absolute_reference is not None:
+            current_absolute = absolute_reference + active.relative_grind_steps_from_reference
+        recommendation = Recommendation(
+            recommendation_id=event.request_id, created_at=event.timestamp, updated_at=event.timestamp,
+            expires_at=None, install_id=event.install_id, machine_id=event.machine_id,
+            bean_context_id=shot.bean_context_id, grinder_context_id=shot.grinder_context_id,
+            profile_id=shot.profile_id, raw_profile_hash=shot.raw_profile_hash if not shot.profile_id else None,
+            grind_delta_steps_from_current=delta,
+            grind_delta_um_from_current=delta * active.microns_per_step * active.grinder_direction_sign,
+            projected_relative_step_from_reference=recipe.relative_grind_steps_from_reference,
+            projected_relative_grind_um_from_reference=(recipe.relative_grind_steps_from_reference *
+                                                       active.microns_per_step * active.grinder_direction_sign),
+            next_dose_g=recipe.dose_g, target_yield_g=recipe.target_yield_g,
+            target_ratio=recipe.target_yield_g / recipe.dose_g,
+            mode=RecommendationMode.RESTORE_BEST, confidence=1.0,
+            reason="Restore the best recorded shot at the user's request; optimization is stopped.",
+            source_shot_id=shot.shot_id, optimization_run_id=run.run_id,
+            comparison_anchor_shot_id=shot.shot_id, comparison_mode=run.comparison_mode.value,
+            preference_feedback_required=False, taste_goal=shot.taste_goal,
+            grinder_calibration_mode=current.grinder_calibration_mode,
+            grinder_step_direction=active.grinder_step_direction,
+            grinder_adjustment_mode=active.grinder_adjustment_mode,
+            grinder_reference_label=current.grinder_reference_label,
+            current_absolute_step=current_absolute, absolute_reference_step=absolute_reference,
+            projected_absolute_step=None if current_absolute is None else current_absolute + delta,
+        )
+        self._optimizer.stop_and_restore_best(run.run_id, event.request_id)
+        self._recommendation_sink(recommendation)
+        return CPBOShotOutcome(run.run_id, recommendation, False)
+
     def local_optimization_status_for_shot(
         self,
         shot: ShotRecord,
@@ -530,6 +594,8 @@ class CPBORuntimeBridge:
         transitions = state.trust_region_state.transitions
         return CPBOLocalOptimizationStatus(
             optimization_run_id=run_id,
+            stopped_by_user=state.stopped_by_user,
+            best_shot_id=state.incumbent_shot_id,
             locally_converged=state.trust_region_state.locally_converged,
             trust_region_length=state.trust_region_state.length,
             trust_region_success_count=state.trust_region_state.success_count,

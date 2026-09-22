@@ -120,6 +120,7 @@ class PreferentialOptimizationRepository(Protocol):
         state: OptimizerState,
         *,
         expected_updated_at: int,
+        invalidate_pending_suggestion: bool = False,
     ) -> None:
         ...
 

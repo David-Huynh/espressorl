@@ -299,6 +299,9 @@ def state_to_json(state: OptimizerState) -> str:
             "pending_anchor_shot_id": state.pending_anchor_shot_id,
             "pending_shot_id": state.pending_shot_id,
             "pending_suggestion_json": state.pending_suggestion_json,
+            "stopped_by_user": state.stopped_by_user,
+            "stop_request_id": state.stop_request_id,
+            "resume_request_id": state.resume_request_id,
             "updated_at": state.updated_at,
         }
     )
@@ -322,7 +325,7 @@ def state_from_json(value: Any) -> OptimizerState:
         "pending_suggestion_json",
         "updated_at",
     }
-    _require_keys(row, expected, "optimizer state")
+    _require_keys_allowing_optional(row, expected, {"stopped_by_user", "stop_request_id", "resume_request_id"}, "optimizer state")
     trust = row["trust_region_state"]
     if not isinstance(trust, Mapping):
         raise ValueError("trust_region_state must be an object")
@@ -363,6 +366,9 @@ def state_from_json(value: Any) -> OptimizerState:
         pending_anchor_shot_id=_optional_string(row["pending_anchor_shot_id"]),
         pending_shot_id=_optional_string(row["pending_shot_id"]),
         pending_suggestion_json=_optional_string(row["pending_suggestion_json"]),
+        stopped_by_user=_strict_bool(row.get("stopped_by_user", False), "stopped_by_user"),
+        stop_request_id=row.get("stop_request_id"),
+        resume_request_id=row.get("resume_request_id"),
         updated_at=int(row["updated_at"]),
     )
 

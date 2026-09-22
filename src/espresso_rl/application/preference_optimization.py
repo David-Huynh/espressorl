@@ -174,6 +174,8 @@ class ConsecutivePreferenceOptimizationService:
     def suggest_next(self, run_id: str) -> Suggestion:
         run = self._require_run(run_id)
         state = self._require_state(run_id)
+        if state.stopped_by_user:
+            raise ValueError("optimization was stopped by the user")
         pending = self._repository.get_pending_suggestion(run_id)
         if state.pending_recipe_id is not None:
             if state.pending_shot_id is not None:
@@ -412,6 +414,39 @@ class ConsecutivePreferenceOptimizationService:
         self._repository.record_comparison(comparison, updated_state)
         return updated_state
 
+    def stop_and_restore_best(self, run_id: str, request_id: str) -> OptimizerState:
+        run = self._require_run(run_id)
+        state = self._require_state(run_id)
+        if not run.active:
+            raise ValueError("cannot stop an inactive optimization run")
+        if state.stopped_by_user:
+            if state.stop_request_id != request_id:
+                raise ValueError("optimization was already stopped by another request")
+            return state
+        if state.stop_request_id == request_id:
+            raise ValueError("stop request predates a subsequent resume")
+        best = self.get_best_shot(run_id)
+        recipe = self._repository.get_recipe(best.recipe_id)
+        if recipe is None:
+            raise ValueError("best shot recipe is missing")
+        run.recipe_space.validate_recipe(recipe.grind_size, recipe.dose_g, recipe.target_output_g)
+        updated = replace(
+            state, stopped_by_user=True, stop_request_id=request_id, resume_request_id=None,
+            pending_recipe_id=None, pending_anchor_shot_id=None,
+            pending_shot_id=None, pending_suggestion_json=None, updated_at=self._clock(),
+        )
+        # Stopping discards unfinished work without creating a taste label.
+        self._repository.save_state(updated, expected_updated_at=state.updated_at,
+                                    invalidate_pending_suggestion=True)
+        return updated
+
+    def get_best_shot(self, run_id: str) -> PreferenceShot:
+        state = self._require_state(run_id)
+        best = self._repository.get_shot(state.incumbent_shot_id) if state.incumbent_shot_id else None
+        if best is None or best.optimization_run_id != run_id or best.status != PhysicalShotStatus.VALID:
+            raise ValueError("no valid best shot is available")
+        return best
+
     def resume_local_exploration(
         self,
         run_id: str,
@@ -422,6 +457,15 @@ class ConsecutivePreferenceOptimizationService:
         state = self._require_state(run_id)
         if not run.active:
             raise ValueError("cannot resume an inactive CPBO run")
+        if state.stopped_by_user:
+            resumed = replace(state, stopped_by_user=False, resume_request_id=control_event_id, updated_at=self._clock())
+            self._repository.save_state(resumed, expected_updated_at=state.updated_at)
+            state = resumed
+            if not state.trust_region_state.locally_converged:
+                return state
+        if (control_event_id is not None and state.resume_request_id == control_event_id
+                and not state.trust_region_state.locally_converged):
+            return state
         if run.comparison_mode != ComparisonMode.BEST_INCUMBENT:
             raise ValueError("only best-incumbent CPBO has local exploration to resume")
         if not state.trust_region_state.locally_converged:

@@ -41,6 +41,7 @@ def _optional_pump_target_mode_vector(value: np.ndarray | list[int] | None) -> n
 
 
 class RecommendationMode(str, Enum):
+    RESTORE_BEST = "restore_best"
     CPBO_GLOBAL_PREVIOUS = "cpbo_global_previous"
     CPBO_BEST_INCUMBENT = "cpbo_best_incumbent"
 

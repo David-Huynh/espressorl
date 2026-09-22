@@ -53,6 +53,7 @@ class TrustRegionAction(str, Enum):
 
 class OptimizerControlAction(str, Enum):
     RESUME_LOCAL_EXPLORATION = "resume_local_exploration"
+    STOP_AND_RESTORE_BEST = "stop_and_restore_best"
 
 
 class CPBOProfile(str, Enum):
@@ -897,11 +898,22 @@ class OptimizerState:
     pending_anchor_shot_id: str | None = None
     pending_shot_id: str | None = None
     pending_suggestion_json: str | None = None
+    stopped_by_user: bool = False
+    stop_request_id: str | None = None
+    resume_request_id: str | None = None
     updated_at: int = field(default_factory=lambda: int(time.time()))
 
     def __post_init__(self) -> None:
         if not self.optimization_run_id.strip():
             raise ValueError("optimizer state requires optimization_run_id")
+        if not isinstance(self.stopped_by_user, bool):
+            raise ValueError("stopped_by_user must be boolean")
+        for name in ("stop_request_id", "resume_request_id"):
+            value = getattr(self, name)
+            if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 256):
+                raise ValueError(f"{name} is invalid")
+        if self.stopped_by_user and not self.stop_request_id:
+            raise ValueError("stopped optimization requires a request id")
         if self.iteration < 0 or self.random_seed < 0 or self.updated_at < 0:
             raise ValueError("optimizer state counters and timestamps must be nonnegative")
         if not self.configuration_version.strip():

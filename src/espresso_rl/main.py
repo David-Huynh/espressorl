@@ -542,10 +542,12 @@ def run_public(config: Config) -> None:
         ):
             logger.warning("Ignoring optimizer control for unexpected owner")
             return
-        outcome = cpbo_runtime.handle_optimizer_control(event)
+        outcome = cpbo_runtime.handle_optimizer_control(
+            event, runtime_coordinator.latest_machine_state(event.install_id, event.machine_id),
+        )
         recommendation = outcome.recommendation
         if recommendation is None:
-            raise ValueError("resumed local exploration did not produce a recommendation")
+            raise ValueError("optimizer control did not produce a recommendation")
         mqtt_client.publish_recommendation(recommendation)
         publish_status(
             recommendation.machine_id,
@@ -558,7 +560,7 @@ def run_public(config: Config) -> None:
             taste_goal=recommendation.taste_goal,
         )
         logger.info(
-            "Resumed local CPBO exploration run=%s request=%s recommendation=%s",
+            "Completed CPBO control run=%s request=%s recommendation=%s",
             event.optimization_run_id,
             event.request_id,
             recommendation.recommendation_id,
@@ -852,6 +854,8 @@ def build_status_payload(
         "cpbo_locally_converged": (
             cpbo_status.locally_converged if cpbo_status is not None else False
         ),
+        "cpbo_stopped_by_user": cpbo_status.stopped_by_user if cpbo_status is not None else False,
+        "cpbo_best_shot_id": cpbo_status.best_shot_id if cpbo_status is not None else None,
         "cpbo_trust_region_length": (
             cpbo_status.trust_region_length if cpbo_status is not None else None
         ),

@@ -34,6 +34,7 @@ from espresso_rl.domain.cpbo import (
 from espresso_rl.domain.events import (
     MachineStateEvent,
     OptimizerSettingsEvent,
+    OptimizerControlEvent,
     PreferenceFeedbackEvent,
 )
 from espresso_rl.domain.models import (
@@ -710,6 +711,114 @@ class CPBORuntimeBridgeTests(unittest.TestCase):
             outcome.recommendation.recommendation_id,
         )
         self.assertTrue(pending.recipe.inside_search_space)
+
+    def stop_fixture(self):
+        bridge = self.bridge([6.0, 7.0, 8.0])
+        shot = _shot("best", grind=5.0)
+        self.shots.rows[shot.shot_id] = shot
+        run_id = bridge.handle_shot(shot).optimization_run_id
+        control = OptimizerControlEvent(request_id="stop-1", optimization_run_id=run_id,
+            action="stop_and_restore_best", install_id="install", machine_id="gaggimate:AA_BB", timestamp=300)
+        machine = MachineStateEvent(install_id="install", machine_id="gaggimate:AA_BB",
+            machine_adapter="gaggimate", timestamp=300, state=MachineState.IDLE,
+            bean_context_id="bean", grinder_context_id="grinder", profile_id="profile",
+            relative_grind_steps_from_reference=6.0, microns_per_step=10.0,
+            dose_in_g=19.0, target_yield_g=40.0)
+        return bridge, control, machine
+
+    def test_stop_restores_best_without_fitting_or_manufacturing_feedback(self):
+        bridge, control, machine = self.stop_fixture()
+        candidate = _shot("pending", grind=6.0)
+        self.shots.rows[candidate.shot_id] = candidate
+        self.assertTrue(bridge.handle_shot(candidate).awaiting_preference)
+        result = bridge.handle_optimizer_control(control, machine)
+        rec = result.recommendation
+        self.assertEqual(rec.mode.value, "restore_best")
+        self.assertEqual(rec.recommendation_id, control.request_id)
+        self.assertEqual((rec.next_dose_g, rec.target_yield_g), (18.0, 36.0))
+        self.assertEqual(rec.grind_delta_steps_from_current, -1.0)
+        self.assertFalse(rec.preference_feedback_required)
+        self.assertEqual(self.repository.list_comparisons(control.optimization_run_id), [])
+        self.assertIsNone(self.repository.get_pending_suggestion(control.optimization_run_id))
+        state = self.repository.get_state(control.optimization_run_id)
+        self.assertTrue(state.stopped_by_user)
+        self.assertIsNone(state.pending_shot_id)
+        # Recreate the service as after a container restart; the stop survives.
+        restarted = self.bridge([7.0])
+        next_shot = _shot("after-stop", grind=5.0)
+        self.shots.rows[next_shot.shot_id] = next_shot
+        self.assertIsNone(restarted.handle_shot(next_shot).recommendation)
+        replay = restarted.handle_optimizer_control(control, machine)
+        self.assertEqual(replay.recommendation.recommendation_id, rec.recommendation_id)
+        resumed = restarted.handle_optimizer_control(replace(control, request_id="resume-1", action="resume_local_exploration"), machine)
+        self.assertIsNotNone(resumed.recommendation)
+        self.assertFalse(self.repository.get_state(control.optimization_run_id).stopped_by_user)
+        with self.assertRaisesRegex(ValueError, "predates"):
+            restarted.handle_optimizer_control(control, machine)
+
+    def test_stop_state_storage_validates_input_and_reads_older_records(self):
+        from espresso_rl.adapters.cpbo_serialization import state_from_json, state_to_json
+        import json
+        bridge, control, machine = self.stop_fixture()
+        state = self.repository.get_state(control.optimization_run_id)
+        raw = json.loads(state_to_json(state))
+        for key in ("stopped_by_user", "stop_request_id", "resume_request_id"):
+            raw.pop(key)
+        self.assertFalse(state_from_json(json.dumps(raw)).stopped_by_user)
+        for key, value in (("stopped_by_user", "true"), ("stop_request_id", 1),
+                           ("resume_request_id", ""), ("stopped_by_user", True)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                state_from_json(json.dumps({**raw, key: value}))
+        with self.assertRaises(ValueError):
+            replace(control, action="unknown_stop_action")
+
+    def test_stop_recovery_after_sink_failure_and_resume_retry(self):
+        bridge, control, machine = self.stop_fixture()
+        original_sink = bridge._recommendation_sink
+        def fail(_):
+            raise RuntimeError("storage unavailable")
+        bridge._recommendation_sink = fail
+        with self.assertRaisesRegex(RuntimeError, "storage unavailable"):
+            bridge.handle_optimizer_control(control, machine)
+        self.assertTrue(self.repository.get_state(control.optimization_run_id).stopped_by_user)
+        bridge._recommendation_sink = original_sink
+        self.assertEqual(bridge.handle_optimizer_control(control, machine).recommendation.mode.value, "restore_best")
+        resume = replace(control, request_id="resume-retry", action="resume_local_exploration")
+        bridge._recommendation_sink = fail
+        with self.assertRaises(RuntimeError):
+            bridge.handle_optimizer_control(resume, machine)
+        bridge._recommendation_sink = original_sink
+        self.assertIsNotNone(bridge.handle_optimizer_control(resume, machine).recommendation)
+
+    def test_stop_rejects_best_outside_bounds_and_invalid_canonical_shot(self):
+        bridge, control, machine = self.stop_fixture()
+        self.shots.rows["best"].dose_target_g = 23
+        with self.assertRaises(ValueError):
+            bridge.handle_optimizer_control(control, machine)
+        self.assertFalse(self.repository.get_state(control.optimization_run_id).stopped_by_user)
+        self.shots.rows["best"].dose_target_g = 18
+        self.shots.rows["best"].shot_end_state = "manual_or_interrupted"
+        with self.assertRaises(ValueError):
+            bridge.handle_optimizer_control(control, machine)
+        self.assertFalse(self.repository.get_state(control.optimization_run_id).stopped_by_user)
+
+    def test_stop_checks_context_and_machine_state_before_mutation(self):
+        bridge, control, machine = self.stop_fixture()
+        for changed in (replace(machine, profile_id="other"), replace(machine, bean_context_id="other"),
+                        replace(machine, grinder_context_id="other"), replace(machine, state=MachineState.BREWING),
+                        replace(machine, microns_per_step=20.0),
+                        replace(machine, grinder_step_direction=GrinderStepDirection.HIGHER_IS_COARSER)):
+            with self.subTest(machine=changed), self.assertRaises(ValueError):
+                bridge.handle_optimizer_control(control, changed)
+            self.assertFalse(self.repository.get_state(control.optimization_run_id).stopped_by_user)
+        with self.assertRaises(ValueError):
+            bridge.handle_optimizer_control(replace(control, install_id="other"), machine)
+        with self.assertRaises(RuntimeError):
+            bridge.handle_optimizer_control(control, None)
+        self.shots.rows["best"].exclude_from_local_optimization = True
+        with self.assertRaises(ValueError):
+            bridge.handle_optimizer_control(control, machine)
+        self.assertFalse(self.repository.get_state(control.optimization_run_id).stopped_by_user)
 
 
 def _recipe_space(recipe: Recipe, _recipe_domain: object) -> RecipeSpace:

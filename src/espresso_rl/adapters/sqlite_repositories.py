@@ -791,6 +791,7 @@ class SQLitePreferentialOptimizationRepository:
         state: OptimizerState,
         *,
         expected_updated_at: int,
+        invalidate_pending_suggestion: bool = False,
     ) -> None:
         with self._lock, self._store.conn:
             cursor = self._store.conn.execute(
@@ -812,6 +813,12 @@ class SQLitePreferentialOptimizationRepository:
             )
             if cursor.rowcount != 1:
                 raise ValueError("optimizer state changed before it could be saved")
+            if invalidate_pending_suggestion:
+                self._store.conn.execute(
+                    "UPDATE cpbo_suggestions SET status='superseded' "
+                    "WHERE run_id=? AND status IN ('pending', 'awaiting_preference')",
+                    (state.optimization_run_id,),
+                )
 
     def get_pending_suggestion(self, run_id: str) -> Suggestion | None:
         row = self._store.conn.execute(

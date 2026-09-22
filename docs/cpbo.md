@@ -512,3 +512,23 @@ maximum bin requires truncated bivariate samples. The application profile
 chunks candidates but still scales with candidate count, maximum bins, and
 samples per bin. The first implementation also uses independent exact trace
 GPs, so very large telemetry datasets will eventually need a sparse surrogate.
+
+## User-requested stopping
+
+`OptimizerControlAction.STOP_AND_RESTORE_BEST` stops exploration for the active
+run without marking it algorithmically converged. The application requires the
+owner's current machine context and a valid, non-excluded incumbent with complete
+recipe controls inside the recipe space. It does not fit the model to restore
+this recipe. Pending suggestions are invalidated in the same repository
+transaction as the stopped state; an unanswered comparison creates no label.
+
+The application emits a canonical `restore_best` recommendation, correlated by
+the control request ID, through the existing recommendation sink. Adapters
+handle delivery and machine mutation; firmware must independently revalidate
+context, recipe bounds, idle state and the user's persisted request before
+applying. Apply success is not evidence of physical grinder movement.
+
+Stop and resume request IDs survive storage/restart so recommendation delivery
+or fitting can be retried independently of committing the control state. Resume
+uses the existing `resume_local_exploration` control and retains observations and
+comparison history. New state fields are optional when reading older records.
