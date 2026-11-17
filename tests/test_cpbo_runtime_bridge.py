@@ -237,6 +237,33 @@ class CPBORuntimeBridgeTests(unittest.TestCase):
         self.assertEqual(next_recommendation.comparison_anchor_shot_id, "baseline")
         self.assertEqual(next_recommendation.projected_relative_step_from_reference, 7.0)
 
+    def test_reported_recipe_outside_search_is_kept_as_the_next_baseline(self):
+        bridge = self.bridge([6.0, 8.0])
+        baseline = _shot("baseline", grind=5.0)
+        self.shots.rows[baseline.shot_id] = baseline
+        first = bridge.handle_shot(baseline).recommendation
+        candidate = _shot("candidate", grind=6.0)
+        self.shots.rows[candidate.shot_id] = candidate
+        bridge.handle_shot(candidate)
+        # User reports using a different grind and 24 g in a 14-22 g search.
+        corrected = _shot("candidate", grind=7.0, dose_observed=False,
+                          dose_target_g=24.0, dose_target_confirmed=True)
+        corrected.dose_in_g = 24.0
+        self.shots.rows[corrected.shot_id] = corrected
+        self.assertTrue(bridge.handle_shot_correction(corrected).awaiting_preference)
+        stored = self.repository.get_recipe(self.repository.get_shot("candidate").recipe_id)
+        self.assertEqual(stored.dose_g, 24.0)
+        self.assertEqual(stored.grind_size, 7.0)
+        self.assertFalse(stored.inside_search_space)
+        next_rec = bridge.handle_preference(PreferenceFeedbackEvent(
+            optimization_run_id=first.optimization_run_id, new_shot_id="candidate", anchor_shot_id="baseline",
+            label=PreferenceLabel.ANCHOR_BETTER, comparison_mode=ComparisonMode.BEST_INCUMBENT,
+            install_id="install", machine_id="gaggimate:AA_BB", timestamp=200))
+        self.assertEqual(next_rec.projected_relative_step_from_reference, 8.0)
+        self.assertEqual(next_rec.grind_delta_steps_from_current, 1.0)
+        self.assertLessEqual(next_rec.next_dose_g, 22.0)
+        self.assertEqual(self.repository.get_recipe(self.repository.get_shot("candidate").recipe_id).dose_g, 24.0)
+
     def test_recommendation_includes_absolute_grinder_transition(self) -> None:
         bridge = self.bridge([6.0])
         baseline = _shot(
