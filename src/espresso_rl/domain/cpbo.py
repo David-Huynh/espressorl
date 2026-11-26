@@ -68,6 +68,14 @@ class PhysicalShotStatus(str, Enum):
     EXCLUDED = "excluded"
 
 
+class ControllerMode(str, Enum):
+    """Execution controller mode partitioning static vs. live-adapted CPBO runs."""
+
+    STATIC_PROFILE = "static_profile"
+    LEVEL1_ASSIST = "level1_assist"
+    LEVEL1_SPLINE_MPC = "level1_spline_mpc"
+
+
 @dataclass(frozen=True)
 class RecipeDomain:
     """Physical search limits used to normalize one CPBO optimization run."""
@@ -425,6 +433,7 @@ class OptimizationRunContext:
     temperature_profile_id: str | None = None
     pressure_profile_id: str | None = None
     taste_goal: TasteGoal = field(default_factory=TasteGoal.balanced)
+    controller_mode: ControllerMode = ControllerMode.STATIC_PROFILE
 
     def __post_init__(self) -> None:
         if not self.install_id.strip() or not self.machine_id.strip():
@@ -449,6 +458,7 @@ class OptimizationRunContext:
                 raise ValueError(f"{field_name} is too long")
         if not isinstance(self.taste_goal, TasteGoal):
             object.__setattr__(self, "taste_goal", TasteGoal.from_dict(self.taste_goal))
+        object.__setattr__(self, "controller_mode", ControllerMode(self.controller_mode))
 
     @property
     def fingerprint(self) -> str:
@@ -456,7 +466,7 @@ class OptimizationRunContext:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "install_id": self.install_id,
             "machine_id": self.machine_id,
             "bean_context_id": self.bean_context_id,
@@ -470,6 +480,10 @@ class OptimizationRunContext:
             "pressure_profile_id": self.pressure_profile_id,
             "taste_goal": self.taste_goal.to_dict(),
         }
+        # Omit static_profile so existing 3D static-profile run fingerprints stay identical.
+        if self.controller_mode != ControllerMode.STATIC_PROFILE:
+            payload["controller_mode"] = self.controller_mode.value
+        return payload
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "OptimizationRunContext":
@@ -478,9 +492,13 @@ class OptimizationRunContext:
         fields = {
             key: value.get(key)
             for key in cls.__dataclass_fields__
-            if key != "taste_goal"
+            if key not in {"taste_goal", "controller_mode"}
         }
         fields["taste_goal"] = TasteGoal.from_dict(value.get("taste_goal"))
+        raw_mode = value.get("controller_mode")
+        fields["controller_mode"] = (
+            ControllerMode.STATIC_PROFILE if raw_mode is None else ControllerMode(raw_mode)
+        )
         return cls(**fields)
 
 
