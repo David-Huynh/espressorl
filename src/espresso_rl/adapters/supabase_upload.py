@@ -9,8 +9,9 @@ from hashlib import sha256
 from typing import Callable
 from urllib import error, request
 
+from espresso_rl.domain.ed25519 import sign as ed25519_sign
 from espresso_rl.domain.models import UploadQueueItem, UploadQueueStatus
-from espresso_rl.application.upload_validation import validate_upload_envelope
+from espresso_rl.application.upload_validation import MAX_UPLOAD_PAYLOAD_BYTES, validate_upload_envelope
 from espresso_rl.ports.repositories import UploadQueueRepository
 
 logger = logging.getLogger(__name__)
@@ -42,10 +43,13 @@ class UploadRateLimited(Exception):
 class SignedUploadConfig:
     ingest_url: str
     install_id: str
-    upload_secret: str
+    upload_secret: str = ""
     upload_token_id: str = ""
+    auth_scheme: str = "hmac"
+    ed25519_private_seed: str = ""
+    ed25519_public_key: str = ""
     timeout_s: float = 10.0
-    max_payload_bytes: int = 2_000_000
+    max_payload_bytes: int = MAX_UPLOAD_PAYLOAD_BYTES
 
 
 class SignedSupabaseUploadClient:
@@ -53,13 +57,18 @@ class SignedSupabaseUploadClient:
     Adapter for a Supabase Edge Function or compatible ingestion endpoint.
 
     The core only writes upload queue items. This adapter signs each queued
-    payload with an install-local secret and posts it to the configured endpoint.
+    payload with an install-local Ed25519 key (preferred) or legacy HMAC secret
+    and posts it to the configured endpoint.
     """
 
     def __init__(self, config: SignedUploadConfig) -> None:
         if not config.ingest_url:
             raise ValueError("ingest_url is required")
-        if not config.upload_secret:
+        scheme = (config.auth_scheme or "hmac").strip().lower()
+        if scheme == "ed25519":
+            if len(config.ed25519_private_seed) != 64:
+                raise ValueError("ed25519_private_seed is required for ed25519 auth_scheme")
+        elif not config.upload_secret:
             raise ValueError("upload_secret is required")
         self._config = config
 
@@ -76,11 +85,13 @@ class SignedSupabaseUploadClient:
 
         body = item.payload_json.encode("utf-8")
         timestamp = str(int(time.time()))
+        scheme = (self._config.auth_scheme or "hmac").strip().lower()
         signature = self._signature(timestamp, item.payload_json)
         headers = {
             "Content-Type": "application/json",
             "X-EspressoRL-Install-ID": self._config.install_id,
             "X-EspressoRL-Timestamp": timestamp,
+            "X-EspressoRL-Auth-Scheme": scheme,
             "X-EspressoRL-Signature": signature,
             "X-EspressoRL-Payload-Hash": item.payload_hash,
             "X-EspressoRL-Upload-ID": item.upload_id,
@@ -112,6 +123,8 @@ class SignedSupabaseUploadClient:
 
     def _signature(self, timestamp: str, payload_json: str) -> str:
         message = f"{timestamp}.{payload_json}".encode("utf-8")
+        if (self._config.auth_scheme or "hmac").strip().lower() == "ed25519":
+            return ed25519_sign(bytes.fromhex(self._config.ed25519_private_seed), message).hex()
         return hmac.new(
             self._config.upload_secret.encode("utf-8"),
             message,

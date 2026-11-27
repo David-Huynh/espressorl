@@ -20,19 +20,45 @@ COMMUNITY_COMPARISON_LABELS = frozenset({"new_better", "anchor_better", "tie"})
 COMMUNITY_COMPARISON_MODES = frozenset({"global_previous", "best_incumbent"})
 
 
+COMMUNITY_AUTH_SCHEMES = frozenset({"hmac", "ed25519"})
+
+
 @dataclass(frozen=True)
 class CommunityUploadCredentials:
     install_id: str
     upload_token_id: str
-    upload_secret: str
+    upload_secret: str = ""
+    auth_scheme: str = "hmac"
+    ed25519_public_key: str = ""
+    ed25519_private_seed: str = ""
 
     def __post_init__(self) -> None:
         if not self.install_id:
             raise ValueError("install_id is required")
         if self.upload_token_id is None:
             raise ValueError("upload_token_id is required")
-        if len(self.upload_secret) < 32:
-            raise ValueError("upload_secret must be at least 32 characters")
+        scheme = (self.auth_scheme or "hmac").strip().lower()
+        if scheme not in COMMUNITY_AUTH_SCHEMES:
+            raise ValueError("auth_scheme must be 'hmac' or 'ed25519'")
+        object.__setattr__(self, "auth_scheme", scheme)
+        if scheme == "ed25519":
+            if len(self.ed25519_public_key) != 64 or any(
+                c not in "0123456789abcdef" for c in self.ed25519_public_key.lower()
+            ):
+                raise ValueError("ed25519_public_key must be a 64-char hex digest")
+            if len(self.ed25519_private_seed) != 64 or any(
+                c not in "0123456789abcdef" for c in self.ed25519_private_seed.lower()
+            ):
+                raise ValueError("ed25519_private_seed must be a 64-char hex digest")
+            object.__setattr__(self, "ed25519_public_key", self.ed25519_public_key.lower())
+            object.__setattr__(self, "ed25519_private_seed", self.ed25519_private_seed.lower())
+        else:
+            if len(self.upload_secret) < 32:
+                raise ValueError("upload_secret must be at least 32 characters")
+
+    @property
+    def is_ed25519(self) -> bool:
+        return self.auth_scheme == "ed25519"
 
 
 @dataclass(frozen=True)

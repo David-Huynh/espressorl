@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 from typing import Any
 
@@ -11,6 +12,97 @@ from espresso_rl.domain.models import (
     UploadQueueItem,
     UploadQueueStatus,
 )
+
+TIMESTAMP_COARSEN_BUCKET_S = 3600  # 1-hour UTC bucket for privacy minimization
+MIN_COARSEN_EPOCH = 1_600_000_000
+
+DISALLOWED_FREE_TEXT_FIELDS = frozenset(
+    {
+        "profile_label",
+        "final_phase_name",
+        "reference_label",
+        "reason",
+        "apply_error",
+    }
+)
+
+
+def pseudonymize_upload_identifier(
+    install_id: str,
+    namespace: str,
+    raw_value: str | None,
+) -> str | None:
+    """Deterministically pseudonymize a quasi-identifying ID with an install-scoped salt.
+
+    Produces ``ps_<ns>_<24 hex>`` so records within the same install still join
+    cleanly (e.g., shots <-> comparisons by bean/grinder/machine context) while
+    raw hostnames, MAC addresses, serial numbers, or personal bean names never
+    leave the client. Idempotent if already pseudonymized.
+    """
+    if raw_value is None:
+        return None
+    cleaned = str(raw_value).strip()
+    if not cleaned:
+        return None
+    prefix = f"ps_{namespace}_"
+    if (
+        cleaned.startswith(prefix)
+        and len(cleaned) == len(prefix) + 24
+        and all(ch in "0123456789abcdef" for ch in cleaned[len(prefix) :])
+    ):
+        return cleaned
+    key = f"espressorl-pseudonym-v1:{install_id}".encode("utf-8")
+    digest = hmac.new(key, f"{namespace}:{cleaned}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+    return f"{prefix}{digest}"
+
+
+def coarsen_upload_timestamp(
+    value: int | None,
+    *,
+    bucket_seconds: int = TIMESTAMP_COARSEN_BUCKET_S,
+) -> int | None:
+    """Round plausible Unix timestamps down to UTC hour boundaries (order-preserving)."""
+    if value is None:
+        return None
+    ts = int(value)
+    if ts < MIN_COARSEN_EPOCH:
+        return ts
+    bucket = max(60, int(bucket_seconds))
+    return (ts // bucket) * bucket
+
+
+def minimize_upload_payload(payload: dict[str, Any], *, install_id: str) -> dict[str, Any]:
+    """Apply Mozilla Glean-style edge data minimization to an outgoing upload payload."""
+    minimized = {k: v for k, v in payload.items() if k not in DISALLOWED_FREE_TEXT_FIELDS}
+    minimized["install_id"] = install_id
+
+    if "machine_id" in minimized and minimized["machine_id"] is not None:
+        minimized["machine_id"] = pseudonymize_upload_identifier(install_id, "m", str(minimized["machine_id"]))
+    if "bean_context_id" in minimized and minimized["bean_context_id"] is not None:
+        minimized["bean_context_id"] = pseudonymize_upload_identifier(
+            install_id, "b", str(minimized["bean_context_id"])
+        )
+    if "grinder_context_id" in minimized and minimized["grinder_context_id"] is not None:
+        minimized["grinder_context_id"] = pseudonymize_upload_identifier(
+            install_id, "g", str(minimized["grinder_context_id"])
+        )
+
+    for ts_key in (
+        "timestamp",
+        "created_at",
+        "updated_at",
+        "expires_at",
+        "accepted_at",
+        "ignored_at",
+        "edited_at",
+        "used_at",
+        "superseded_at",
+        "apply_acknowledged_at",
+    ):
+        if ts_key in minimized and isinstance(minimized[ts_key], int) and not isinstance(minimized[ts_key], bool):
+            minimized[ts_key] = coarsen_upload_timestamp(minimized[ts_key])
+
+    return minimized
 
 
 def make_shot_upload_item(shot: ShotRecord, now: int) -> UploadQueueItem:
@@ -36,7 +128,7 @@ def make_comparison_upload_item(
 
 
 def shot_upload_payload(shot: ShotRecord) -> dict[str, Any]:
-    return {
+    raw = {
         "event_type": "shot_record",
         "schema_version": 1,
         "shot_id": shot.shot_id,
@@ -54,7 +146,6 @@ def shot_upload_payload(shot: ShotRecord) -> dict[str, Any]:
         "grinder_adjustment_mode": shot.grinder_adjustment_mode.value,
         "microns_per_step": shot.microns_per_step,
         "step_direction": shot.grinder_step_direction.value,
-        "reference_label": shot.grinder_reference_label,
         "relative_grind_steps_from_reference": shot.relative_grind_steps_from_reference,
         "relative_grind_um_from_reference": shot.relative_grind_um_from_reference,
         "current_absolute_step": shot.current_absolute_step,
@@ -98,11 +189,9 @@ def shot_upload_payload(shot: ShotRecord) -> dict[str, Any]:
         "profile_flow_valid": shot.profile_flow_valid,
         "profile_flow_masked": shot.profile_flow_masked,
         "profile_id": shot.profile_id,
-        "profile_label": shot.profile_label,
         "profile_type": shot.profile_type,
         "profile_phase_count": shot.profile_phase_count,
         "final_phase_index": shot.final_phase_index,
-        "final_phase_name": shot.final_phase_name,
         "final_phase_type": shot.final_phase_type,
         "final_phase_elapsed_s": shot.final_phase_elapsed_s,
         "final_pump_target": shot.final_pump_target,
@@ -124,10 +213,11 @@ def shot_upload_payload(shot: ShotRecord) -> dict[str, Any]:
         "created_at": shot.created_at,
         "updated_at": shot.updated_at,
     }
+    return minimize_upload_payload(raw, install_id=shot.install_id)
 
 
 def recommendation_upload_payload(recommendation: Recommendation) -> dict[str, Any]:
-    return {
+    raw = {
         "event_type": "recommendation_record",
         "schema_version": 1,
         "recommendation_id": recommendation.recommendation_id,
@@ -157,7 +247,6 @@ def recommendation_upload_payload(recommendation: Recommendation) -> dict[str, A
             )
         ),
         "step_direction": recommendation.grinder_step_direction.value,
-        "reference_label": recommendation.grinder_reference_label,
         "current_absolute_step": recommendation.current_absolute_step,
         "absolute_reference_step": recommendation.absolute_reference_step,
         "projected_absolute_step": recommendation.projected_absolute_step,
@@ -166,7 +255,6 @@ def recommendation_upload_payload(recommendation: Recommendation) -> dict[str, A
         "target_ratio": recommendation.target_ratio,
         "mode": recommendation.mode.value,
         "confidence": recommendation.confidence,
-        "reason": recommendation.reason,
         "status": recommendation.status.value,
         "shown_count": recommendation.shown_count,
         "accepted_at": recommendation.accepted_at,
@@ -183,12 +271,12 @@ def recommendation_upload_payload(recommendation: Recommendation) -> dict[str, A
         "apply_acknowledged_at": recommendation.apply_acknowledged_at,
         "applied_fields": dict(recommendation.applied_fields),
         "manual_fields": list(recommendation.manual_fields),
-        "apply_error": recommendation.apply_error,
     }
+    return minimize_upload_payload(raw, install_id=recommendation.install_id)
 
 
 def comparison_upload_payload(comparison: PairwiseShotComparison) -> dict[str, Any]:
-    return {
+    raw = {
         "event_type": "comparison_record",
         "schema_version": 1,
         "comparison_id": comparison.comparison_id,
@@ -208,6 +296,7 @@ def comparison_upload_payload(comparison: PairwiseShotComparison) -> dict[str, A
         "raw_profile_hash": comparison.raw_profile_hash,
         "taste_goal": comparison.taste_goal.to_dict(),
     }
+    return minimize_upload_payload(raw, install_id=comparison.install_id)
 
 
 def canonical_payload_json(payload: dict[str, Any]) -> str:

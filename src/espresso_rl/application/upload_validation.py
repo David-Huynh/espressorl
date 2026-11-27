@@ -19,6 +19,7 @@ from espresso_rl.domain.taste_goal import TasteGoal
 
 SHA256_HEX_LENGTH = 64
 SUPPORTED_SCHEMA_VERSION = 1
+MAX_UPLOAD_PAYLOAD_BYTES = 131_072  # 128 KiB strict edge cap
 MIN_VALID_EPOCH = 1_600_000_000
 MAX_FUTURE_TIMESTAMP_SECONDS = 365 * 24 * 60 * 60
 RATIO_RELATIVE_TOLERANCE = 1e-3
@@ -27,6 +28,15 @@ SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,160}$")
 SAFE_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 CONTROL_OR_HTML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f<>]")
 ACTION_OBSERVED_FIELDS = frozenset({"grind", "dose", "target_yield"})
+DISALLOWED_FREE_TEXT_FIELDS = frozenset(
+    {
+        "profile_label",
+        "final_phase_name",
+        "reference_label",
+        "reason",
+        "apply_error",
+    }
+)
 
 SHOT_RECORD_FIELDS = frozenset(
     {
@@ -47,7 +57,6 @@ SHOT_RECORD_FIELDS = frozenset(
         "grinder_adjustment_mode",
         "microns_per_step",
         "step_direction",
-        "reference_label",
         "relative_grind_steps_from_reference",
         "relative_grind_um_from_reference",
         "current_absolute_step",
@@ -91,11 +100,9 @@ SHOT_RECORD_FIELDS = frozenset(
         "profile_flow_valid",
         "profile_flow_masked",
         "profile_id",
-        "profile_label",
         "profile_type",
         "profile_phase_count",
         "final_phase_index",
-        "final_phase_name",
         "final_phase_type",
         "final_phase_elapsed_s",
         "final_pump_target",
@@ -137,7 +144,6 @@ RECOMMENDATION_RECORD_FIELDS = frozenset(
         "grinder_adjustment_mode",
         "microns_per_step",
         "step_direction",
-        "reference_label",
         "current_absolute_step",
         "absolute_reference_step",
         "projected_absolute_step",
@@ -146,7 +152,6 @@ RECOMMENDATION_RECORD_FIELDS = frozenset(
         "target_ratio",
         "mode",
         "confidence",
-        "reason",
         "status",
         "shown_count",
         "accepted_at",
@@ -163,7 +168,6 @@ RECOMMENDATION_RECORD_FIELDS = frozenset(
         "apply_acknowledged_at",
         "applied_fields",
         "manual_fields",
-        "apply_error",
     }
 )
 COMPARISON_RECORD_FIELDS = frozenset(
@@ -372,7 +376,6 @@ def _validate_shot_record(payload: dict[str, Any], errors: list[str]) -> None:
     )
     _optional_enum(payload, "grinder_adjustment_mode", {"stepped", "stepless"}, errors)
     _optional_enum(payload, "step_direction", {"higher_is_finer", "higher_is_coarser"}, errors)
-    _optional_string(payload, "reference_label", 80, errors)
     _optional_number_range(payload, "microns_per_step", 0.1, 100, errors)
     _optional_number_range(payload, "relative_grind_steps_from_reference", -10_000, 10_000, errors)
     _optional_number_range(payload, "relative_grind_um_from_reference", -1_000_000, 1_000_000, errors)
@@ -427,11 +430,9 @@ def _validate_shot_record(payload: dict[str, Any], errors: list[str]) -> None:
     _optional_string(payload, "pump_flow_source", 80, errors)
     _optional_string(payload, "pump_flow_units", 40, errors)
     _optional_string(payload, "profile_id", 120, errors)
-    _optional_string(payload, "profile_label", 120, errors)
     _optional_string(payload, "profile_type", 80, errors)
     _optional_int_range(payload, "profile_phase_count", 0, 100, errors)
     _optional_int_range(payload, "final_phase_index", 0, 100, errors)
-    _optional_string(payload, "final_phase_name", 120, errors)
     _optional_enum(payload, "final_phase_type", {"preinfusion", "brew"}, errors)
     _optional_number_range(payload, "final_phase_elapsed_s", 0, 600, errors)
     _optional_enum(payload, "final_pump_target", {"simple", "pressure", "flow"}, errors)
@@ -483,7 +484,6 @@ def _validate_recommendation_record(payload: dict[str, Any], errors: list[str]) 
     )
     _optional_enum(payload, "grinder_adjustment_mode", {"stepped", "stepless"}, errors)
     _optional_enum(payload, "step_direction", {"higher_is_finer", "higher_is_coarser"}, errors)
-    _optional_string(payload, "reference_label", 80, errors)
     _optional_number_range(payload, "microns_per_step", 0.1, 100, errors)
     _optional_number_range(payload, "grind_delta_steps_from_current", -1000, 1000, errors)
     _optional_number_range(payload, "projected_relative_step_from_reference", -10_000, 10_000, errors)
@@ -511,7 +511,6 @@ def _validate_recommendation_record(payload: dict[str, Any], errors: list[str]) 
         errors,
     )
     _optional_number_range(payload, "confidence", 0, 1, errors)
-    _optional_string(payload, "reason", 500, errors)
     _optional_enum(payload, "status", {"pending", "shown", "accepted", "edited", "ignored", "expired", "used", "superseded"}, errors)
     _optional_int_range(payload, "shown_count", 0, 1_000_000, errors)
     _require_timestamp(payload, "created_at", errors)
@@ -550,7 +549,6 @@ def _validate_recommendation_record(payload: dict[str, Any], errors: list[str]) 
     _optional_timestamp(payload, "apply_acknowledged_at", errors)
     _optional_object(payload, "applied_fields", errors)
     _optional_string_list(payload, "manual_fields", errors)
-    _optional_string(payload, "apply_error", 500, errors)
     _validate_derived_ratio(payload, "target_ratio", "target_yield_g", "next_dose_g", errors)
     _validate_recommendation_timestamp_order(payload, errors)
 
@@ -1009,7 +1007,10 @@ def _optional_object(payload: dict[str, Any], key: str, errors: list[str]) -> No
 
 
 def _reject_unknown_fields(payload: dict[str, Any], allowed: frozenset[str], errors: list[str]) -> None:
-    unknown = sorted(str(key) for key in payload if key not in allowed)
+    disallowed = sorted(str(key) for key in payload if key in DISALLOWED_FREE_TEXT_FIELDS)
+    for field_name in disallowed:
+        errors.append(f"{field_name} is disallowed in minimized community uploads")
+    unknown = sorted(str(key) for key in payload if key not in allowed and key not in DISALLOWED_FREE_TEXT_FIELDS)
     if unknown:
         errors.append(f"unknown fields: {', '.join(unknown[:10])}")
 

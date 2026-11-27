@@ -122,7 +122,10 @@ class CommunityCredentialTests(unittest.TestCase):
             return HttpResponse(200, json.dumps({"status": "revoked"}))
 
         registrar = SupabaseCredentialRegistrar(
-            SupabaseCredentialRegistrarConfig("https://example.invalid/functions/v1/espresso-rl-register"),
+            SupabaseCredentialRegistrarConfig(
+                "https://example.invalid/functions/v1/espresso-rl-register",
+                auth_scheme="hmac",
+            ),
             transport=transport,
             clock=lambda: 123,
         )
@@ -137,6 +140,89 @@ class CommunityCredentialTests(unittest.TestCase):
         self.assertEqual(json.loads(calls[0].data.decode("utf-8")), {"action": "register"})  # type: ignore[union-attr]
         self.assertEqual(json.loads(calls[1].data.decode("utf-8")), {"action": "rotate"})  # type: ignore[union-attr]
         self.assertEqual(json.loads(calls[2].data.decode("utf-8")), {"action": "revoke"})  # type: ignore[union-attr]
+
+    def test_supabase_registrar_ed25519_keygen_pow_and_zero_server_secret(self) -> None:
+        from espresso_rl.domain.ed25519 import verify as ed25519_verify, verify_registration_pow
+
+        calls = []
+        registered_pub = ""
+
+        def transport(req, timeout_s):
+            nonlocal registered_pub
+            calls.append(req)
+            raw_body = req.data.decode("utf-8")  # type: ignore[union-attr]
+            body = json.loads(raw_body)
+            if len(calls) == 1:
+                self.assertEqual(body["action"], "register")
+                self.assertEqual(body["auth_scheme"], "ed25519")
+                self.assertNotIn("ed25519_private_seed", body)
+                self.assertTrue(
+                    verify_registration_pow(
+                        public_key_hex=body["ed25519_public_key"],
+                        timestamp=body["pow_timestamp"],
+                        nonce=body["pow_nonce"],
+                        difficulty_bits=8,
+                    )
+                )
+                registered_pub = body["ed25519_public_key"]
+                return HttpResponse(
+                    201,
+                    json.dumps(
+                        {
+                            "install_id": "install_ed",
+                            "upload_token_id": "token_ed_1",
+                            "auth_scheme": "ed25519",
+                            "ed25519_public_key": registered_pub,
+                        }
+                    ),
+                )
+            headers = {k.lower(): v for k, v in req.headers.items()}
+            self.assertEqual(headers["x-espressorl-auth-scheme"], "ed25519")
+            msg = f"{headers['x-espressorl-timestamp']}.{raw_body}".encode("utf-8")
+            self.assertTrue(
+                ed25519_verify(
+                    bytes.fromhex(registered_pub),
+                    msg,
+                    bytes.fromhex(headers["x-espressorl-signature"]),
+                )
+            )
+            if body["action"] == "rotate":
+                registered_pub = body["ed25519_public_key"]
+                return HttpResponse(
+                    200,
+                    json.dumps(
+                        {
+                            "install_id": "install_ed",
+                            "upload_token_id": "token_ed_2",
+                            "auth_scheme": "ed25519",
+                            "ed25519_public_key": registered_pub,
+                        }
+                    ),
+                )
+            return HttpResponse(200, json.dumps({"status": "revoked"}))
+
+        registrar = SupabaseCredentialRegistrar(
+            SupabaseCredentialRegistrarConfig(
+                "https://example.invalid/functions/v1/espresso-rl-register",
+                auth_scheme="ed25519",
+                pow_difficulty_bits=8,
+            ),
+            transport=transport,
+            clock=lambda: 1_780_000_000,
+        )
+        creds = registrar.register_install()
+        self.assertTrue(creds.is_ed25519)
+        self.assertEqual(creds.upload_secret, "")
+        self.assertEqual(len(creds.ed25519_private_seed), 64)
+        rotated = registrar.rotate_credentials(creds)
+        self.assertTrue(rotated.is_ed25519)
+        self.assertNotEqual(rotated.ed25519_public_key, creds.ed25519_public_key)
+        registrar.revoke_credentials(rotated)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JsonCommunityCredentialStore(Path(tmp) / "creds.json")
+            store.save(rotated)
+            self.assertEqual(store.load(), rotated)
 
     def test_public_config_resolves_stored_credentials_before_startup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

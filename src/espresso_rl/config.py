@@ -39,8 +39,11 @@ class Config:
     supabase_ingest_url: str = ""
     upload_secret: str = ""
     upload_token_id: str = ""
+    upload_auth_scheme: str = "hmac"
+    upload_ed25519_public_key: str = ""
+    upload_ed25519_private_seed: str = ""
     upload_worker_interval_s: float = 30.0
-    upload_max_payload_bytes: int = 2_000_000
+    upload_max_payload_bytes: int = 131_072
     storage_backend: str = "sqlite"
     postgres_dsn: str = ""
     deployment_role: str = "public"
@@ -153,8 +156,18 @@ class Config:
             ),
             upload_secret=_option_string_or_env(opts, "upload_secret", "ESPRESSORL_UPLOAD_SECRET"),
             upload_token_id=_option_string_or_env(opts, "upload_token_id", "ESPRESSORL_UPLOAD_TOKEN_ID"),
+            upload_auth_scheme=_option_string_or_env(
+                opts, "upload_auth_scheme", "ESPRESSORL_UPLOAD_AUTH_SCHEME"
+            )
+            or "hmac",
+            upload_ed25519_public_key=_option_string_or_env(
+                opts, "upload_ed25519_public_key", "ESPRESSORL_UPLOAD_ED25519_PUBLIC_KEY"
+            ),
+            upload_ed25519_private_seed=_option_string_or_env(
+                opts, "upload_ed25519_private_seed", "ESPRESSORL_UPLOAD_ED25519_PRIVATE_SEED"
+            ),
             upload_worker_interval_s=float(opts.get("upload_worker_interval_s", 30.0)),
-            upload_max_payload_bytes=int(opts.get("upload_max_payload_bytes", 2_000_000)),
+            upload_max_payload_bytes=int(opts.get("upload_max_payload_bytes", 131_072)),
             storage_backend=storage_backend,
             postgres_dsn=_option_string_or_env(opts, "postgres_dsn", "ESPRESSORL_POSTGRES_DSN"),
             deployment_role=deployment_role,

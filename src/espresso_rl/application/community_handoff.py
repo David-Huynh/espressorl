@@ -3,6 +3,7 @@ from typing import Any
 
 from espresso_rl.application.upload_payloads import (
     make_upload_item,
+    minimize_upload_payload,
     recommendation_upload_payload,
     shot_upload_payload,
 )
@@ -38,7 +39,8 @@ class CommunityHandoffService:
         if not self._enabled:
             raise RuntimeError("Enable container community uploads before transferring the device backlog")
         # The container signs under its registered identity; never transfer secrets.
-        payload = {**payload, "install_id": self._install_id}
+        # Apply strict edge data minimization before validating & queueing.
+        payload = minimize_upload_payload(dict(payload), install_id=self._install_id)
         validation = validate_upload_payload(payload)
         if not validation.ok:
             raise ValueError("Invalid community handoff: " + "; ".join(validation.errors))

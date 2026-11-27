@@ -1,11 +1,23 @@
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
+import {
+  ED25519_SIG_HEX,
+  JsonRecord,
+  MAX_UPLOAD_PAYLOAD_BYTES,
+  SHA256_HEX,
+  createPublicIngestClient,
+  logSecurityEvent,
+  readBoundedText,
+  rotatingPepperIpDigest,
+  sha256Hex,
+  verifyCredentialSignature,
+} from '../_shared/security.ts';
 
-const MAX_PAYLOAD_BYTES = 2_000_000;
+const MAX_PAYLOAD_BYTES = MAX_UPLOAD_PAYLOAD_BYTES;
 const MAX_CLOCK_SKEW_S = 15 * 60;
 const INSTALL_MINUTE_LIMIT = 30;
 const INSTALL_DAY_LIMIT = 500;
 const IP_MINUTE_LIMIT = 30;
+const IP_PREAUTH_MINUTE_LIMIT = 120;
 const SUPPORTED_SCHEMA_VERSION = 1;
 const RECIPE_DOMAIN_DOSE_MIN_G = 0.1;
 const RECIPE_DOMAIN_DOSE_MAX_G = 100;
@@ -16,7 +28,6 @@ const RATIO_ABSOLUTE_TOLERANCE = 1e-3;
 const MIN_VALID_EPOCH = 1_600_000_000;
 const MAX_FUTURE_TIMESTAMP_SECONDS = 365 * 24 * 60 * 60;
 const SAFE_IDENTIFIER = /^[A-Za-z0-9_.:@-]{1,160}$/;
-const SHA256_HEX = /^[0-9a-f]{64}$/i;
 const UNSAFE_TEXT = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f<>]/;
 const tasteGoalAttributes = new Set([
   'fruity', 'citrus', 'floral', 'sweet', 'nutty_cocoa', 'roasted', 'spice', 'fermented',
@@ -24,14 +35,20 @@ const tasteGoalAttributes = new Set([
 ]);
 const tasteGoalLevels = new Set(['low', 'medium', 'high']);
 
-type JsonRecord = Record<string, unknown>;
+const disallowedFreeTextFields = new Set([
+  'profile_label',
+  'final_phase_name',
+  'reference_label',
+  'reason',
+  'apply_error',
+]);
 
 const allowedShotFields = new Set([
   'event_type', 'schema_version', 'shot_id', 'timestamp', 'install_id', 'machine_id',
   'machine_adapter', 'bean_context_id', 'grinder_context_id', 'profile_resampled',
   'taste_goal',
   'raw_profile_available', 'raw_profile_hash', 'grinder_calibration_mode',
-  'grinder_adjustment_mode', 'microns_per_step', 'step_direction', 'reference_label',
+  'grinder_adjustment_mode', 'microns_per_step', 'step_direction',
   'relative_grind_steps_from_reference',
   'relative_grind_um_from_reference', 'current_absolute_step', 'absolute_reference_step',
   'action_observed',
@@ -47,8 +64,8 @@ const allowedShotFields = new Set([
   'grind_followed', 'dose_followed', 'yield_followed',
   'weight_source', 'flow_source', 'flow_units',
   'pump_flow_source', 'pump_flow_units', 'pump_flow_calibration_required',
-  'profile_flow_valid', 'profile_flow_masked', 'profile_id', 'profile_label',
-  'profile_type', 'profile_phase_count', 'final_phase_index', 'final_phase_name',
+  'profile_flow_valid', 'profile_flow_masked', 'profile_id',
+  'profile_type', 'profile_phase_count', 'final_phase_index',
   'final_phase_type', 'final_phase_elapsed_s', 'final_pump_target', 'final_target_pressure',
   'final_target_flow', 'final_valve_open', 'profile_temperature_c',
   'final_phase_temperature_c', 'beverage_flow_profile', 'temperature_profile', 'target_temperature_profile',
@@ -63,14 +80,14 @@ const allowedRecommendationFields = new Set([
   'grind_delta_steps_from_current', 'grind_delta_um_from_current',
   'projected_relative_step_from_reference', 'projected_relative_grind_um_from_reference',
   'grinder_calibration_mode', 'grinder_adjustment_mode', 'microns_per_step',
-  'step_direction', 'reference_label',
+  'step_direction',
   'current_absolute_step', 'absolute_reference_step', 'projected_absolute_step',
-  'next_dose_g', 'target_yield_g', 'target_ratio', 'mode', 'confidence', 'reason',
+  'next_dose_g', 'target_yield_g', 'target_ratio', 'mode', 'confidence',
   'status', 'shown_count', 'accepted_at', 'ignored_at', 'edited_at', 'used_at',
   'superseded_at', 'source_shot_id', 'apply_status', 'apply_acknowledged_at',
   'optimization_run_id', 'comparison_anchor_shot_id', 'comparison_mode',
   'preference_feedback_required',
-  'applied_fields', 'manual_fields', 'apply_error',
+  'applied_fields', 'manual_fields',
 ]);
 
 const allowedComparisonFields = new Set([
@@ -86,81 +103,86 @@ serve(async request => {
     return jsonResponse(405, { error: 'method not allowed' });
   }
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
-  if (!supabaseUrl || !serviceRoleKey) {
+  const supabase = createPublicIngestClient();
+  if (!supabase) {
     return jsonResponse(500, { error: 'ingestion service is not configured' });
   }
-  const supabase = createClient(supabaseUrl, serviceRoleKey, {
-    auth: { persistSession: false },
-  });
+
+  // Pre-auth rotating-pepper IP burst guard runs BEFORE reading body or touching credential tables.
+  const sourceIpHash = await rotatingPepperIpDigest(request, 'ingest');
+  const preAuth = await consumePreAuthIpLimit(supabase, sourceIpHash);
+  if (!preAuth.ok) {
+    logSecurityEvent({ endpoint: 'espresso-rl-ingest', reason: 'preauth_ip_rate_limited' });
+    return jsonResponse(429, { error: 'rate limit exceeded' }, { 'Retry-After': String(preAuth.retryAfter) });
+  }
 
   const installId = header(request, 'x-espressorl-install-id');
   const tokenId = header(request, 'x-espressorl-token-id');
   const uploadId = header(request, 'x-espressorl-upload-id');
   const timestampText = header(request, 'x-espressorl-timestamp');
   const signature = header(request, 'x-espressorl-signature');
+  const authSchemeHeader = header(request, 'x-espressorl-auth-scheme');
   const payloadHash = header(request, 'x-espressorl-payload-hash');
   if (!installId || !uploadId || !timestampText || !signature || !payloadHash) {
-    await logAbuse(supabase, { installId, uploadId, payloadHash, reason: 'missing_headers' });
+    logSecurityEvent({ endpoint: 'espresso-rl-ingest', installId, uploadId, reason: 'missing_headers' });
     return jsonResponse(400, { error: 'missing required EspressoRL upload headers' });
   }
-  if (!safeIdentifier(installId) || !safeIdentifier(uploadId) || !SHA256_HEX.test(signature) || !SHA256_HEX.test(payloadHash)) {
-    await logAbuse(supabase, { installId, uploadId, payloadHash, reason: 'invalid_headers' });
+  const validSigFormat = SHA256_HEX.test(signature) || ED25519_SIG_HEX.test(signature);
+  if (!safeIdentifier(installId) || !safeIdentifier(uploadId) || !validSigFormat || !SHA256_HEX.test(payloadHash)) {
+    logSecurityEvent({ endpoint: 'espresso-rl-ingest', installId, uploadId, reason: 'invalid_headers' });
     return jsonResponse(400, { error: 'invalid EspressoRL upload headers' });
   }
 
-  const contentLength = request.headers.get('content-length');
-  if (contentLength && Number(contentLength) > MAX_PAYLOAD_BYTES) {
-    await logAbuse(supabase, { installId, uploadId, payloadHash, reason: 'payload_too_large' });
-    return jsonResponse(413, { error: 'payload too large' });
+  const bounded = await readBoundedText(request, MAX_PAYLOAD_BYTES);
+  if (!bounded.ok) {
+    logSecurityEvent({ endpoint: 'espresso-rl-ingest', installId, uploadId, reason: 'payload_too_large' });
+    return jsonResponse(bounded.status, { error: bounded.error });
   }
-
-  const body = await request.text();
-  if (new TextEncoder().encode(body).length > MAX_PAYLOAD_BYTES) {
-    await logAbuse(supabase, { installId, uploadId, payloadHash, reason: 'payload_too_large' });
-    return jsonResponse(413, { error: 'payload too large' });
-  }
+  const body = bounded.text;
 
   const timestamp = Number(timestampText);
   const now = Math.floor(Date.now() / 1000);
   if (!Number.isInteger(timestamp) || Math.abs(now - timestamp) > MAX_CLOCK_SKEW_S) {
-    await logAbuse(supabase, { installId, uploadId, payloadHash, reason: 'timestamp_out_of_range' });
+    logSecurityEvent({ endpoint: 'espresso-rl-ingest', installId, uploadId, reason: 'timestamp_out_of_range' });
     return jsonResponse(400, { error: 'timestamp out of range' });
   }
 
   const actualHash = await sha256Hex(body);
-  if (actualHash !== payloadHash) {
-    await logAbuse(supabase, { installId, uploadId, payloadHash, reason: 'payload_hash_mismatch' });
+  if (actualHash !== payloadHash.toLowerCase()) {
+    logSecurityEvent({ endpoint: 'espresso-rl-ingest', installId, uploadId, reason: 'payload_hash_mismatch' });
     return jsonResponse(400, { error: 'payload hash mismatch' });
   }
 
   const credential = await lookupCredential(supabase, installId, tokenId);
   if (!credential) {
-    await logAbuse(supabase, { installId, uploadId, payloadHash, reason: 'unknown_or_revoked_install' });
+    logSecurityEvent({ endpoint: 'espresso-rl-ingest', installId, uploadId, reason: 'unknown_or_revoked_install' });
     return jsonResponse(403, { error: 'unknown or revoked upload credential' });
   }
 
-  const expectedSignature = await hmacSha256Hex(credential.upload_secret, `${timestampText}.${body}`);
-  if (!constantTimeEqual(signature, expectedSignature)) {
-    await logAbuse(supabase, { installId, uploadId, payloadHash, reason: 'invalid_signature' });
+  const sigValid = await verifyCredentialSignature({
+    credential,
+    authSchemeHeader,
+    timestampText,
+    body,
+    signatureHex: signature,
+  });
+  if (!sigValid) {
+    logSecurityEvent({ endpoint: 'espresso-rl-ingest', installId, uploadId, reason: 'invalid_signature' });
     return jsonResponse(403, { error: 'invalid signature' });
   }
 
-  // Dedup before spending rate-limit budget: a re-send of an already-queued
-  // upload is acknowledged without consuming the install's quota.
-  if (await uploadAlreadyQueued(supabase, installId, uploadId, payloadHash)) {
+  // Dedup before spending accepted-upload rate-limit budget: a re-send of an
+  // already-queued upload is acknowledged without consuming the install's quota.
+  if (await uploadAlreadyQueued(supabase, installId, uploadId, payloadHash.toLowerCase())) {
     return jsonResponse(202, { status: 'duplicate' });
   }
 
-  const sourceIpHash = await sourceIpDigest(request);
   const rate = await consumeRateLimits(supabase, installId, sourceIpHash);
   if (!rate.ok) {
-    await logAbuse(supabase, {
+    logSecurityEvent({
+      endpoint: 'espresso-rl-ingest',
       installId,
       uploadId,
-      payloadHash,
-      sourceIpHash,
       reason: 'rate_limited',
       detail: { retry_after: rate.retryAfter },
     });
@@ -171,80 +193,60 @@ serve(async request => {
   try {
     payload = JSON.parse(body);
   } catch (_error) {
-    await logAbuse(supabase, { installId, uploadId, payloadHash, sourceIpHash, reason: 'invalid_json' });
+    logSecurityEvent({ endpoint: 'espresso-rl-ingest', installId, uploadId, reason: 'invalid_json' });
     return jsonResponse(400, { error: 'invalid JSON payload' });
   }
   if (!payload || Array.isArray(payload) || typeof payload !== 'object') {
-    await logAbuse(supabase, { installId, uploadId, payloadHash, sourceIpHash, reason: 'invalid_json_shape' });
+    logSecurityEvent({ endpoint: 'espresso-rl-ingest', installId, uploadId, reason: 'invalid_json_shape' });
     return jsonResponse(400, { error: 'payload must be an object' });
   }
 
   const validation = validatePayload(payload);
   if (!validation.ok) {
-    await logAbuse(supabase, {
+    logSecurityEvent({
+      endpoint: 'espresso-rl-ingest',
       installId,
       uploadId,
-      payloadHash,
-      sourceIpHash,
       reason: 'schema_validation_failed',
-      detail: { errors: validation.errors },
+      detail: { errors: validation.errors.slice(0, 10) },
     });
     return jsonResponse(400, { error: validation.errors.join('; ') });
   }
   if (payload.install_id !== undefined && payload.install_id !== installId) {
-    await logAbuse(supabase, {
+    logSecurityEvent({
+      endpoint: 'espresso-rl-ingest',
       installId,
       uploadId,
-      payloadHash,
-      sourceIpHash,
       reason: 'install_id_mismatch',
-      detail: { payload_install_id: String(payload.install_id) },
     });
     return jsonResponse(403, { error: 'payload install_id does not match upload credential' });
   }
   const sanitizedPayload = sanitizePayload(payload);
   sanitizedPayload.install_id = installId;
 
-  const queueRow = {
-    install_id: installId,
-    upload_id: uploadId,
-    upload_token_id: tokenId,
-    payload_hash: payloadHash,
-    local_record_type: validation.localRecordType,
-    local_record_id: validation.localRecordId,
-    event_type: sanitizedPayload.event_type,
-    payload_json: sanitizedPayload,
-    client_timestamp: timestamp,
-    status: 'queued',
-    mirror_error: null,
-    mirror_claimed_by: null,
-    mirror_claimed_at: null,
-    mirror_claim_expires_at: null,
-    mirror_completed_at: null,
-    mirror_attempt_count: 0,
-    source_ip_hash: sourceIpHash,
-    validation_summary: { initial_validation: 'accepted' },
-  };
-  const queued = validation.localRecordType === 'recommendation'
-    ? await supabase.from('raw_upload_queue').upsert(queueRow, { onConflict: 'install_id,upload_id' })
-    : await supabase.from('raw_upload_queue').insert(queueRow);
-  const { error } = queued;
+  const { data: queueStatus, error } = await supabase.rpc('espressorl_enqueue_raw_upload', {
+    p_install_id: installId,
+    p_upload_id: uploadId,
+    p_upload_token_id: tokenId,
+    p_payload_hash: payloadHash.toLowerCase(),
+    p_local_record_type: validation.localRecordType,
+    p_local_record_id: validation.localRecordId,
+    p_event_type: String(sanitizedPayload.event_type),
+    p_payload_json: sanitizedPayload,
+    p_client_timestamp: timestamp,
+  });
   if (error) {
-    if (error.code === '23505') {
-      return jsonResponse(202, { status: 'duplicate' });
-    }
-    await logAbuse(supabase, {
+    logSecurityEvent({
+      endpoint: 'espresso-rl-ingest',
       installId,
       uploadId,
-      payloadHash,
-      sourceIpHash,
       reason: 'queue_insert_failed',
-      detail: { code: error.code, message: error.message },
+      detail: { code: error.code },
     });
     return jsonResponse(500, { error: 'failed to queue upload' });
   }
 
-  return jsonResponse(202, { status: 'queued' });
+  return jsonResponse(202, { status: queueStatus === 'duplicate' ? 'duplicate' : 'queued' });
 });
 
 function validatePayload(payload: JsonRecord): {
@@ -320,7 +322,6 @@ function validateShotRecord(payload: JsonRecord, errors: string[]) {
   optionalEnum(payload, 'grinder_calibration_mode', ['uncalibrated', 'relative_calibrated', 'absolute_display_calibrated'], errors);
   optionalEnum(payload, 'grinder_adjustment_mode', ['stepped', 'stepless'], errors);
   optionalEnum(payload, 'step_direction', ['higher_is_finer', 'higher_is_coarser'], errors);
-  optionalString(payload, 'reference_label', 80, errors);
   optionalNumberRange(payload, 'microns_per_step', 0.1, 100, errors);
   optionalNumberRange(payload, 'relative_grind_steps_from_reference', -10_000, 10_000, errors);
   optionalNumberRange(payload, 'relative_grind_um_from_reference', -1_000_000, 1_000_000, errors);
@@ -354,11 +355,9 @@ function validateShotRecord(payload: JsonRecord, errors: string[]) {
   optionalString(payload, 'pump_flow_source', 80, errors);
   optionalString(payload, 'pump_flow_units', 40, errors);
   optionalString(payload, 'profile_id', 120, errors);
-  optionalString(payload, 'profile_label', 120, errors);
   optionalString(payload, 'profile_type', 80, errors);
   optionalIntegerRange(payload, 'profile_phase_count', 0, 100, errors);
   optionalIntegerRange(payload, 'final_phase_index', 0, 100, errors);
-  optionalString(payload, 'final_phase_name', 120, errors);
   optionalEnum(payload, 'final_phase_type', ['preinfusion', 'brew'], errors);
   optionalNumberRange(payload, 'final_phase_elapsed_s', 0, 600, errors);
   optionalEnum(payload, 'final_pump_target', ['simple', 'pressure', 'flow'], errors);
@@ -407,7 +406,6 @@ function validateRecommendationRecord(payload: JsonRecord, errors: string[]) {
   optionalEnum(payload, 'grinder_calibration_mode', ['uncalibrated', 'relative_calibrated', 'absolute_display_calibrated'], errors);
   optionalEnum(payload, 'grinder_adjustment_mode', ['stepped', 'stepless'], errors);
   optionalEnum(payload, 'step_direction', ['higher_is_finer', 'higher_is_coarser'], errors);
-  optionalString(payload, 'reference_label', 80, errors);
   optionalNumberRange(payload, 'microns_per_step', 0.1, 100, errors);
   optionalNumberRange(payload, 'current_absolute_step', -10_000, 10_000, errors);
   optionalNumberRange(payload, 'absolute_reference_step', -10_000, 10_000, errors);
@@ -417,7 +415,6 @@ function validateRecommendationRecord(payload: JsonRecord, errors: string[]) {
   requirePositiveNumber(payload, 'target_ratio', errors);
   optionalEnum(payload, 'mode', ['cpbo_global_previous', 'cpbo_best_incumbent'], errors);
   optionalNumberRange(payload, 'confidence', 0, 1, errors);
-  optionalString(payload, 'reason', 500, errors);
   optionalEnum(payload, 'status', ['pending', 'shown', 'accepted', 'edited', 'ignored', 'expired', 'used', 'superseded'], errors);
   optionalIntegerRange(payload, 'shown_count', 0, 1_000_000, errors);
   optionalTimestamp(payload, 'accepted_at', errors);
@@ -447,7 +444,6 @@ function validateRecommendationRecord(payload: JsonRecord, errors: string[]) {
   optionalTimestamp(payload, 'apply_acknowledged_at', errors);
   optionalObject(payload, 'applied_fields', errors);
   optionalStringList(payload, 'manual_fields', errors);
-  optionalString(payload, 'apply_error', 500, errors);
   validateDerivedRatio(payload, 'target_ratio', 'target_yield_g', 'next_dose_g', errors);
   validateRecommendationTimestampOrder(payload, errors);
 }
@@ -991,7 +987,13 @@ function channelNumericFinite(channel: unknown[]): boolean {
 }
 
 function rejectUnknownFields(payload: JsonRecord, allowed: Set<string>, errors: string[]) {
-  const unknown = Object.keys(payload).filter(key => !allowed.has(key)).sort();
+  const disallowed = Object.keys(payload).filter(key => disallowedFreeTextFields.has(key)).sort();
+  for (const fieldName of disallowed) {
+    errors.push(`${fieldName} is disallowed in minimized community uploads`);
+  }
+  const unknown = Object.keys(payload)
+    .filter(key => !allowed.has(key) && !disallowedFreeTextFields.has(key))
+    .sort();
   if (unknown.length > 0) {
     errors.push(`unknown fields: ${unknown.slice(0, 10).join(', ')}`);
   }
@@ -1005,7 +1007,7 @@ function sanitizePayload(payload: JsonRecord): JsonRecord {
       : allowedComparisonFields;
   const sanitized: JsonRecord = {};
   for (const key of allowed) {
-    if (Object.prototype.hasOwnProperty.call(payload, key)) {
+    if (!disallowedFreeTextFields.has(key) && Object.prototype.hasOwnProperty.call(payload, key)) {
       sanitized[key] = payload[key];
     }
   }
@@ -1017,24 +1019,41 @@ function safeIdentifier(value: string): boolean {
 }
 
 async function lookupCredential(
-  supabase: ReturnType<typeof createClient>,
+  supabase: NonNullable<ReturnType<typeof createPublicIngestClient>>,
   installId: string,
   tokenId: string,
 ) {
-  const { data, error } = await supabase
-    .from('espressorl_upload_credentials')
-    .select('upload_secret, community_upload_enabled, revoked_at')
-    .eq('install_id', installId)
-    .eq('upload_token_id', tokenId)
-    .maybeSingle();
-  if (error || !data || !data.community_upload_enabled || data.revoked_at) {
+  const { data, error } = await supabase.rpc('espressorl_lookup_credential', {
+    p_install_id: installId,
+    p_upload_token_id: tokenId,
+  });
+  const row = Array.isArray(data) ? data[0] : data;
+  if (error || !row) {
     return null;
   }
-  return data as { upload_secret: string };
+  return row as { auth_scheme?: string; ed25519_public_key?: string | null; upload_secret?: string | null };
+}
+
+async function consumePreAuthIpLimit(
+  supabase: NonNullable<ReturnType<typeof createPublicIngestClient>>,
+  sourceIpHash: string,
+): Promise<{ ok: boolean; retryAfter: number }> {
+  const now = new Date();
+  const minuteBucket = new Date(Math.floor(now.getTime() / 60_000) * 60_000).toISOString();
+  const retryAfter = secondsToNextMinute(now);
+  const { data, error } = await supabase.rpc('espressorl_consume_rate_limit', {
+    p_scope: `ip-preauth:${sourceIpHash}:minute`,
+    p_bucket_start: minuteBucket,
+    p_limit: IP_PREAUTH_MINUTE_LIMIT,
+  });
+  if (error || data !== true) {
+    return { ok: false, retryAfter };
+  }
+  return { ok: true, retryAfter: 0 };
 }
 
 async function consumeRateLimits(
-  supabase: ReturnType<typeof createClient>,
+  supabase: NonNullable<ReturnType<typeof createPublicIngestClient>>,
   installId: string,
   sourceIpHash: string,
 ): Promise<{ ok: boolean; retryAfter: number }> {
@@ -1062,20 +1081,18 @@ async function consumeRateLimits(
 }
 
 async function uploadAlreadyQueued(
-  supabase: ReturnType<typeof createClient>,
+  supabase: NonNullable<ReturnType<typeof createPublicIngestClient>>,
   installId: string,
   uploadId: string,
   payloadHash: string,
 ): Promise<boolean> {
-  const { data, error } = await supabase
-    .from('raw_upload_queue')
-    .select('upload_id')
-    .eq('install_id', installId)
-    .eq('upload_id', uploadId)
-    .eq('payload_hash', payloadHash)
-    .maybeSingle();
-  // Fail open on error: the insert's unique constraint still dedups (23505 -> 202).
-  return !error && data !== null;
+  const { data, error } = await supabase.rpc('espressorl_check_upload_duplicate', {
+    p_install_id: installId,
+    p_upload_id: uploadId,
+    p_payload_hash: payloadHash,
+  });
+  // Fail open on error: the RPC unique constraint still dedups cleanly.
+  return !error && data === true;
 }
 
 function secondsToNextMinute(now: Date): number {
@@ -1085,70 +1102,6 @@ function secondsToNextMinute(now: Date): number {
 function secondsToNextUtcDay(now: Date): number {
   const next = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1);
   return Math.max(1, Math.ceil((next - now.getTime()) / 1000));
-}
-
-async function logAbuse(
-  supabase: ReturnType<typeof createClient>,
-  event: {
-    installId?: string;
-    uploadId?: string;
-    payloadHash?: string;
-    sourceIpHash?: string;
-    reason: string;
-    detail?: JsonRecord;
-  },
-) {
-  await supabase.from('espressorl_abuse_events').insert({
-    install_id: event.installId || null,
-    upload_id: event.uploadId || null,
-    payload_hash: event.payloadHash || null,
-    source_ip_hash: event.sourceIpHash || null,
-    reason: event.reason,
-    detail: event.detail || {},
-  });
-}
-
-async function sourceIpDigest(request: Request): Promise<string> {
-  const raw =
-    request.headers.get('x-forwarded-for') ||
-    request.headers.get('cf-connecting-ip') ||
-    'unknown';
-  return sha256Hex(raw.split(',')[0].trim());
-}
-
-async function sha256Hex(value: string): Promise<string> {
-  const data = new TextEncoder().encode(value);
-  const hash = await crypto.subtle.digest('SHA-256', data);
-  return hex(hash);
-}
-
-async function hmacSha256Hex(secret: string, value: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(value));
-  return hex(signature);
-}
-
-function constantTimeEqual(left: string, right: string): boolean {
-  if (left.length !== right.length) {
-    return false;
-  }
-  let diff = 0;
-  for (let i = 0; i < left.length; i += 1) {
-    diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
-  }
-  return diff === 0;
-}
-
-function hex(buffer: ArrayBuffer): string {
-  return Array.from(new Uint8Array(buffer))
-    .map(byte => byte.toString(16).padStart(2, '0'))
-    .join('');
 }
 
 function header(request: Request, name: string): string {

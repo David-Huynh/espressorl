@@ -46,6 +46,11 @@ class TrajectoryPriorTrainingConfig:
     max_prior_scale: float = MAX_PRIOR_SCALE
     decay_comparisons: float = DEFAULT_LOCAL_DECAY_COMPARISONS
     max_lbfgs_iters: int = 120
+    enable_byzantine_robustness: bool = True
+    byzantine_huber_k: float = 1.5
+    byzantine_quarantine_acc: float = 0.30
+    byzantine_soft_acc: float = 0.45
+    min_consensus_install_fraction: float = 0.60
 
 
 def _standardize_features(
@@ -293,6 +298,147 @@ def _build_pair_arrays(
     )
 
 
+def _byzantine_robust_install_weights(
+    x_new: np.ndarray,
+    x_anc: np.ndarray,
+    labels: np.ndarray,
+    weights: np.ndarray,
+    installs: Sequence[str],
+    cfg: TrajectoryPriorTrainingConfig,
+) -> tuple[np.ndarray, tuple[str, ...]]:
+    """Byzantine-robust leave-one-install-out agreement & Huber outlier down-weighting.
+
+    Uses a coordinate-wise median of per-install models (high breakdown point) on
+    pass 1 followed by leave-one-install-out consensus re-evaluation on pass 2 so
+    coordinated label-flipping Sybil installs are suppressed down to ~0 weight
+    without leaking held-out labels.
+    """
+    base_w = np.asarray(weights, dtype=np.float64).copy()
+    if not cfg.enable_byzantine_robustness or len(base_w) == 0:
+        return base_w, ()
+
+    unique_installs = sorted(set(installs))
+    if len(unique_installs) < 3:
+        return base_w, ()
+
+    all_x = np.vstack([x_new, x_anc])
+    mean, scale = _compute_robust_stats(all_x)
+    z_new = _standardize_features(x_new, mean, scale)
+    z_anc = _standardize_features(x_anc, mean, scale)
+    d_lin = z_new - z_anc
+    d_quad = (z_new * z_new) - (z_anc * z_anc)
+    zero_theta = np.zeros(2 * TRAJECTORY_FEATURE_DIM, dtype=np.float64)
+
+    # Fit strongly regularized per-install models for coordinate-wise median consensus.
+    per_install_cfg = TrajectoryPriorTrainingConfig(
+        sigma_pref=cfg.sigma_pref,
+        jnd_gamma=cfg.jnd_gamma,
+        l2_linear=cfg.l2_linear * 2.0,
+        l2_quad=cfg.l2_quad * 2.0,
+        max_positive_quad=cfg.max_positive_quad,
+        max_lbfgs_iters=min(60, cfg.max_lbfgs_iters),
+    )
+    inst_masks: dict[str, np.ndarray] = {
+        inst: np.asarray([g == inst for g in installs], dtype=bool)
+        for inst in unique_installs
+    }
+    inst_thetas: dict[str, np.ndarray] = {}
+    for inst in unique_installs:
+        mask = inst_masks[inst]
+        if int(np.sum(labels[mask] != 1)) >= 2:
+            wl, wq = fit_jnd_trajectory_weights(z_new[mask], z_anc[mask], labels[mask], base_w[mask], per_install_cfg)
+            inst_thetas[inst] = np.concatenate([wl, wq])
+
+    multipliers: dict[str, float] = {inst: 1.0 for inst in unique_installs}
+
+    for pass_idx in range(2):
+        inst_losses: dict[str, float] = {}
+        inst_null_losses: dict[str, float] = {}
+        inst_accs: dict[str, float] = {}
+        inst_dec_counts: dict[str, int] = {}
+
+        cur_w = np.array(
+            [base_w[i] * multipliers[installs[i]] for i in range(len(base_w))],
+            dtype=np.float64,
+        )
+
+        for inst in unique_installs:
+            val_mask = inst_masks[inst]
+            tr_mask = ~val_mask
+            if int(np.sum(val_mask)) < 1:
+                continue
+
+            if pass_idx == 0 and len(inst_thetas) >= 4:
+                other_thetas = [theta for other, theta in inst_thetas.items() if other != inst]
+                ref_theta = np.median(np.vstack(other_thetas), axis=0)
+            else:
+                if float(np.sum(cur_w[tr_mask])) <= 1e-12:
+                    continue
+                wl, wq = fit_jnd_trajectory_weights(
+                    z_new[tr_mask],
+                    z_anc[tr_mask],
+                    labels[tr_mask],
+                    cur_w[tr_mask],
+                    cfg,
+                )
+                ref_theta = np.concatenate([wl, wq])
+
+            loss, acc = _pair_log_loss_and_acc(
+                ref_theta,
+                d_lin[val_mask],
+                d_quad[val_mask],
+                labels[val_mask],
+                base_w[val_mask],
+                cfg,
+            )
+            null_loss, _ = _pair_log_loss_and_acc(
+                zero_theta,
+                d_lin[val_mask],
+                d_quad[val_mask],
+                labels[val_mask],
+                base_w[val_mask],
+                cfg,
+            )
+            inst_losses[inst] = loss
+            inst_null_losses[inst] = null_loss
+            inst_accs[inst] = acc
+            inst_dec_counts[inst] = int(np.sum(labels[val_mask] != 1))
+
+        if len(inst_losses) < 3:
+            break
+
+        loss_vals = np.asarray(list(inst_losses.values()), dtype=np.float64)
+        med_loss = float(np.median(loss_vals))
+        mad = float(np.median(np.abs(loss_vals - med_loss)))
+        robust_scale = max(1.4826 * mad, 0.20)
+
+        for inst in unique_installs:
+            if inst not in inst_losses:
+                continue
+            excess = max(0.0, (inst_losses[inst] - med_loss) / robust_scale)
+            huber_w = 1.0 if excess <= cfg.byzantine_huber_k else (cfg.byzantine_huber_k / excess)
+            acc = inst_accs[inst]
+            n_dec = inst_dec_counts[inst]
+            worse_than_null = inst_losses[inst] > inst_null_losses[inst] + 0.03
+            if n_dec >= 3 and worse_than_null and acc < cfg.byzantine_soft_acc:
+                if acc <= cfg.byzantine_quarantine_acc:
+                    multipliers[inst] = 0.0
+                else:
+                    span = max(cfg.byzantine_soft_acc - cfg.byzantine_quarantine_acc, 1e-6)
+                    multipliers[inst] = huber_w * ((acc - cfg.byzantine_quarantine_acc) / span)
+            else:
+                multipliers[inst] = huber_w
+
+    adjusted = np.array(
+        [base_w[i] * multipliers[installs[i]] for i in range(len(base_w))],
+        dtype=np.float64,
+    )
+    if float(np.sum(adjusted)) > 1e-12:
+        adjusted = _cap_install_weights(installs, adjusted, cfg.max_install_weight_share)
+    flagged = tuple(sorted(inst for inst, mult in multipliers.items() if mult < 0.75))
+    return adjusted, flagged
+
+
 def _group_cv_evaluate(
     x_new: np.ndarray,
     x_anc: np.ndarray,
@@ -300,6 +446,8 @@ def _group_cv_evaluate(
     weights: np.ndarray,
     groups: Sequence[str],
     cfg: TrajectoryPriorTrainingConfig,
+    *,
+    installs: Sequence[str] | None = None,
 ) -> tuple[float, float, float]:
     """Leave-one-group-out CV returning (mean_cv_loss, null_loss, pairwise_accuracy)."""
     unique_groups = sorted(set(groups))
@@ -315,11 +463,11 @@ def _group_cv_evaluate(
         )
         return null_loss, null_loss, 0.5
 
-    total_w = 0.0
-    total_cv_loss = 0.0
-    total_null_loss = 0.0
-    decisive_w = 0.0
-    decisive_ok = 0.0
+    fold_losses: list[float] = []
+    fold_nulls: list[float] = []
+    fold_accs: list[float] = []
+    fold_weights: list[float] = []
+    fold_dec_weights: list[float] = []
     zero_theta = np.zeros(2 * TRAJECTORY_FEATURE_DIM, dtype=np.float64)
 
     for g in unique_groups:
@@ -327,11 +475,23 @@ def _group_cv_evaluate(
         tr_mask = ~val_mask
         if int(np.sum(tr_mask)) < 2 or int(np.sum(val_mask)) < 1:
             continue
+        tr_w = weights[tr_mask]
+        if cfg.enable_byzantine_robustness and installs is not None:
+            tr_installs = [installs[i] for i in range(len(installs)) if tr_mask[i]]
+            if len(set(tr_installs)) >= 3:
+                tr_w, _ = _byzantine_robust_install_weights(
+                    x_new[tr_mask],
+                    x_anc[tr_mask],
+                    labels[tr_mask],
+                    tr_w,
+                    tr_installs,
+                    cfg,
+                )
         tr_all = np.vstack([x_new[tr_mask], x_anc[tr_mask]])
         mean, scale = _compute_robust_stats(tr_all)
         z_new_tr = _standardize_features(x_new[tr_mask], mean, scale)
         z_anc_tr = _standardize_features(x_anc[tr_mask], mean, scale)
-        w_lin, w_quad = fit_jnd_trajectory_weights(z_new_tr, z_anc_tr, labels[tr_mask], weights[tr_mask], cfg)
+        w_lin, w_quad = fit_jnd_trajectory_weights(z_new_tr, z_anc_tr, labels[tr_mask], tr_w, cfg)
         theta = np.concatenate([w_lin, w_quad])
 
         z_new_va = _standardize_features(x_new[val_mask], mean, scale)
@@ -341,22 +501,61 @@ def _group_cv_evaluate(
         fold_w = float(np.sum(weights[val_mask]))
         fold_loss, fold_acc = _pair_log_loss_and_acc(theta, d_lin_va, d_quad_va, labels[val_mask], weights[val_mask], cfg)
         null_loss, _ = _pair_log_loss_and_acc(zero_theta, d_lin_va, d_quad_va, labels[val_mask], weights[val_mask], cfg)
-
-        total_cv_loss += fold_w * fold_loss
-        total_null_loss += fold_w * null_loss
-        total_w += fold_w
-
         fold_dec_w = float(np.sum(weights[val_mask][labels[val_mask] != 1]))
-        decisive_w += fold_dec_w
-        decisive_ok += fold_dec_w * fold_acc
 
+        fold_losses.append(fold_loss)
+        fold_nulls.append(null_loss)
+        fold_accs.append(fold_acc)
+        fold_weights.append(fold_w)
+        fold_dec_weights.append(fold_dec_w)
+
+    if not fold_losses:
+        return 1.0, 1.0, 0.5
+
+    # Symmetric trimmed-mean across groups when Byzantine robustness is enabled and
+    # enough groups exist (>= 5): trims both tails equally (unbiased under null
+    # noise, ~30% breakdown point against unbounded-loss label-flipping Sybils).
+    # Also enforce a Byzantine majority quorum: the median group cannot be worse
+    # than the trimmed estimate (so a majority of noisy/poisoned installs cannot
+    # be rescued by a small minority of high-gain folds).
+    n_folds = len(fold_losses)
+    trim_k = int(math.floor(0.30 * n_folds)) if (cfg.enable_byzantine_robustness and installs is not None and n_folds >= 5) else 0
+    if trim_k > 0 and n_folds - 2 * trim_k >= 1:
+        order_gain = sorted(range(n_folds), key=lambda idx: fold_nulls[idx] - fold_losses[idx])
+        kept = order_gain[trim_k : n_folds - trim_k]
+    else:
+        kept = list(range(n_folds))
+
+    total_w = sum(fold_weights[i] for i in kept)
     if total_w <= 1e-12:
         return 1.0, 1.0, 0.5
-    return (
-        total_cv_loss / total_w,
-        total_null_loss / total_w,
-        (decisive_ok / decisive_w) if decisive_w > 1e-12 else 0.5,
-    )
+    mean_cv_loss = sum(fold_weights[i] * fold_losses[i] for i in kept) / total_w
+    mean_null_loss = sum(fold_weights[i] * fold_nulls[i] for i in kept) / total_w
+    dec_w = sum(fold_dec_weights[i] for i in kept)
+    mean_acc = (sum(fold_dec_weights[i] * fold_accs[i] for i in kept) / dec_w) if dec_w > 1e-12 else 0.5
+
+    if cfg.enable_byzantine_robustness and installs is not None and n_folds >= 4:
+        gains = [fold_nulls[i] - fold_losses[i] for i in range(n_folds)]
+        median_gain = float(np.median(gains))
+        median_acc = float(np.median(fold_accs))
+        # Take the conservative minimum of trimmed mean and strict majority median.
+        effective_gain = min(mean_null_loss - mean_cv_loss, median_gain)
+        mean_cv_loss = mean_null_loss - effective_gain
+        mean_acc = min(mean_acc, median_acc)
+
+        # BFT supermajority quorum (tolerates f < n/3 Byzantine installs):
+        # at least `min_consensus_install_fraction` (default 60%) of distinct
+        # installs must genuinely improve over the null model.
+        consistent_folds = sum(
+            1
+            for i in range(n_folds)
+            if (fold_nulls[i] - fold_losses[i]) > 0.0 and fold_accs[i] >= cfg.min_cv_accuracy
+        )
+        if (consistent_folds / float(n_folds)) < cfg.min_consensus_install_fraction:
+            mean_cv_loss = max(mean_cv_loss, mean_null_loss)
+            mean_acc = min(mean_acc, 0.5)
+
+    return mean_cv_loss, mean_null_loss, mean_acc
 
 
 def train_trajectory_taste_prior(
@@ -409,11 +608,22 @@ def train_trajectory_taste_prior(
             validation_report=report,
         )
 
-    cv_loss, null_loss, cv_acc = _group_cv_evaluate(x_new, x_anc, labels, weights, installs, config)
+    cv_loss, null_loss, cv_acc = _group_cv_evaluate(
+        x_new, x_anc, labels, weights, installs, config, installs=installs
+    )
     skill_gain = null_loss - cv_loss
     cross_profile_acc: float | None = None
     if distinct_profiles >= 2:
-        _, _, cross_profile_acc = _group_cv_evaluate(x_new, x_anc, labels, weights, profiles, config)
+        _, _, cross_profile_acc = _group_cv_evaluate(
+            x_new, x_anc, labels, weights, profiles, config, installs=installs
+        )
+
+    robust_weights, downweighted_installs = _byzantine_robust_install_weights(
+        x_new, x_anc, labels, weights, installs, config
+    )
+    effective_installs = len({inst for i, inst in enumerate(installs) if robust_weights[i] > 1e-9})
+    if effective_installs < config.min_distinct_installs:
+        reasons.append(f"insufficient_consistent_installs:{effective_installs}<{config.min_distinct_installs}")
 
     if skill_gain < config.min_cv_skill_gain_nats:
         reasons.append(f"cv_skill_gain_below_threshold:{skill_gain:.4f}<{config.min_cv_skill_gain_nats:.4f}")
@@ -432,6 +642,8 @@ def train_trajectory_taste_prior(
         skill_gain_nats=skill_gain,
         pairwise_accuracy=cv_acc,
         cross_profile_accuracy=cross_profile_acc,
+        flagged_outlier_installs=len(downweighted_installs),
+        downweighted_installs=downweighted_installs,
     )
 
     all_x = np.vstack([x_new, x_anc])
@@ -455,7 +667,7 @@ def train_trajectory_taste_prior(
 
     z_new_all = _standardize_features(x_new, feat_mean, feat_scale)
     z_anc_all = _standardize_features(x_anc, feat_mean, feat_scale)
-    w_lin_g, w_quad_g = fit_jnd_trajectory_weights(z_new_all, z_anc_all, labels, weights, config)
+    w_lin_g, w_quad_g = fit_jnd_trajectory_weights(z_new_all, z_anc_all, labels, robust_weights, config)
 
     buckets: list[GoalPriorBucket] = [
         GoalPriorBucket(
@@ -466,7 +678,7 @@ def train_trajectory_taste_prior(
             prior_scale=scale_global,
             confidence=conf_global,
             comparison_count=total_pairs,
-            install_count=distinct_installs,
+            install_count=effective_installs,
         )
     ]
 
@@ -489,13 +701,16 @@ def train_trajectory_taste_prior(
         n_inst = len(set(g_inst))
         if n_g < config.min_custom_bucket_comparisons or n_inst < config.min_custom_bucket_installs:
             continue
-        g_cv_loss, g_null_loss, g_cv_acc = _group_cv_evaluate(gx_new, gx_anc, g_lbl, g_w, g_inst, config)
+        g_cv_loss, g_null_loss, g_cv_acc = _group_cv_evaluate(
+            gx_new, gx_anc, g_lbl, g_w, g_inst, config, installs=g_inst
+        )
         g_skill = g_null_loss - g_cv_loss
         if g_skill < config.min_cv_skill_gain_nats or g_cv_acc < config.min_cv_accuracy:
             continue
+        g_robust_w, _ = _byzantine_robust_install_weights(gx_new, gx_anc, g_lbl, g_w, g_inst, config)
         gz_new = _standardize_features(gx_new, feat_mean, feat_scale)
         gz_anc = _standardize_features(gx_anc, feat_mean, feat_scale)
-        gw_lin, gw_quad = fit_jnd_trajectory_weights(gz_new, gz_anc, g_lbl, g_w, config)
+        gw_lin, gw_quad = fit_jnd_trajectory_weights(gz_new, gz_anc, g_lbl, g_robust_w, config)
         g_conf = float(np.clip((g_skill / 0.15) * (1.0 - math.exp(-n_g / 30.0)), 0.10, 1.0))
         g_scale = float(np.clip(config.max_prior_scale * g_conf, 0.05, config.max_prior_scale))
         buckets.append(

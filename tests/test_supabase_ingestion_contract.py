@@ -7,12 +7,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATION = ROOT / "supabase" / "migrations" / "202605290001_espresso_rl_raw_queue.sql"
 FUNCTION = ROOT / "supabase" / "functions" / "espresso-rl-ingest" / "index.ts"
+SHARED_SECURITY = ROOT / "supabase" / "functions" / "_shared" / "security.ts"
+DENO_CONFIG = ROOT / "supabase" / "functions" / "deno.json"
 GRINDER_SEARCH_FUNCTION = (
     ROOT / "supabase" / "functions" / "espresso-rl-grinder-search" / "index.ts"
 )
 CONFIG = ROOT / "supabase" / "config.toml"
 RATE_LIMIT_MIGRATION = (
     ROOT / "supabase" / "migrations" / "202605310001_espressorl_rate_limit_no_overcount.sql"
+)
+SECURITY_HARDENING_MIGRATION = (
+    ROOT / "supabase" / "migrations" / "202607150001_espressorl_security_hardening.sql"
 )
 GRINDER_CATALOG_MIGRATION = (
     ROOT / "supabase" / "migrations" / "202606250001_espressorl_grinder_catalog.sql"
@@ -47,12 +52,13 @@ class SupabaseIngestionContractTests(unittest.TestCase):
         self.assertIn("request.method !== 'GET'", source)
         self.assertIn("MAX_QUERY_LENGTH = 80", source)
         self.assertIn("MAX_LIMIT = 10", source)
-        self.assertIn("espressorl_grinder_aliases", source)
-        self.assertIn("espressorl_grinder_catalog", source)
+        self.assertIn("espressorl_search_grinder_catalog", source)
+        self.assertIn("rotatingPepperIpDigest", source)
         self.assertIn("min_steps", source)
         self.assertIn("metadata_json", source)
         self.assertIn("espressorl_consume_rate_limit", source)
         self.assertIn("'Access-Control-Allow-Origin': '*'", source)
+        self.assertNotIn(".from('espressorl_grinder_aliases')", source)
 
     def test_scalar_bo_prior_catalog_and_search_endpoint_are_removed(self) -> None:
         config = CONFIG.read_text()
@@ -84,30 +90,52 @@ class SupabaseIngestionContractTests(unittest.TestCase):
 
     def test_edge_function_verifies_signed_upload_before_queue_insert(self) -> None:
         source = FUNCTION.read_text()
+        shared = SHARED_SECURITY.read_text()
+        deno_cfg = DENO_CONFIG.read_text()
 
         for required_header in (
             "x-espressorl-install-id",
             "x-espressorl-upload-id",
             "x-espressorl-timestamp",
             "x-espressorl-signature",
+            "x-espressorl-auth-scheme",
             "x-espressorl-payload-hash",
         ):
             self.assertIn(required_header, source)
 
+        # Pinned dependency version (no floating @2).
+        self.assertIn("@supabase/supabase-js@2.49.4", shared)
+        self.assertIn("@supabase/supabase-js@2.49.4", deno_cfg)
+        self.assertNotIn("@supabase/supabase-js@2'", source)
+        self.assertNotIn("@supabase/supabase-js@2'", shared)
+
+        # Trusted IP extraction + rotating-pepper HMAC + streaming 128 KiB body cap.
+        self.assertIn("MAX_UPLOAD_PAYLOAD_BYTES = 131_072", shared)
+        self.assertIn("cf-connecting-ip", shared)
+        self.assertIn("hops[hops.length - 1]", shared)
+        self.assertIn("rotatingPepperIpDigest", source)
+        self.assertIn("readBoundedText", source)
+        self.assertIn("consumePreAuthIpLimit", source)
+
+        # Ed25519 + legacy HMAC verification and append-only RPCs (zero direct table mutations or DB abuse floods).
         self.assertIn("lookupCredential", source)
-        self.assertIn("hmacSha256Hex", source)
-        self.assertIn("constantTimeEqual", source)
+        self.assertIn("verifyCredentialSignature", source)
+        self.assertIn("verifyEd25519Hex", shared)
+        self.assertIn("hmacSha256Hex", shared)
+        self.assertIn("constantTimeEqual", shared)
         self.assertIn("payload hash mismatch", source)
         self.assertIn("timestamp out of range", source)
         self.assertIn("payload install_id does not match upload credential", source)
-        self.assertIn("request.headers.get('content-length')", source)
         self.assertIn("SHA256_HEX.test(payloadHash)", source)
         self.assertIn("sanitizedPayload.install_id = installId", source)
         self.assertIn("consumeRateLimits", source)
-        self.assertIn(".from('raw_upload_queue').insert", source)
-        self.assertIn(".from('raw_upload_queue').upsert", source)
-        self.assertIn("onConflict: 'install_id,upload_id'", source)
-        self.assertIn("payload_json: sanitizedPayload", source)
+        self.assertIn("espressorl_enqueue_raw_upload", source)
+        self.assertIn("espressorl_lookup_credential", source)
+        self.assertIn("espressorl_check_upload_duplicate", source)
+        self.assertIn("disallowedFreeTextFields", source)
+        self.assertNotIn(".from('raw_upload_queue')", source)
+        self.assertNotIn(".from('espressorl_abuse_events')", source)
+        self.assertNotIn("source_ip_hash:", source)
         self.assertNotIn(".from('validated_shots').insert", source)
         self.assertNotIn(".from('community_priors').insert", source)
         self.assertNotIn(".from('training_dataset').insert", source)
@@ -186,21 +214,20 @@ class SupabaseIngestionContractTests(unittest.TestCase):
 
         self.assertIn("uploadAlreadyQueued", source)
         self.assertIn("status: 'duplicate'", source)
-        self.assertIn(".eq('payload_hash', payloadHash)", source)
-        # A re-send must be detected before any rate-limit budget is spent.
+        self.assertIn("espressorl_check_upload_duplicate", source)
+        # A re-send must be detected before any accepted-upload rate-limit budget is spent.
         self.assertLess(
             source.index("uploadAlreadyQueued("),
             source.index("consumeRateLimits("),
         )
 
     def test_recommendation_uploads_update_one_remote_raw_row(self) -> None:
-        source = FUNCTION.read_text()
+        sql = SECURITY_HARDENING_MIGRATION.read_text()
 
-        self.assertIn("validation.localRecordType === 'recommendation'", source)
-        self.assertIn("mirror_claimed_by: null", source)
-        self.assertIn("mirror_completed_at: null", source)
-        self.assertIn("mirror_attempt_count: 0", source)
-        self.assertIn("status: 'queued'", source)
+        self.assertIn("IF p_local_record_type = 'recommendation' THEN", sql)
+        self.assertIn("ON CONFLICT (install_id, upload_id) DO UPDATE SET", sql)
+        self.assertIn("AND public.raw_upload_queue.status = 'queued'", sql)
+        self.assertIn("source_ip_hash = NULL", sql)
 
     def test_comparison_migration_expands_only_raw_queue_record_types(self) -> None:
         sql = COMPARISON_UPLOAD_MIGRATION.read_text()

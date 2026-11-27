@@ -136,13 +136,21 @@ class _PostgresCommunitySource:
 
 
 class _FilePriorStore:
-    def __init__(self, bin_path: Path, json_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        bin_path: Path,
+        json_path: Path | None = None,
+        signing_private_seed: bytes | None = None,
+    ) -> None:
         self._bin_path = bin_path
         self._json_path = json_path
+        self._signing_private_seed = signing_private_seed
 
     def save_artifact(self, artifact: TrajectoryTastePriorArtifact) -> None:
         self._bin_path.parent.mkdir(parents=True, exist_ok=True)
-        self._bin_path.write_bytes(encode_etp1(artifact))
+        self._bin_path.write_bytes(
+            encode_etp1(artifact, signing_private_seed=self._signing_private_seed)
+        )
         if self._json_path is not None:
             self._json_path.parent.mkdir(parents=True, exist_ok=True)
             self._json_path.write_text(json.dumps(artifact.to_dict(), indent=2), encoding="utf-8")
@@ -164,6 +172,11 @@ def main() -> int:
     parser.add_argument("--min-comparisons", type=int, default=20)
     parser.add_argument("--min-installs", type=int, default=3)
     parser.add_argument("--save-unapproved", action="store_true")
+    parser.add_argument(
+        "--signing-seed-env",
+        default="ESPRESSORL_PRIOR_SIGNING_SEED_HEX",
+        help="Environment variable holding optional 64-hex Ed25519 signing seed",
+    )
     args = parser.parse_args()
 
     if args.postgres:
@@ -174,16 +187,24 @@ def main() -> int:
     else:
         source = _JsonSnapshotSource(args.json)
 
+    signing_seed_hex = os.environ.get(args.signing_seed_env, "").strip()
+    signing_seed = bytes.fromhex(signing_seed_hex) if signing_seed_hex else None
+
     cfg = TrajectoryPriorTrainingConfig(
         min_comparisons=args.min_comparisons,
         min_distinct_installs=args.min_installs,
     )
-    store = _FilePriorStore(args.out_bin, args.out_json)
-    pipeline = CommunityTrajectoryPriorPipeline(source=source, store=store, config=cfg)
+    store = _FilePriorStore(args.out_bin, args.out_json, signing_private_seed=signing_seed)
+    pipeline = CommunityTrajectoryPriorPipeline(
+        source=source,
+        store=store,
+        config=cfg,
+        signing_private_seed=signing_seed,
+    )
     result = pipeline.run(save_unapproved=args.save_unapproved)
 
     if args.export_golden is not None:
-        fixture = build_trajectory_prior_golden_fixture(result.artifact)
+        fixture = build_trajectory_prior_golden_fixture(result.artifact, signing_private_seed=signing_seed)
         args.export_golden.parent.mkdir(parents=True, exist_ok=True)
         args.export_golden.write_text(json.dumps(fixture, indent=2), encoding="utf-8")
 

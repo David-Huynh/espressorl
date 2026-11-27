@@ -9,6 +9,11 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from espresso_rl.domain.ed25519 import (
+    ED25519_SIGNATURE_BYTES,
+    sign as ed25519_sign,
+    verify as ed25519_verify,
+)
 from espresso_rl.domain.taste_goal import TasteGoal
 
 ETP1_MAGIC = 0x31505445  # "ETP1" little-endian
@@ -16,6 +21,8 @@ ETP1_VERSION = 1
 ETP1_HEADER_SIZE = 16
 ETP1_MAX_BYTES = 4096
 ETP1_MAX_GOAL_BUCKETS = 8
+ETP1_FLAG_SIGNED = 0x0001
+ETP1_SIGNATURE_SIZE = ED25519_SIGNATURE_BYTES  # 64 bytes trailing Ed25519 signature when ETP1_FLAG_SIGNED is set
 
 TRAJECTORY_FEATURE_NAMES: tuple[str, ...] = (
     "brew_ratio",
@@ -406,6 +413,8 @@ class PriorCrossValidationReport:
     skill_gain_nats: float
     pairwise_accuracy: float
     cross_profile_accuracy: float | None = None
+    flagged_outlier_installs: int = 0
+    downweighted_installs: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -421,6 +430,8 @@ class PriorCrossValidationReport:
             "cross_profile_accuracy": (
                 None if self.cross_profile_accuracy is None else round(self.cross_profile_accuracy, 6)
             ),
+            "flagged_outlier_installs": int(self.flagged_outlier_installs),
+            "downweighted_install_count": len(self.downweighted_installs),
         }
 
 
@@ -535,8 +546,17 @@ def evaluate_trajectory_prior(
     return float(weight * math.tanh(raw_score))
 
 
-def encode_etp1(artifact: TrajectoryTastePriorArtifact) -> bytes:
-    """Encode TrajectoryTastePriorArtifact into deterministic little-endian ETP1 binary."""
+def encode_etp1(
+    artifact: TrajectoryTastePriorArtifact,
+    *,
+    signing_private_seed: bytes | None = None,
+) -> bytes:
+    """Encode TrajectoryTastePriorArtifact into deterministic little-endian ETP1 binary.
+
+    When ``signing_private_seed`` (32-byte RFC 8032 Ed25519 seed) is supplied,
+    sets ``ETP1_FLAG_SIGNED`` in the header flags field and appends a 64-byte
+    Ed25519 signature computed over ``header + payload``.
+    """
     payload = bytearray()
     payload.extend(struct.pack("<qBfB", int(artifact.created_at), 1 if artifact.approved else 0, float(artifact.decay_comparisons), len(artifact.buckets)))
     for v in artifact.feature_mean:
@@ -550,26 +570,68 @@ def encode_etp1(artifact: TrajectoryTastePriorArtifact) -> bytes:
         for v in b.quad_weights:
             payload.extend(struct.pack("<f", float(v)))
 
-    if ETP1_HEADER_SIZE + len(payload) > ETP1_MAX_BYTES:
+    flags = ETP1_FLAG_SIGNED if signing_private_seed is not None else 0
+    total_size = ETP1_HEADER_SIZE + len(payload) + (ETP1_SIGNATURE_SIZE if flags & ETP1_FLAG_SIGNED else 0)
+    if total_size > ETP1_MAX_BYTES:
         raise ValueError("encoded ETP1 payload exceeds maximum byte cap")
 
     checksum = zlib.crc32(payload) & 0xFFFFFFFF
-    header = struct.pack("<IHHII", ETP1_MAGIC, ETP1_VERSION, 0, len(payload), checksum)
-    return bytes(header + payload)
+    header = struct.pack("<IHHII", ETP1_MAGIC, ETP1_VERSION, flags, len(payload), checksum)
+    body = bytes(header + payload)
+    if signing_private_seed is not None:
+        signature = ed25519_sign(signing_private_seed, body)
+        return body + signature
+    return body
 
 
-def decode_etp1(data: bytes) -> TrajectoryTastePriorArtifact:
-    """Zero-trust decode of ETP1 binary with CRC32, length, finiteness, and bounds checks."""
+def verify_etp1_signature(data: bytes, trusted_public_key: bytes) -> bool:
+    """Verify the Ed25519 signature on a signed ETP1 binary artifact."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < ETP1_HEADER_SIZE + ETP1_SIGNATURE_SIZE:
+        return False
+    if len(data) > ETP1_MAX_BYTES:
+        return False
+    magic, version, flags, payload_len, _crc = struct.unpack_from("<IHHII", data, 0)
+    if magic != ETP1_MAGIC or version != ETP1_VERSION or (flags & ETP1_FLAG_SIGNED) == 0:
+        return False
+    body_end = ETP1_HEADER_SIZE + payload_len
+    if body_end + ETP1_SIGNATURE_SIZE != len(data):
+        return False
+    return ed25519_verify(trusted_public_key, bytes(data[:body_end]), bytes(data[body_end:]))
+
+
+def decode_etp1(
+    data: bytes,
+    *,
+    trusted_public_key: bytes | None = None,
+    require_signature: bool = False,
+) -> TrajectoryTastePriorArtifact:
+    """Zero-trust decode of ETP1 binary with CRC32, optional Ed25519 signature, finiteness, and bounds checks."""
     if not isinstance(data, (bytes, bytearray)) or len(data) < ETP1_HEADER_SIZE or len(data) > ETP1_MAX_BYTES:
         raise ValueError("ETP1 buffer size invalid")
-    magic, version, _reserved, payload_len, expected_crc = struct.unpack_from("<IHHII", data, 0)
+    magic, version, flags, payload_len, expected_crc = struct.unpack_from("<IHHII", data, 0)
     if magic != ETP1_MAGIC or version != ETP1_VERSION:
         raise ValueError("ETP1 magic or version invalid")
-    if payload_len != len(data) - ETP1_HEADER_SIZE:
+    if flags & ~ETP1_FLAG_SIGNED:
+        raise ValueError("ETP1 unknown header flags")
+
+    is_signed = bool(flags & ETP1_FLAG_SIGNED)
+    if require_signature and not is_signed:
+        raise ValueError("ETP1 signature is required")
+    body_end = ETP1_HEADER_SIZE + payload_len
+    expected_total = body_end + (ETP1_SIGNATURE_SIZE if is_signed else 0)
+    if expected_total != len(data):
         raise ValueError("ETP1 payload length mismatch")
-    actual_crc = zlib.crc32(data[ETP1_HEADER_SIZE:]) & 0xFFFFFFFF
+
+    payload_bytes = data[ETP1_HEADER_SIZE:body_end]
+    actual_crc = zlib.crc32(payload_bytes) & 0xFFFFFFFF
     if actual_crc != expected_crc:
         raise ValueError("ETP1 CRC32 checksum mismatch")
+
+    if is_signed and trusted_public_key is not None:
+        if not ed25519_verify(trusted_public_key, bytes(data[:body_end]), bytes(data[body_end:])):
+            raise ValueError("ETP1 Ed25519 signature verification failed")
+    elif require_signature and trusted_public_key is None:
+        raise ValueError("trusted_public_key is required when require_signature=True")
 
     pos = ETP1_HEADER_SIZE
     created_at, approved_byte, decay_comp, bucket_count = struct.unpack_from("<qBfB", data, pos)
@@ -586,7 +648,7 @@ def decode_etp1(data: bytes) -> TrajectoryTastePriorArtifact:
     bucket_hdr_fmt = "<QffHH"
     bucket_hdr_sz = struct.calcsize(bucket_hdr_fmt)
     for _ in range(bucket_count):
-        if pos + bucket_hdr_sz + 8 * TRAJECTORY_FEATURE_DIM > len(data):
+        if pos + bucket_hdr_sz + 8 * TRAJECTORY_FEATURE_DIM > body_end:
             raise ValueError("ETP1 truncated inside bucket")
         goal_hash, prior_scale, confidence, comp_count, inst_count = struct.unpack_from(bucket_hdr_fmt, data, pos)
         pos += bucket_hdr_sz
@@ -607,7 +669,7 @@ def decode_etp1(data: bytes) -> TrajectoryTastePriorArtifact:
             )
         )
 
-    if pos != len(data):
+    if pos != body_end:
         raise ValueError("ETP1 trailing bytes detected")
 
     return TrajectoryTastePriorArtifact(

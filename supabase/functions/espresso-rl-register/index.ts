@@ -1,131 +1,192 @@
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { serve } from 'https://deno.land/std@0.224.0/http/server.ts';
+import {
+  ED25519_PUBKEY_HEX,
+  JsonRecord,
+  MAX_REGISTER_BODY_BYTES,
+  createPublicIngestClient,
+  logSecurityEvent,
+  readBoundedText,
+  rotatingPepperIpDigest,
+  verifyCredentialSignature,
+  verifyRegistrationPow,
+} from '../_shared/security.ts';
 
 const REGISTRATION_IP_MINUTE_LIMIT = 5;
 const REGISTRATION_IP_DAY_LIMIT = 25;
 const MAX_CLOCK_SKEW_S = 15 * 60;
-
-type JsonRecord = Record<string, unknown>;
 
 serve(async request => {
   if (request.method !== 'POST') {
     return jsonResponse(405, { error: 'method not allowed' });
   }
 
-  const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
-  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
-  if (!supabaseUrl || !serviceRoleKey) {
+  const supabase = createPublicIngestClient();
+  if (!supabase) {
     return jsonResponse(500, { error: 'registration service is not configured' });
   }
-  const supabase = createClient(supabaseUrl, serviceRoleKey, {
-    auth: { persistSession: false },
-  });
+
+  const bounded = await readBoundedText(request, MAX_REGISTER_BODY_BYTES);
+  if (!bounded.ok) {
+    logSecurityEvent({ endpoint: 'espresso-rl-register', reason: 'payload_too_large' });
+    return jsonResponse(bounded.status, { error: bounded.error });
+  }
+  const rawBody = bounded.text;
 
   let body: JsonRecord;
   try {
-    body = await request.json();
+    body = JSON.parse(rawBody);
   } catch (_error) {
+    return jsonResponse(400, { error: 'invalid JSON payload' });
+  }
+  if (!body || Array.isArray(body) || typeof body !== 'object') {
     return jsonResponse(400, { error: 'invalid JSON payload' });
   }
 
   const action = String(body.action || '');
   if (action === 'register') {
-    return registerInstall(supabase, request);
+    return registerInstall(supabase, request, body);
   }
   if (action === 'rotate') {
-    return rotateCredentials(supabase, request, JSON.stringify(body));
+    return rotateCredentials(supabase, request, rawBody, body);
   }
   if (action === 'revoke') {
-    return revokeCredentials(supabase, request, JSON.stringify(body));
+    return revokeCredentials(supabase, request, rawBody);
   }
   return jsonResponse(400, { error: 'unsupported action' });
 });
 
 async function registerInstall(
-  supabase: ReturnType<typeof createClient>,
+  supabase: NonNullable<ReturnType<typeof createPublicIngestClient>>,
   request: Request,
+  body: JsonRecord,
 ): Promise<Response> {
-  const sourceIpHash = await sourceIpDigest(request);
+  const sourceIpHash = await rotatingPepperIpDigest(request, 'register');
   const rateOk = await consumeRegistrationRateLimits(supabase, sourceIpHash);
   if (!rateOk) {
-    await logAbuse(supabase, { sourceIpHash, reason: 'registration_rate_limited' });
+    logSecurityEvent({ endpoint: 'espresso-rl-register', reason: 'registration_rate_limited' });
     return jsonResponse(429, { error: 'rate limit exceeded' });
   }
 
-  const credentials = newCredentials();
-  const { error } = await supabase.from('espressorl_upload_credentials').insert({
-    install_id: credentials.install_id,
-    upload_token_id: credentials.upload_token_id,
-    upload_secret: credentials.upload_secret,
-    community_upload_enabled: true,
+  const requestedScheme = String(body.auth_scheme || 'ed25519').trim().toLowerCase();
+  if (requestedScheme !== 'ed25519') {
+    logSecurityEvent({ endpoint: 'espresso-rl-register', reason: 'unsupported_auth_scheme' });
+    return jsonResponse(400, { error: 'ed25519 public key registration is required' });
+  }
+
+  const publicKeyHex = String(body.ed25519_public_key || '').trim().toLowerCase();
+  const powTimestamp = Number(body.pow_timestamp);
+  const powNonce = String(body.pow_nonce || '');
+  const now = Math.floor(Date.now() / 1000);
+  if (!ED25519_PUBKEY_HEX.test(publicKeyHex)) {
+    return jsonResponse(400, { error: 'ed25519_public_key must be a 64-character hex public key' });
+  }
+  if (!Number.isInteger(powTimestamp) || Math.abs(now - powTimestamp) > MAX_CLOCK_SKEW_S) {
+    return jsonResponse(400, { error: 'pow_timestamp out of range' });
+  }
+  if (!(await verifyRegistrationPow(publicKeyHex, powTimestamp, powNonce))) {
+    logSecurityEvent({ endpoint: 'espresso-rl-register', reason: 'invalid_registration_pow' });
+    return jsonResponse(400, { error: 'invalid registration proof of work' });
+  }
+
+  const installId = crypto.randomUUID();
+  const tokenId = crypto.randomUUID();
+  const { error } = await supabase.rpc('espressorl_register_install', {
+    p_install_id: installId,
+    p_upload_token_id: tokenId,
+    p_auth_scheme: 'ed25519',
+    p_ed25519_public_key: publicKeyHex,
+    p_upload_secret: null,
   });
   if (error) {
-    await logAbuse(supabase, {
-      sourceIpHash,
+    logSecurityEvent({
+      endpoint: 'espresso-rl-register',
       reason: 'registration_insert_failed',
-      detail: { code: error.code, message: error.message },
+      detail: { code: error.code },
     });
     return jsonResponse(500, { error: 'failed to register install' });
   }
 
-  return jsonResponse(201, credentials);
+  return jsonResponse(201, {
+    install_id: installId,
+    upload_token_id: tokenId,
+    auth_scheme: 'ed25519',
+    ed25519_public_key: publicKeyHex,
+  });
 }
 
 async function rotateCredentials(
-  supabase: ReturnType<typeof createClient>,
+  supabase: NonNullable<ReturnType<typeof createPublicIngestClient>>,
   request: Request,
-  body: string,
+  rawBody: string,
+  body: JsonRecord,
 ): Promise<Response> {
-  const current = await requireSignedCredential(supabase, request, body);
+  const sourceIpHash = await rotatingPepperIpDigest(request, 'register');
+  if (!(await consumeRegistrationRateLimits(supabase, sourceIpHash))) {
+    logSecurityEvent({ endpoint: 'espresso-rl-register', reason: 'rotation_rate_limited' });
+    return jsonResponse(429, { error: 'rate limit exceeded' });
+  }
+
+  const current = await requireSignedCredential(supabase, request, rawBody);
   if (!current.ok) {
     return current.response;
   }
 
-  const credentials = newCredentials(current.installId);
-  const { error: insertError } = await supabase.from('espressorl_upload_credentials').insert({
-    install_id: credentials.install_id,
-    upload_token_id: credentials.upload_token_id,
-    upload_secret: credentials.upload_secret,
-    community_upload_enabled: true,
+  const newPublicKeyHex = String(body.ed25519_public_key || '').trim().toLowerCase();
+  if (!ED25519_PUBKEY_HEX.test(newPublicKeyHex)) {
+    return jsonResponse(400, { error: 'ed25519_public_key is required for key rotation' });
+  }
+
+  const newTokenId = crypto.randomUUID();
+  const { data, error } = await supabase.rpc('espressorl_rotate_credential', {
+    p_install_id: current.installId,
+    p_old_token_id: current.tokenId,
+    p_new_token_id: newTokenId,
+    p_auth_scheme: 'ed25519',
+    p_ed25519_public_key: newPublicKeyHex,
+    p_upload_secret: null,
   });
-  if (insertError) {
+  if (error || data !== true) {
     return jsonResponse(500, { error: 'failed to rotate upload credential' });
   }
 
-  await supabase
-    .from('espressorl_upload_credentials')
-    .update({ revoked_at: new Date().toISOString(), community_upload_enabled: false })
-    .eq('install_id', current.installId)
-    .eq('upload_token_id', current.tokenId);
-
-  return jsonResponse(200, credentials);
+  return jsonResponse(200, {
+    install_id: current.installId,
+    upload_token_id: newTokenId,
+    auth_scheme: 'ed25519',
+    ed25519_public_key: newPublicKeyHex,
+  });
 }
 
 async function revokeCredentials(
-  supabase: ReturnType<typeof createClient>,
+  supabase: NonNullable<ReturnType<typeof createPublicIngestClient>>,
   request: Request,
-  body: string,
+  rawBody: string,
 ): Promise<Response> {
-  const current = await requireSignedCredential(supabase, request, body);
+  const sourceIpHash = await rotatingPepperIpDigest(request, 'register');
+  if (!(await consumeRegistrationRateLimits(supabase, sourceIpHash))) {
+    logSecurityEvent({ endpoint: 'espresso-rl-register', reason: 'revoke_rate_limited' });
+    return jsonResponse(429, { error: 'rate limit exceeded' });
+  }
+
+  const current = await requireSignedCredential(supabase, request, rawBody);
   if (!current.ok) {
     return current.response;
   }
 
-  const { error } = await supabase
-    .from('espressorl_upload_credentials')
-    .update({ revoked_at: new Date().toISOString(), community_upload_enabled: false })
-    .eq('install_id', current.installId)
-    .eq('upload_token_id', current.tokenId);
-  if (error) {
+  const { data, error } = await supabase.rpc('espressorl_revoke_credential', {
+    p_install_id: current.installId,
+    p_upload_token_id: current.tokenId,
+  });
+  if (error || data !== true) {
     return jsonResponse(500, { error: 'failed to revoke upload credential' });
   }
   return jsonResponse(200, { status: 'revoked' });
 }
 
 async function requireSignedCredential(
-  supabase: ReturnType<typeof createClient>,
+  supabase: NonNullable<ReturnType<typeof createPublicIngestClient>>,
   request: Request,
-  body: string,
+  rawBody: string,
 ): Promise<
   | { ok: true; installId: string; tokenId: string }
   | { ok: false; response: Response }
@@ -134,39 +195,45 @@ async function requireSignedCredential(
   const tokenId = header(request, 'x-espressorl-token-id');
   const timestampText = header(request, 'x-espressorl-timestamp');
   const signature = header(request, 'x-espressorl-signature');
+  const authSchemeHeader = header(request, 'x-espressorl-auth-scheme');
   if (!installId || !timestampText || !signature) {
-    await logAbuse(supabase, { installId, reason: 'credential_action_missing_headers' });
+    logSecurityEvent({ endpoint: 'espresso-rl-register', installId, reason: 'credential_action_missing_headers' });
     return { ok: false, response: jsonResponse(400, { error: 'missing signed credential headers' }) };
   }
 
   const timestamp = Number(timestampText);
   const now = Math.floor(Date.now() / 1000);
   if (!Number.isInteger(timestamp) || Math.abs(now - timestamp) > MAX_CLOCK_SKEW_S) {
-    await logAbuse(supabase, { installId, reason: 'credential_action_timestamp_out_of_range' });
+    logSecurityEvent({ endpoint: 'espresso-rl-register', installId, reason: 'credential_action_timestamp_out_of_range' });
     return { ok: false, response: jsonResponse(400, { error: 'timestamp out of range' }) };
   }
 
-  const { data, error } = await supabase
-    .from('espressorl_upload_credentials')
-    .select('upload_secret, community_upload_enabled, revoked_at')
-    .eq('install_id', installId)
-    .eq('upload_token_id', tokenId)
-    .maybeSingle();
-  if (error || !data || !data.community_upload_enabled || data.revoked_at) {
-    await logAbuse(supabase, { installId, reason: 'credential_action_unknown_or_revoked' });
+  const { data, error } = await supabase.rpc('espressorl_lookup_credential', {
+    p_install_id: installId,
+    p_upload_token_id: tokenId,
+  });
+  const credential = Array.isArray(data) ? data[0] : data;
+  if (error || !credential) {
+    logSecurityEvent({ endpoint: 'espresso-rl-register', installId, reason: 'credential_action_unknown_or_revoked' });
     return { ok: false, response: jsonResponse(403, { error: 'unknown or revoked upload credential' }) };
   }
 
-  const expectedSignature = await hmacSha256Hex(data.upload_secret, `${timestampText}.${body}`);
-  if (!constantTimeEqual(signature, expectedSignature)) {
-    await logAbuse(supabase, { installId, reason: 'credential_action_invalid_signature' });
+  const sigOk = await verifyCredentialSignature({
+    credential,
+    authSchemeHeader,
+    timestampText,
+    body: rawBody,
+    signatureHex: signature,
+  });
+  if (!sigOk) {
+    logSecurityEvent({ endpoint: 'espresso-rl-register', installId, reason: 'credential_action_invalid_signature' });
     return { ok: false, response: jsonResponse(403, { error: 'invalid signature' }) };
   }
   return { ok: true, installId, tokenId };
 }
 
 async function consumeRegistrationRateLimits(
-  supabase: ReturnType<typeof createClient>,
+  supabase: NonNullable<ReturnType<typeof createPublicIngestClient>>,
   sourceIpHash: string,
 ): Promise<boolean> {
   const now = new Date();
@@ -187,82 +254,6 @@ async function consumeRegistrationRateLimits(
     }
   }
   return true;
-}
-
-function newCredentials(installId: string = crypto.randomUUID()) {
-  return {
-    install_id: installId,
-    upload_token_id: crypto.randomUUID(),
-    upload_secret: randomHex(32),
-  };
-}
-
-function randomHex(byteCount: number): string {
-  const bytes = new Uint8Array(byteCount);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes)
-    .map(byte => byte.toString(16).padStart(2, '0'))
-    .join('');
-}
-
-async function logAbuse(
-  supabase: ReturnType<typeof createClient>,
-  event: {
-    installId?: string;
-    sourceIpHash?: string;
-    reason: string;
-    detail?: JsonRecord;
-  },
-) {
-  await supabase.from('espressorl_abuse_events').insert({
-    install_id: event.installId || null,
-    source_ip_hash: event.sourceIpHash || null,
-    reason: event.reason,
-    detail: event.detail || {},
-  });
-}
-
-async function sourceIpDigest(request: Request): Promise<string> {
-  const raw =
-    request.headers.get('x-forwarded-for') ||
-    request.headers.get('cf-connecting-ip') ||
-    'unknown';
-  return sha256Hex(raw.split(',')[0].trim());
-}
-
-async function sha256Hex(value: string): Promise<string> {
-  const data = new TextEncoder().encode(value);
-  const hash = await crypto.subtle.digest('SHA-256', data);
-  return hex(hash);
-}
-
-async function hmacSha256Hex(secret: string, value: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
-  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(value));
-  return hex(signature);
-}
-
-function constantTimeEqual(left: string, right: string): boolean {
-  if (left.length !== right.length) {
-    return false;
-  }
-  let diff = 0;
-  for (let i = 0; i < left.length; i += 1) {
-    diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
-  }
-  return diff === 0;
-}
-
-function hex(buffer: ArrayBuffer): string {
-  return Array.from(new Uint8Array(buffer))
-    .map(byte => byte.toString(16).padStart(2, '0'))
-    .join('');
 }
 
 function header(request: Request, name: string): string {

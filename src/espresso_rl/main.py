@@ -951,7 +951,13 @@ def _runtime_health_payload(
     upload_queue_available: bool,
     community_upload_requested: bool,
 ) -> dict[str, object]:
-    upload_configured = bool(config.supabase_ingest_url and config.upload_secret)
+    upload_configured = bool(
+        config.supabase_ingest_url
+        and (
+            (config.upload_auth_scheme == "ed25519" and config.upload_ed25519_private_seed)
+            or config.upload_secret
+        )
+    )
     pending = upload_queue_status_counts.get(UploadQueueStatus.PENDING.value, 0)
     failed = upload_queue_status_counts.get(UploadQueueStatus.FAILED.value, 0)
     rejected = upload_queue_status_counts.get(UploadQueueStatus.REJECTED.value, 0)
@@ -1051,7 +1057,11 @@ def maybe_start_upload_worker(
 ) -> threading.Thread | None:
     if config.deployment_role == "admin" or not config.community_upload_enabled:
         return None
-    if not config.supabase_ingest_url or not config.upload_secret:
+    has_credential = bool(
+        (config.upload_auth_scheme == "ed25519" and config.upload_ed25519_private_seed)
+        or config.upload_secret
+    )
+    if not config.supabase_ingest_url or not has_credential:
         logger.warning("Community upload configured without an ingest URL/credential; records remain local.")
         return None
     worker = UploadQueueWorker(
@@ -1062,6 +1072,9 @@ def maybe_start_upload_worker(
                 install_id=config.install_id,
                 upload_secret=config.upload_secret,
                 upload_token_id=config.upload_token_id,
+                auth_scheme=config.upload_auth_scheme,
+                ed25519_private_seed=config.upload_ed25519_private_seed,
+                ed25519_public_key=config.upload_ed25519_public_key,
                 max_payload_bytes=config.upload_max_payload_bytes,
             )
         ),
@@ -1117,12 +1130,21 @@ def maybe_resolve_community_upload_credentials(
 
 
 def _configured_upload_credentials(config: Config) -> CommunityUploadCredentials | None:
+    if config.upload_auth_scheme == "ed25519" and config.upload_ed25519_private_seed and config.upload_ed25519_public_key:
+        return CommunityUploadCredentials(
+            install_id=config.install_id,
+            upload_token_id=config.upload_token_id,
+            auth_scheme="ed25519",
+            ed25519_public_key=config.upload_ed25519_public_key,
+            ed25519_private_seed=config.upload_ed25519_private_seed,
+        )
     if not config.upload_secret:
         return None
     return CommunityUploadCredentials(
         install_id=config.install_id,
         upload_token_id=config.upload_token_id,
         upload_secret=config.upload_secret,
+        auth_scheme="hmac",
     )
 
 
@@ -1132,7 +1154,10 @@ def _apply_upload_credentials(
 ) -> CommunityUploadCredentials:
     config.install_id = credentials.install_id
     config.upload_token_id = credentials.upload_token_id
+    config.upload_auth_scheme = credentials.auth_scheme
     config.upload_secret = credentials.upload_secret
+    config.upload_ed25519_public_key = credentials.ed25519_public_key
+    config.upload_ed25519_private_seed = credentials.ed25519_private_seed
     return credentials
 
 

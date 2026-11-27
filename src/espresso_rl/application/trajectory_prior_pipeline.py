@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import time
 from dataclasses import dataclass
 from typing import Any
 
+from espresso_rl.domain.ed25519 import public_key_from_seed
 from espresso_rl.domain.taste_goal import TasteGoal
 from espresso_rl.domain.trajectory_prior import (
     TrajectoryFeatures,
@@ -41,10 +43,12 @@ class CommunityTrajectoryPriorPipeline:
         source: CommunityTrajectorySource,
         store: TrajectoryPriorStore | None = None,
         config: TrajectoryPriorTrainingConfig = TrajectoryPriorTrainingConfig(),
+        signing_private_seed: bytes | None = None,
     ) -> None:
         self._source = source
         self._store = store
         self._config = config
+        self._signing_private_seed = signing_private_seed
 
     def run(
         self,
@@ -61,8 +65,8 @@ class CommunityTrajectoryPriorPipeline:
             created_at=ts,
             config=self._config,
         )
-        raw_bytes = encode_etp1(artifact)
-        digest = artifact_sha256(artifact)
+        raw_bytes = encode_etp1(artifact, signing_private_seed=self._signing_private_seed)
+        digest = hashlib.sha256(raw_bytes).hexdigest()
         persisted = False
         if self._store is not None and (artifact.approved or save_unapproved):
             self._store.save_artifact(artifact)
@@ -77,6 +81,8 @@ class CommunityTrajectoryPriorPipeline:
 
 def build_trajectory_prior_golden_fixture(
     artifact: TrajectoryTastePriorArtifact,
+    *,
+    signing_private_seed: bytes | None = None,
 ) -> dict[str, Any]:
     """Export deterministic, identifier-free Python->C++ parity fixture for EspressoRLCore."""
     # Two canonical synthetic trajectories (lever decline vs. fast channeling turbo)
@@ -125,12 +131,29 @@ def build_trajectory_prior_golden_fixture(
     custom_goal = TasteGoal.custom({"sweet": "high", "bitter": "low"})
     custom_hash = taste_goal_bucket_hash(custom_goal)
     etp1_bytes = encode_etp1(artifact)
+    signed_etp1_bytes = (
+        encode_etp1(artifact, signing_private_seed=signing_private_seed)
+        if signing_private_seed is not None
+        else None
+    )
+    signing_pub_hex = (
+        public_key_from_seed(signing_private_seed).hex()
+        if signing_private_seed is not None
+        else None
+    )
 
     return {
         "schema_version": 1,
         "etp1_base64": base64.b64encode(etp1_bytes).decode("ascii"),
         "etp1_byte_length": len(etp1_bytes),
         "etp1_sha256": artifact_sha256(artifact),
+        "signed_etp1_base64": (
+            base64.b64encode(signed_etp1_bytes).decode("ascii")
+            if signed_etp1_bytes is not None
+            else None
+        ),
+        "signed_etp1_byte_length": len(signed_etp1_bytes) if signed_etp1_bytes is not None else None,
+        "signing_public_key_hex": signing_pub_hex,
         "custom_goal_fingerprint": custom_goal.fingerprint,
         "custom_goal_hash": custom_hash,
         "trajectories": {

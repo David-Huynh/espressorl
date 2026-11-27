@@ -245,15 +245,13 @@ class UploadMaintenanceTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("dose_target_g out of range", result.errors)
 
-    def test_preflight_accepts_safe_execution_metadata(self) -> None:
+    def test_preflight_accepts_safe_execution_metadata_and_rejects_freetext_labels(self) -> None:
         result = validate_upload_payload_json(
             payload(
                 profile_id="profile_1",
-                profile_label="Cremina lever machine",
                 profile_type="pro",
                 profile_phase_count=5,
                 final_phase_index=3,
-                final_phase_name="ramp",
                 final_phase_type="brew",
                 final_phase_elapsed_s=8.5,
                 final_pump_target="pressure",
@@ -268,6 +266,19 @@ class UploadMaintenanceTests(unittest.TestCase):
 
         self.assertTrue(result.ok)
         self.assertEqual(result.errors, [])
+
+        disallowed = validate_upload_payload_json(
+            payload(
+                profile_label="Cremina lever machine",
+                final_phase_name="ramp",
+                reference_label="home grinder",
+            )
+        )
+        self.assertFalse(disallowed.ok)
+        joined = " ".join(disallowed.errors)
+        self.assertIn("profile_label", joined)
+        self.assertIn("final_phase_name", joined)
+        self.assertIn("reference_label", joined)
 
     def test_preflight_accepts_small_negative_tare_noise_and_close_final_weight(self) -> None:
         profile = valid_profile()
