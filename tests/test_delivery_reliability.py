@@ -10,11 +10,8 @@ import test_cpbo_runtime_bridge as runtime
 import test_gaggimate_adapter as mqtt
 from espresso_rl.adapters.delivery_receipts import DatabaseDeliveryReceipts
 from espresso_rl.adapters.sqlite_repositories import SQLiteStore, SQLiteUploadQueueRepository
-from espresso_rl.application.community_handoff import CommunityHandoffService
 from espresso_rl.application.cpbo_runtime import _physical_status
-from espresso_rl.application.upload_payloads import shot_upload_payload
 from espresso_rl.domain.cpbo import PhysicalShotStatus
-from espresso_rl.domain.models import UploadQueueStatus
 
 
 class DeliveryReliabilityTests(unittest.TestCase):
@@ -71,42 +68,6 @@ class DeliveryReliabilityTests(unittest.TestCase):
         self.deliver(self.preference())
         self.assertEqual(self.broker.published, [])
 
-    def test_cloud_backlog_is_only_acknowledged_after_container_queue_commit(self):
-        queue = SQLiteUploadQueueRepository(self.store)
-        service = CommunityHandoffService(queue, enabled=True, install_id="container-install", clock=lambda: 200)
-        self.client._on_community_handoff = service.accept
-        self.topic = "gaggimate/AA_BB/rl/community/handoff"
-        payload = shot_upload_payload(runtime._shot("old-shot", grind=5))
-        payload.update(machine_id="gaggimate:AA_BB", timestamp=1720000000, profile_temperature_c=93, final_phase_temperature_c=93)
-        identity = self.deliver(payload)
-        self.assertEqual(self.client._delivery_receipts.get(identity), "accepted")
-        rows = queue.list_by_status(UploadQueueStatus.PENDING)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(json.loads(rows[0].payload_json)["install_id"], "container-install")
-        self.deliver(payload)
-        self.assertEqual(len(queue.list_by_status(UploadQueueStatus.PENDING)), 1)
-
-    def test_legacy_handoff_cannot_replace_a_container_record(self):
-        from espresso_rl.application.upload_payloads import make_upload_item
-        queue = SQLiteUploadQueueRepository(self.store)
-        payload = shot_upload_payload(runtime._shot("old-shot", grind=5))
-        payload.update(machine_id="gaggimate:AA_BB", timestamp=1720000000,
-                       profile_temperature_c=93, final_phase_temperature_c=93)
-        current = {**payload, "dose_g": 19}
-        queue.enqueue(make_upload_item("shot", "old-shot", current, 201))
-        CommunityHandoffService(queue, enabled=True, install_id="container", clock=lambda: 202).accept(payload)
-        self.assertEqual(json.loads(queue.list_ready(203)[0].payload_json), current)
-
-    def test_local_correction_wins_over_device_backlog_even_without_prior_upload(self):
-        queue = SQLiteUploadQueueRepository(self.store)
-        current = runtime._shot("old-shot", grind=8)
-        payload = shot_upload_payload(runtime._shot("old-shot", grind=5))
-        payload.update(machine_id="gaggimate:AA_BB", timestamp=1720000000,
-                       profile_temperature_c=93, final_phase_temperature_c=93)
-        CommunityHandoffService(queue, enabled=True, install_id="container", clock=lambda: 202,
-                                shots=Mock(get=Mock(return_value=current))).accept(payload)
-        self.assertEqual(json.loads(queue.list_ready(203)[0].payload_json), shot_upload_payload(current))
-
     def test_queue_failure_retains_saved_shot_for_retry(self):
         import test_application_service as application
         from espresso_rl.application.services import EspressoRLService
@@ -151,15 +112,6 @@ class DeliveryReliabilityTests(unittest.TestCase):
         self.assertEqual(self.client._delivery_receipts.get(identity), "accepted")
         self.assertEqual(len(fixture.repository.list_comparisons(first.optimization_run_id)), 1)
         self.assertEqual(fixture.recommendations[-1].projected_relative_step_from_reference, 7)
-
-    def test_disabled_container_keeps_handoff_unacknowledged(self):
-        self.client._on_community_handoff = CommunityHandoffService(
-            SQLiteUploadQueueRepository(self.store), enabled=False, install_id="container", clock=lambda: 200).accept
-        self.topic = "gaggimate/AA_BB/rl/community/handoff"
-        payload = shot_upload_payload(runtime._shot("old-shot", grind=5))
-        payload.update(machine_id="gaggimate:AA_BB", timestamp=1720000000, profile_temperature_c=93, final_phase_temperature_c=93)
-        self.deliver(payload)
-        self.assertEqual(self.broker.published, [])
 
     def test_completion_allowlist_never_promotes_ambiguous_or_unknown_outcomes(self):
         for outcome in (None, "", "manual_or_interrupted", "interrupted", "typo", "aborted"):

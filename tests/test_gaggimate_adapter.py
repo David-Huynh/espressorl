@@ -342,13 +342,12 @@ class GaggimateAdapterTests(unittest.TestCase):
                 OPTIMIZER_CONTROL_TOPIC,
                 LOCAL_RESET_TOPIC,
                 LIVE_SHOT_TOPIC,
-                "gaggimate/+/rl/community/handoff",
             },
         )
         self.assertEqual(mqtt.subscription_qos[PREFERENCE_TOPIC], 1)
         self.assertEqual(mqtt.subscription_qos[CORRECTION_TOPIC], 1)
         self.assertEqual(mqtt.subscription_qos[LIVE_SHOT_TOPIC], 0)
-        self.assertFalse(any("rating" in topic or "dreamer" in topic for topic in mqtt.subscriptions))
+        self.assertFalse(any("rating" in topic or "dreamer" in topic or "handoff" in topic for topic in mqtt.subscriptions))
 
     def test_live_shot_payload_translates_to_canonical_events(self) -> None:
         started = self.client.translate_live_shot_payload(

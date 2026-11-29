@@ -193,10 +193,8 @@ class GaggimateMQTTClient:
         on_live_shot: Callable[[LiveShotEvent], None] | None = None,
         on_optimizer_control: Callable[[OptimizerControlEvent], None] | None = None,
         delivery_receipts: DeliveryReceiptRepository | None = None,
-        on_community_handoff=None,
     ) -> None:
         self._delivery_receipts = delivery_receipts
-        self._on_community_handoff = on_community_handoff
         self._config = config
         self._on_shot = on_shot
         self._on_correction = on_correction
@@ -314,7 +312,6 @@ class GaggimateMQTTClient:
             client.subscribe(OPTIMIZER_SETTINGS_TOPIC, qos=1)
             client.subscribe(OPTIMIZER_CONTROL_TOPIC, qos=1)
             client.subscribe(LOCAL_RESET_TOPIC, qos=1)
-            client.subscribe("gaggimate/+/rl/community/handoff", qos=1)
             client.subscribe(LIVE_SHOT_TOPIC, qos=0)
             logger.info(
                 "Subscribed to %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s",
@@ -366,7 +363,6 @@ class GaggimateMQTTClient:
                     "rl/settings": (self.translate_optimizer_settings_payload, self._on_optimizer_settings),
                     "rl/control": (self.translate_optimizer_control_payload, self._on_optimizer_control),
                     "rl/local/reset": (self.translate_local_reset_payload, self._on_local_reset),
-                    "rl/community/handoff": (self.translate_community_handoff, self._on_community_handoff),
                 }
                 suffix = "/".join(parts[2:])
                 if suffix in routes and _MACHINE_TOPIC_ID.fullmatch(mac):
@@ -377,17 +373,6 @@ class GaggimateMQTTClient:
                         self._handle_lifecycle(msg.topic, payload_text, payload, mac, translate, handle)
         except Exception:
             logger.exception("Error handling message on %s", msg.topic)
-
-    def translate_community_handoff(self, payload, mac):
-        if not isinstance(payload, dict) or not _same_gaggimate_machine_id(
-            str(payload.get("machine_id", "")), f"gaggimate:{mac}"
-        ):
-            raise ValueError("community handoff machine does not match topic")
-        from espresso_rl.application.upload_validation import validate_upload_payload
-        result = validate_upload_payload(payload)
-        if not result.ok:
-            raise ValueError("invalid community record")
-        return payload
 
     def _handle_lifecycle(self, topic, text, payload, mac, translate, handle):
         delivery_id = hashlib.sha256((topic + "\n" + text).encode()).hexdigest()
