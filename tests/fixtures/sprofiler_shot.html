@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<main>
+    <h1>Example profile</h1>
+    <dl>
+        <dt>Brewed by</dt>
+        <dd><a href="https://sprofiler.io/users/00000000-0000-4000-8000-000000000011">Example contributor</a></dd>
+        <dt>Brewed with</dt>
+        <dd>Example machine label</dd>
+        <dt><span class="swatch"></span>Weight</dt>
+        <dd>36g</dd>
+        <dt><span class="swatch"></span>Temp</dt>
+        <dd>93°C</dd>
+    </dl>
+    <canvas id="espressoShotChart"></canvas>
+    <script>
+        const canvas = document.getElementById('espressoShotChart');
+        canvas.shotChart = new Chart(canvas.getContext('2d'), {
+            data: { datasets: [
+                line('Target Pressure', [{"x":100,"y":2},{"x":325,"y":2},{"x":625,"y":2},{"x":875,"y":4},{"x":1100,"y":4},{"x":1350,"y":8},{"x":1600,"y":8},{"x":1875,"y":8},{"x":2200,"y":8}], c.pressure, target),
+                line('Pressure', [{"x":100,"y":0.4},{"x":325,"y":1},{"x":625,"y":2},{"x":875,"y":3},{"x":1100,"y":4},{"x":1350,"y":7},{"x":1600,"y":8},{"x":1875,"y":8},{"x":2200,"y":8}], c.pressure),
+                line('Target Flow', [{"x":100,"y":2},{"x":325,"y":2},{"x":625,"y":2},{"x":875,"y":2},{"x":1100,"y":2},{"x":1350,"y":2},{"x":1600,"y":2},{"x":1875,"y":2},{"x":2200,"y":2}], c.flow, target),
+                line('Pump Flow', [{"x":100,"y":0.3},{"x":325,"y":1},{"x":625,"y":2},{"x":875,"y":2},{"x":1100,"y":2},{"x":1350,"y":3},{"x":1600,"y":3},{"x":1875,"y":3},{"x":2200,"y":3}], c.flow),
+                line('Weight Flow', [{"x":100,"y":0},{"x":325,"y":0},{"x":625,"y":0},{"x":875,"y":0},{"x":1100,"y":0},{"x":1350,"y":0},{"x":1600,"y":0},{"x":1875,"y":0},{"x":2200,"y":0}], c.weightFlow),
+                line('Shot Weight', [{"x":100,"y":0},{"x":325,"y":0},{"x":625,"y":0},{"x":875,"y":0},{"x":1100,"y":0.1},{"x":1350,"y":0.3},{"x":1600,"y":0.5},{"x":1875,"y":0.8},{"x":2200,"y":1.2}], c.shotWeight),
+                line('Temperature (°C)', [{"x":100,"y":92},{"x":325,"y":92},{"x":625,"y":92},{"x":875,"y":92},{"x":1100,"y":92},{"x":1350,"y":92},{"x":1600,"y":92},{"x":1875,"y":92},{"x":2200,"y":92}], c.temperature),
+            ] }
+        });
+    </script>
+    <textarea>Example tasting notes</textarea>
+</main>
+</html>
