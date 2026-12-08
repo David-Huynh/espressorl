@@ -16,10 +16,6 @@ from espresso_rl.application.offline_dataset_export import (
     OfflineDatasetExport,
     OfflineDatasetExportService,
 )
-from espresso_rl.application.trajectory_prior_pipeline import (
-    CommunityTrajectoryPriorPipeline,
-    TrajectoryPriorBuildResult,
-)
 from espresso_rl.domain.community import AdminActionLogEntry
 from espresso_rl.ports.community import CommunityWarehouseRepository
 
@@ -45,7 +41,6 @@ class AdminPipelineActionResult:
     mirror: CommunityMirrorResult | None = None
     purge: CommunityQueuePurgeResult | None = None
     validation: CommunityValidationResult | None = None
-    trajectory_prior: dict | None = None
     dry_run: bool = False
     warnings: list[str] = field(default_factory=list)
     already_running: bool = False
@@ -64,7 +59,6 @@ class AdminPipelineService:
         mirror: CommunityMirrorService | None,
         validator: CommunityValidationService,
         offline_dataset_exporter: OfflineDatasetExportService | None = None,
-        trajectory_prior_pipeline: CommunityTrajectoryPriorPipeline | None = None,
         source_mirrored_retention_days: int = 1,
         source_rejected_retention_days: int = 30,
         source_failed_retention_days: int = 90,
@@ -74,7 +68,6 @@ class AdminPipelineService:
         self._mirror = mirror
         self._validator = validator
         self._offline_dataset_exporter = offline_dataset_exporter
-        self._trajectory_prior_pipeline = trajectory_prior_pipeline
         self._source_mirrored_retention_days = max(1, int(source_mirrored_retention_days))
         self._source_rejected_retention_days = max(1, int(source_rejected_retention_days))
         self._source_failed_retention_days = max(1, int(source_failed_retention_days))
@@ -84,7 +77,6 @@ class AdminPipelineService:
             "purge_queue_once": threading.Lock(),
             "purge_source_once": threading.Lock(),
             "validate_once": threading.Lock(),
-            "build_trajectory_prior_once": threading.Lock(),
         }
 
     def status(self) -> AdminPipelineStatus:
@@ -183,48 +175,6 @@ class AdminPipelineService:
         if self._offline_dataset_exporter is None:
             raise RuntimeError("offline dataset export is not configured")
         return self._offline_dataset_exporter.build(limit=limit)
-
-    def build_trajectory_prior_once(
-        self,
-        *,
-        dry_run: bool = False,
-        requested_by: str = "system",
-    ) -> AdminPipelineActionResult:
-        return self._run_locked_action(
-            "build_trajectory_prior_once",
-            dry_run=dry_run,
-            requested_by=requested_by,
-            run=lambda: self._build_trajectory_prior_unlocked(dry_run=dry_run),
-        )
-
-    def _build_trajectory_prior_unlocked(self, *, dry_run: bool) -> AdminPipelineActionResult:
-        if self._trajectory_prior_pipeline is None:
-            return AdminPipelineActionResult(
-                action="build_trajectory_prior_once",
-                dry_run=dry_run,
-                warnings=["trajectory prior pipeline is not configured"],
-            )
-        result: TrajectoryPriorBuildResult = self._trajectory_prior_pipeline.run(
-            created_at=self._clock(),
-            save_unapproved=False,
-        )
-        report = result.artifact.validation_report
-        warnings: list[str] = []
-        if not result.artifact.approved and report is not None:
-            warnings.extend(report.rejection_reasons)
-        return AdminPipelineActionResult(
-            action="build_trajectory_prior_once",
-            dry_run=dry_run,
-            warnings=warnings,
-            trajectory_prior={
-                "approved": result.artifact.approved,
-                "persisted": (False if dry_run else result.persisted),
-                "etp1_bytes": len(result.etp1_bytes),
-                "sha256": result.sha256,
-                "buckets": len(result.artifact.buckets),
-                "validation": None if report is None else report.to_dict(),
-            },
-        )
 
     def _mirror_once_unlocked(self, *, limit: int, dry_run: bool) -> AdminPipelineActionResult:
         if self._mirror is None:
