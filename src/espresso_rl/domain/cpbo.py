@@ -7,7 +7,7 @@ import time
 import uuid
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from espresso_rl.domain.models import GrinderStepDirection
 from espresso_rl.domain.recipe_limits import (
@@ -19,6 +19,9 @@ from espresso_rl.domain.recipe_limits import (
     RECIPE_DOMAIN_OUTPUT_MIN_G,
 )
 from espresso_rl.domain.taste_goal import TasteGoal
+
+if TYPE_CHECKING:
+    from espresso_rl.domain.neubay_policy import BrewStylePrior
 
 
 CPBO_MODEL_VERSION = "cpbo_jnd_mes_v1"
@@ -69,11 +72,10 @@ class PhysicalShotStatus(str, Enum):
 
 
 class ControllerMode(str, Enum):
-    """Execution controller mode partitioning static vs. live-adapted CPBO runs."""
+    """Execution controller mode partitioning static 3D CPBO fallback vs. 2D CPBO + live NEUBAY RL."""
 
     STATIC_PROFILE = "static_profile"
-    LEVEL1_ASSIST = "level1_assist"
-    LEVEL1_SPLINE_MPC = "level1_spline_mpc"
+    NEUBAY_RL = "neubay_rl"
 
 
 @dataclass(frozen=True)
@@ -144,6 +146,41 @@ class RecipeDomain:
         encoded = json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
         digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
         return f"{RECIPE_DOMAIN_VERSION}:{digest}"
+
+    @classmethod
+    def for_basket(
+        cls,
+        basket_size_g: float = 18.0,
+        *,
+        dose_margin_g: float = 2.0,
+        grind_radius_steps: float = 25.0,
+        target_output_min_g: float = 15.0,
+        target_output_max_g: float = 95.0,
+    ) -> "RecipeDomain":
+        """Build safe adaptive CPBO bounds: wide grind search radius + tight basket dose limits.
+
+        Keeps default grind radius generous (`+/- 25` steps) so profile-conditioned hydraulic priors
+        can guide Shot 1->3 into the right grind island, while restricting dose strictly to the
+        physical basket envelope (`basket_size_g +/- dose_margin_g`, e.g. `16-20 g` for an 18 g basket).
+        Manual bounds remain overridable via Advanced Settings.
+        """
+        if isinstance(basket_size_g, bool) or isinstance(dose_margin_g, bool):
+            raise ValueError("basket_size_g and dose_margin_g must be numeric")
+        basket = float(basket_size_g)
+        margin = float(dose_margin_g)
+        if not math.isfinite(basket) or not (6.0 <= basket <= 30.0):
+            raise ValueError("basket_size_g must be finite and in [6.0, 30.0]")
+        if not math.isfinite(margin) or not (0.2 <= margin <= 5.0):
+            raise ValueError("dose_margin_g must be finite and in [0.2, 5.0]")
+        dose_lo = max(RECIPE_DOMAIN_DOSE_MIN_G, round(basket - margin, 2))
+        dose_hi = min(RECIPE_DOMAIN_DOSE_MAX_G, round(basket + margin, 2))
+        return cls(
+            grind_radius_steps=float(grind_radius_steps),
+            dose_min_g=dose_lo,
+            dose_max_g=dose_hi,
+            target_output_min_g=float(target_output_min_g),
+            target_output_max_g=float(target_output_max_g),
+        )
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "RecipeDomain":
@@ -434,6 +471,7 @@ class OptimizationRunContext:
     pressure_profile_id: str | None = None
     taste_goal: TasteGoal = field(default_factory=TasteGoal.balanced)
     controller_mode: ControllerMode = ControllerMode.STATIC_PROFILE
+    style_prior: BrewStylePrior | None = None
 
     def __post_init__(self) -> None:
         if not self.install_id.strip() or not self.machine_id.strip():
@@ -459,6 +497,11 @@ class OptimizationRunContext:
         if not isinstance(self.taste_goal, TasteGoal):
             object.__setattr__(self, "taste_goal", TasteGoal.from_dict(self.taste_goal))
         object.__setattr__(self, "controller_mode", ControllerMode(self.controller_mode))
+        if self.style_prior is not None:
+            from espresso_rl.domain.neubay_policy import BrewStylePrior as _BrewStylePrior
+
+            if not isinstance(self.style_prior, _BrewStylePrior):
+                object.__setattr__(self, "style_prior", _BrewStylePrior.from_dict(self.style_prior))
 
     @property
     def fingerprint(self) -> str:
@@ -480,9 +523,11 @@ class OptimizationRunContext:
             "pressure_profile_id": self.pressure_profile_id,
             "taste_goal": self.taste_goal.to_dict(),
         }
-        # Omit static_profile so existing 3D static-profile run fingerprints stay identical.
+        # Omit static_profile & None style_prior so existing run fingerprints stay bit-identical.
         if self.controller_mode != ControllerMode.STATIC_PROFILE:
             payload["controller_mode"] = self.controller_mode.value
+        if self.style_prior is not None:
+            payload["style_prior"] = self.style_prior.to_dict()
         return payload
 
     @classmethod
@@ -492,13 +537,20 @@ class OptimizationRunContext:
         fields = {
             key: value.get(key)
             for key in cls.__dataclass_fields__
-            if key not in {"taste_goal", "controller_mode"}
+            if key not in {"taste_goal", "controller_mode", "style_prior"}
         }
         fields["taste_goal"] = TasteGoal.from_dict(value.get("taste_goal"))
         raw_mode = value.get("controller_mode")
         fields["controller_mode"] = (
             ControllerMode.STATIC_PROFILE if raw_mode is None else ControllerMode(raw_mode)
         )
+        raw_style = value.get("style_prior")
+        if raw_style is None:
+            fields["style_prior"] = None
+        else:
+            from espresso_rl.domain.neubay_policy import BrewStylePrior as _BrewStylePrior
+
+            fields["style_prior"] = _BrewStylePrior.from_dict(raw_style)
         return cls(**fields)
 
 

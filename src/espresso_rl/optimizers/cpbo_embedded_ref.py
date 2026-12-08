@@ -12,20 +12,23 @@ from scipy.optimize import minimize
 from scipy.special import log_ndtr, ndtr, ndtri
 from scipy.stats import qmc
 
-from espresso_rl.domain.cpbo import ComparisonMode, PreferenceLabel, RecipePoint, RecipeSpace
-from espresso_rl.domain.cpbo_level1 import (
-    Level1ControlPoint,
-    Level1ControlSpace,
-    Level1TrustRegionState,
-    level1_trust_region_bounds,
+from espresso_rl.domain.cpbo import ComparisonMode, ControllerMode, PreferenceLabel, RecipePoint, RecipeSpace, TrustRegionState
+from espresso_rl.domain.cpbo_hydraulic_prior import (
+    ConductanceObservation,
+    MonotonicConductanceModel,
+    compute_shot_conductance,
+    derive_profile_hydraulic_target,
 )
+from espresso_rl.domain.neubay_policy import BrewStylePrior
 from espresso_rl.optimizers.cpbo_config import (
+    HydraulicPriorConfig,
     MESConfig,
     PhysicsProxyConfig,
     PreferenceGPConfig,
     TraceSurrogateConfig,
     TrustRegionConfig,
 )
+from espresso_rl.optimizers.cpbo_trust_region import apply_per_shot_step_cap
 
 # Precomputed 1D 20-point Gauss-Hermite quadrature nodes & normalized weights (sum == 1).
 _GH_NODES, _GH_RAW_WEIGHTS = np.polynomial.hermite.hermgauss(20)
@@ -1082,6 +1085,7 @@ def evaluate_embedded_cpbo_mes(
     config: MESConfig,
     seed: int,
     covariance_jitter: float = 1e-6,
+    prior_log_weights: np.ndarray | None = None,
 ) -> EmbeddedMESResult:
     """Pure-NumPy float64 CPBO-MES using O(K^2) centering + conditional quadrature."""
     mean = np.asarray(posterior_mean, dtype=np.float64).reshape(-1)
@@ -1187,75 +1191,90 @@ def evaluate_embedded_cpbo_mes(
         raw_ig = float(uncond_entropies[local_i]) - cond_entropy
         acq_values.append(0.0 if -1e-6 <= raw_ig < 0.0 else raw_ig)
 
-    best_pos = max(range(len(acq_values)), key=acq_values.__getitem__)
+    raw_best_pos = max(range(len(acq_values)), key=acq_values.__getitem__)
+    if prior_log_weights is not None:
+        log_w = np.asarray(prior_log_weights, dtype=np.float64).reshape(-1)
+        if len(log_w) != len(cand_idx):
+            raise ValueError("prior_log_weights length must match candidate_indices")
+        if not np.all(np.isfinite(log_w)):
+            raise ValueError("prior_log_weights must be finite")
+        shifted_weights = np.exp(log_w - float(np.max(log_w)))
+        if acq_values[raw_best_pos] > 0.0:
+            final_acq = [max(0.0, float(a)) * float(w) for a, w in zip(acq_values, shifted_weights)]
+        else:
+            final_acq = [float(w) for w in shifted_weights]
+        best_pos = max(range(len(final_acq)), key=final_acq.__getitem__)
+    else:
+        final_acq = acq_values
+        best_pos = raw_best_pos
     best_probs = uncond_probs[best_pos]
     return EmbeddedMESResult(
         candidate_index=cand_idx[best_pos],
-        acquisition_value=max(0.0, acq_values[best_pos]),
+        acquisition_value=max(0.0, final_acq[best_pos]),
         outcome_probabilities={
             PreferenceLabel.NEW_BETTER.value: float(best_probs[0]),
             PreferenceLabel.TIE.value: float(best_probs[1]),
             PreferenceLabel.ANCHOR_BETTER.value: float(best_probs[2]),
         },
-        all_acquisition_values=tuple(acq_values),
+        all_acquisition_values=tuple(final_acq),
         quadrature_evaluations=quad_count,
         gibbs_fallback_count=gibbs_count,
     )
 
 
 # ---------------------------------------------------------------------------
-# End-to-End Embedded Level 1 CPBO Suggester + Golden C++ Fixture Exporter
+# End-to-End Embedded 2D [grind, dose] / 3D CPBO Suggester + Golden Fixture Exporter
 # ---------------------------------------------------------------------------
 
 
-def build_level1_candidates_numpy(
+def build_embedded_candidates_numpy(
     *,
     run_id: str,
-    control_space: Level1ControlSpace,
-    evaluated_points: Sequence[Level1ControlPoint],
-    anchor_point: Level1ControlPoint,
-    lower_bounds: Sequence[float],
-    upper_bounds: Sequence[float],
+    recipe_space: RecipeSpace,
+    evaluated_recipes: Sequence[RecipePoint],
+    anchor_recipe: RecipePoint,
+    lower_bounds: tuple[float, float, float],
+    upper_bounds: tuple[float, float, float],
     config: MESConfig,
     seed: int,
-    fixed_recipe: tuple[float, float, float] | None = None,
-) -> tuple[tuple[Level1ControlPoint, ...], tuple[int, ...], tuple[int, ...], int]:
-    """Generate quantized non-duplicate Level 1 candidates using SciPy Sobol."""
-    dim = control_space.dimension
+) -> tuple[tuple[RecipePoint, ...], tuple[int, ...], tuple[int, ...], int]:
+    """Generate quantized non-duplicate embedded CPBO candidates (supports 3D fallback and 2D RL lock)."""
     lo = np.asarray(lower_bounds, dtype=np.float64)
     hi = np.asarray(upper_bounds, dtype=np.float64)
-    sobol = qmc.Sobol(d=dim, scramble=True, seed=seed)
+    if lo.shape != (3,) or hi.shape != (3,) or np.any(lo < 0.0) or np.any(hi > 1.0) or np.any(lo > hi):
+        raise ValueError("bounds must satisfy 0 <= lower <= upper <= 1 in 3D")
+    sobol = qmc.Sobol(d=3, scramble=True, seed=seed)
     n_pow2 = 1 << max(1, (config.sobol_candidate_count - 1).bit_length())
     sobol_pts = lo[None, :] + sobol.random(n_pow2)[: config.sobol_candidate_count] * (hi - lo)[None, :]
 
     rng = np.random.default_rng(seed + 1_000_003)
-    center = np.asarray(anchor_point.normalized_x, dtype=np.float64)
+    center = np.asarray(anchor_recipe.normalized_x, dtype=np.float64)
     width = np.maximum(hi - lo, 1e-6)
-    local_pts = np.clip(center[None, :] + 0.15 * width[None, :] * rng.standard_normal((config.local_candidate_count, dim)), lo, hi)
+    local_pts = np.clip(center[None, :] + 0.15 * width[None, :] * rng.standard_normal((config.local_candidate_count, 3)), lo, hi)
 
     mid = 0.5 * (lo + hi)
     boundary = [mid]
-    for d in range(dim):
+    for d in range(3):
         for bound_val in (lo[d], hi[d]):
             pt = mid.copy()
             pt[d] = bound_val
             boundary.append(pt)
-    if dim <= 4:
-        for corner in itertools.product(*zip(lo, hi)):
-            boundary.append(np.asarray(corner, dtype=np.float64))
+    for corner in itertools.product(*zip(lo, hi)):
+        boundary.append(np.asarray(corner, dtype=np.float64))
 
     raw_points = np.vstack((sobol_pts, local_pts, np.asarray(boundary, dtype=np.float64)))
-    eval_norm = [np.asarray(p.normalized_x, dtype=np.float64) for p in evaluated_points]
-    anc_norm = np.asarray(anchor_point.normalized_x, dtype=np.float64)
+    eval_norm = [np.asarray(r.normalized_x, dtype=np.float64) for r in evaluated_recipes]
+    anc_norm = np.asarray(anchor_recipe.normalized_x, dtype=np.float64)
 
-    candidates: list[Level1ControlPoint] = []
+    candidates: list[RecipePoint] = []
     seen_ids: set[str] = set()
     for pt in raw_points:
         try:
-            cand = control_space.decode_normalized(run_id, pt.tolist(), fixed_recipe=fixed_recipe)
+            phys = recipe_space.inverse_recipe(pt.tolist(), quantize=True)
+            cand = RecipePoint.create(run_id, recipe_space, *phys, created_at=0)
         except ValueError:
             continue
-        if cand.point_id == anchor_point.point_id or cand.point_id in seen_ids:
+        if cand.recipe_id == anchor_recipe.recipe_id or cand.recipe_id in seen_ids:
             continue
         c_norm = np.asarray(cand.normalized_x, dtype=np.float64)
         if np.any(c_norm < lo - 1e-12) or np.any(c_norm > hi + 1e-12):
@@ -1266,75 +1285,102 @@ def build_level1_candidates_numpy(
             continue
         if float(np.linalg.norm(c_norm - anc_norm)) <= config.near_duplicate_tolerance:
             continue
-        seen_ids.add(cand.point_id)
+        seen_ids.add(cand.recipe_id)
         candidates.append(cand)
 
     if not candidates:
-        raise ValueError("no feasible nonduplicate Level 1 CPBO candidate exists")
+        eval_ids = {r.recipe_id for r in evaluated_recipes}
+        for offset in (0.02, 0.05, 0.10, 0.20, 0.35, 0.50):
+            for dim in range(3):
+                if hi[dim] - lo[dim] <= 1e-12:
+                    continue
+                for sign in (-1.0, 1.0):
+                    pt = np.clip(anc_norm + np.eye(3)[dim] * (sign * offset), lo, hi)
+                    try:
+                        cand = RecipePoint.create(
+                            run_id,
+                            recipe_space,
+                            *recipe_space.inverse_recipe(pt.tolist(), quantize=True),
+                            created_at=0,
+                        )
+                    except ValueError:
+                        continue
+                    if cand.recipe_id == anchor_recipe.recipe_id or cand.recipe_id in seen_ids:
+                        continue
+                    if not config.allow_repeat_recipes and cand.recipe_id in eval_ids:
+                        continue
+                    seen_ids.add(cand.recipe_id)
+                    candidates.append(cand)
 
-    discretization: list[Level1ControlPoint] = []
+    if not candidates:
+        raise ValueError("no feasible nonduplicate embedded CPBO candidate exists")
+
+    discretization: list[RecipePoint] = []
     idx_by_id: dict[str, int] = {}
-    feasible_eval = [p for p in evaluated_points if p.inside_search_space]
-    for pt in [*candidates, *feasible_eval, anchor_point]:
-        if pt.point_id not in idx_by_id:
-            idx_by_id[pt.point_id] = len(discretization)
-            discretization.append(pt)
-    proposal_idx = tuple(idx_by_id[p.point_id] for p in candidates)
-    max_idx = tuple(dict.fromkeys(idx_by_id[p.point_id] for p in [*candidates, *feasible_eval]))
-    return tuple(discretization), proposal_idx, max_idx, idx_by_id[anchor_point.point_id]
+    feasible_eval = [r for r in evaluated_recipes if r.inside_search_space]
+    for rec in [*candidates, *feasible_eval, anchor_recipe]:
+        if rec.recipe_id not in idx_by_id:
+            idx_by_id[rec.recipe_id] = len(discretization)
+            discretization.append(rec)
+    proposal_idx = tuple(idx_by_id[r.recipe_id] for r in candidates)
+    max_idx = tuple(dict.fromkeys(idx_by_id[r.recipe_id] for r in [*candidates, *feasible_eval]))
+    return tuple(discretization), proposal_idx, max_idx, idx_by_id[anchor_recipe.recipe_id]
 
 
 @dataclass(frozen=True)
 class EmbeddedSuggestionResult:
-    selected_point: Level1ControlPoint
+    selected_recipe: RecipePoint
     model: EmbeddedPreferenceGPModel
     mes: EmbeddedMESResult
-    lower_bounds: tuple[float, ...]
-    upper_bounds: tuple[float, ...]
+    lower_bounds: tuple[float, float, float]
+    upper_bounds: tuple[float, float, float]
     scaler: EmbeddedRobustScaler
 
 
-def suggest_level1_embedded_cpbo(
+def suggest_embedded_cpbo(
     *,
     run_id: str,
-    control_space: Level1ControlSpace,
-    evaluated_points: Sequence[Level1ControlPoint],
+    recipe_space: RecipeSpace,
+    evaluated_recipes: Sequence[RecipePoint],
     comparison_pairs: Sequence[tuple[int, int]],
     comparison_labels: Sequence[PreferenceLabel],
     anchor_index: int,
-    trust_region_state: Level1TrustRegionState | None,
+    trust_region_state: TrustRegionState | None,
     comparison_mode: ComparisonMode,
+    controller_mode: ControllerMode = ControllerMode.NEUBAY_RL,
+    style_prior: BrewStylePrior | None = None,
+    observed_conductances: Sequence[float | None] | None = None,
     model_config: PreferenceGPConfig | None = None,
     mes_config: MESConfig | None = None,
     trust_config: TrustRegionConfig | None = None,
     physics_config: PhysicsProxyConfig | None = None,
+    hydraulic_prior_config: HydraulicPriorConfig | None = None,
     seed: int = 17,
 ) -> EmbeddedSuggestionResult:
-    """Run one complete pure-NumPy float64 Level 1 CPBO suggestion step."""
+    """Run one complete pure-NumPy float64 embedded CPBO step (2D [grind, dose] in NEUBAY_RL; 3D in STATIC_PROFILE)."""
     m_cfg = model_config or PreferenceGPConfig()
     a_cfg = mes_config or MESConfig()
     t_cfg = trust_config or TrustRegionConfig(initial_length=0.25)
     p_cfg = physics_config or PhysicsProxyConfig()
-    raw_dim = control_space.dimension
+    h_cfg = hydraulic_prior_config or HydraulicPriorConfig()
 
-    # Fit robust physics scaler over a deterministic 5x5x5 grid + evaluated recipes.
-    grid_recipes: list[RecipePoint] = [pt.recipe for pt in evaluated_points]
+    grid_recipes: list[RecipePoint] = list(evaluated_recipes)
     for f in (0.0, 0.25, 0.5, 0.75, 1.0):
         for d in (0.0, 0.25, 0.5, 0.75, 1.0):
             for o in (0.0, 0.25, 0.5, 0.75, 1.0):
                 try:
-                    phys = control_space.recipe_space.inverse_recipe((f, d, o), quantize=True)
-                    grid_recipes.append(RecipePoint.create(run_id, control_space.recipe_space, *phys, created_at=0))
+                    phys = recipe_space.inverse_recipe((f, d, o), quantize=True)
+                    grid_recipes.append(RecipePoint.create(run_id, recipe_space, *phys, created_at=0))
                 except ValueError:
                     continue
     scaler = EmbeddedRobustScaler.fit(np.stack([phi0_numpy(r, p_cfg) for r in grid_recipes]), scale_floor=p_cfg.robust_scale_floor)
 
-    def _encode(points: Sequence[Level1ControlPoint]) -> np.ndarray:
-        raw = np.asarray([pt.normalized_x for pt in points], dtype=np.float64)
-        phys = scaler.transform(np.stack([phi0_numpy(pt.recipe, p_cfg) for pt in points]))
+    def _encode(recs: Sequence[RecipePoint]) -> np.ndarray:
+        raw = np.asarray([r.normalized_x for r in recs], dtype=np.float64)
+        phys = scaler.transform(np.stack([phi0_numpy(r, p_cfg) for r in recs]))
         return np.hstack((raw, phys))
 
-    train_inputs = _encode(evaluated_points)
+    train_inputs = _encode(evaluated_recipes)
     pair_arr = np.asarray(comparison_pairs, dtype=np.int64).reshape((-1, 2))
     label_arr = np.asarray([_LABEL_TO_INDEX[PreferenceLabel(lbl)] for lbl in comparison_labels], dtype=np.int64)
 
@@ -1342,41 +1388,89 @@ def suggest_level1_embedded_cpbo(
         train_inputs=train_inputs,
         comparison_indices=pair_arr,
         labels=label_arr,
-        raw_dim=raw_dim,
+        raw_dim=3,
         physics_dim=9,
         trace_dim=0,
         config=m_cfg,
     )
 
     if comparison_mode == ComparisonMode.GLOBAL_PREVIOUS or trust_region_state is None:
-        lo = tuple(0.0 for _ in range(raw_dim))
-        hi = tuple(1.0 for _ in range(raw_dim))
+        lo: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        hi: tuple[float, float, float] = (1.0, 1.0, 1.0)
     else:
-        lo, hi = level1_trust_region_bounds(
-            trust_region_state,
-            model.hyperparams.raw_lengthscales,
-            shape_factor_min=t_cfg.shape_factor_min,
-            shape_factor_max=t_cfg.shape_factor_max,
-        )
+        ls = np.maximum(model.hyperparams.raw_lengthscales[:3], 1e-6)
+        geom = float(np.exp(np.mean(np.log(ls))))
+        factors = np.clip(ls / geom, t_cfg.shape_factor_min, t_cfg.shape_factor_max)
+        half = 0.5 * trust_region_state.length * factors
+        center = np.asarray(trust_region_state.center, dtype=np.float64)
+        lo_arr = np.clip(center - half, 0.0, 1.0)
+        hi_arr = np.clip(center + half, 0.0, 1.0)
+        lo = (float(lo_arr[0]), float(lo_arr[1]), float(lo_arr[2]))
+        hi = (float(hi_arr[0]), float(hi_arr[1]), float(hi_arr[2]))
 
-    anchor_pt = evaluated_points[anchor_index]
-    fixed_recipe = (
-        None
-        if control_space.tune_recipe
-        else (anchor_pt.recipe.grind_size, anchor_pt.recipe.dose_g, anchor_pt.recipe.target_output_g)
+    anchor_rec = evaluated_recipes[anchor_index]
+    distinct_grinds = len({round(float(r.grind_size), 3) for r in evaluated_recipes})
+    lo, hi = apply_per_shot_step_cap(
+        lo,
+        hi,
+        anchor_normalized_x=anchor_rec.normalized_x,
+        recipe_space=recipe_space,
+        config=t_cfg,
+        grinder_slope_calibrated=(distinct_grinds >= 2),
     )
-    discretization, prop_idx, max_idx, disc_anchor = build_level1_candidates_numpy(
+    if controller_mode == ControllerMode.NEUBAY_RL:
+        locked_y = float(min(1.0, max(0.0, anchor_rec.normalized_x[2])))
+        lo = (lo[0], lo[1], locked_y)
+        hi = (hi[0], hi[1], locked_y)
+
+    discretization, prop_idx, max_idx, disc_anchor = build_embedded_candidates_numpy(
         run_id=run_id,
-        control_space=control_space,
-        evaluated_points=evaluated_points,
-        anchor_point=anchor_pt,
+        recipe_space=recipe_space,
+        evaluated_recipes=evaluated_recipes,
+        anchor_recipe=anchor_rec,
         lower_bounds=lo,
         upper_bounds=hi,
         config=a_cfg,
         seed=seed + 31,
-        fixed_recipe=fixed_recipe,
     )
     post_mean, post_cov = model.predict(_encode(discretization))
+    prior_log_w: np.ndarray | None = None
+    if style_prior is not None and h_cfg.enabled and observed_conductances is not None:
+        target = derive_profile_hydraulic_target(style_prior, dose_g=anchor_rec.dose_g)
+        if target.is_informative and h_cfg.prior_weight > 0.0:
+            grind_span = max(recipe_space.grind.physical_max - recipe_space.grind.physical_min, 1e-6)
+            obs_list: list[ConductanceObservation] = []
+            for rec, raw_g in zip(evaluated_recipes, observed_conductances):
+                if raw_g is not None and math.isfinite(float(raw_g)) and 0.02 < float(raw_g) <= 10.0:
+                    obs_list.append(
+                        ConductanceObservation(
+                            coarser_steps=(1.0 - float(rec.normalized_x[0])) * grind_span,
+                            dose_g=float(rec.dose_g),
+                            conductance=float(raw_g),
+                        )
+                    )
+            if obs_list:
+                cond_model = MonotonicConductanceModel.fit(
+                    obs_list,
+                    prior_slope=h_cfg.default_grinder_slope,
+                    prior_slope_std=h_cfg.prior_slope_std,
+                    min_slope=h_cfg.min_grinder_slope,
+                    max_slope=h_cfg.max_grinder_slope,
+                    dose_slope_beta=h_cfg.dose_conductance_slope,
+                    obs_noise_std=h_cfg.observation_noise_std,
+                )
+                prop_recipes = [discretization[idx] for idx in prop_idx]
+                cand_coarser = np.asarray([(1.0 - float(r.normalized_x[0])) * grind_span for r in prop_recipes], dtype=np.float64)
+                cand_doses = np.asarray([float(r.dose_g) for r in prop_recipes], dtype=np.float64)
+                prior_log_w = cond_model.prior_utility_mean(
+                    cand_coarser,
+                    cand_doses,
+                    target=target,
+                    comparison_count=len(comparison_pairs),
+                    base_prior_weight=h_cfg.prior_weight,
+                    comparison_decay_scale=h_cfg.comparison_decay_scale,
+                    max_abs_utility=h_cfg.max_abs_utility,
+                )
     mes = evaluate_embedded_cpbo_mes(
         posterior_mean=post_mean,
         posterior_covariance=post_cov,
@@ -1388,9 +1482,10 @@ def suggest_level1_embedded_cpbo(
         config=a_cfg,
         seed=seed + 101,
         covariance_jitter=m_cfg.covariance_jitter,
+        prior_log_weights=prior_log_w,
     )
     return EmbeddedSuggestionResult(
-        selected_point=discretization[mes.candidate_index],
+        selected_recipe=discretization[mes.candidate_index],
         model=model,
         mes=mes,
         lower_bounds=lo,

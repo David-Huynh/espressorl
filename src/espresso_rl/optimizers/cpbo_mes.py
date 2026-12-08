@@ -44,6 +44,7 @@ def evaluate_cpbo_mes(
     config: MESConfig,
     seed: int,
     covariance_jitter: float,
+    prior_log_weights: Tensor | None = None,
 ) -> CPBOMESResult:
     mean = torch.as_tensor(posterior_mean, dtype=torch.float64).reshape(-1)
     covariance = torch.as_tensor(posterior_covariance, dtype=torch.float64)
@@ -142,22 +143,41 @@ def evaluate_cpbo_mes(
 
     if not acquisition_values or not all(math.isfinite(value) for value in acquisition_values):
         raise FloatingPointError("CPBO MES produced no finite acquisition values")
-    best_position = max(range(len(acquisition_values)), key=acquisition_values.__getitem__)
-    if acquisition_values[best_position] < 0.0:
+    raw_best_position = max(range(len(acquisition_values)), key=acquisition_values.__getitem__)
+    if acquisition_values[raw_best_position] < 0.0:
         raise FloatingPointError(
             "all CPBO MES candidates had materially negative approximate information gain"
         )
+    if prior_log_weights is not None:
+        log_w = torch.as_tensor(prior_log_weights, dtype=torch.float64).reshape(-1)
+        if len(log_w) != len(candidate_indices):
+            raise ValueError("prior_log_weights length must match candidate_indices")
+        if torch.any(~torch.isfinite(log_w)):
+            raise ValueError("prior_log_weights must be finite")
+        shifted_weights = torch.exp(log_w - torch.max(log_w)).tolist()
+        if acquisition_values[raw_best_position] > 0.0:
+            weighted_values = [
+                max(0.0, float(acq)) * float(weight)
+                for acq, weight in zip(acquisition_values, shifted_weights)
+            ]
+        else:
+            weighted_values = [float(weight) for weight in shifted_weights]
+        best_position = max(range(len(weighted_values)), key=weighted_values.__getitem__)
+        final_values = weighted_values
+    else:
+        best_position = raw_best_position
+        final_values = acquisition_values
     selected_probabilities = probabilities_by_candidate[best_position]
     return CPBOMESResult(
         candidate_index=candidate_indices[best_position],
-        acquisition_value=acquisition_values[best_position],
+        acquisition_value=final_values[best_position],
         unclipped_acquisition_value=unclipped_values[best_position],
         outcome_probabilities={
             PreferenceLabel.NEW_BETTER.value: float(selected_probabilities[0]),
             PreferenceLabel.TIE.value: float(selected_probabilities[1]),
             PreferenceLabel.ANCHOR_BETTER.value: float(selected_probabilities[2]),
         },
-        all_acquisition_values=tuple(acquisition_values),
+        all_acquisition_values=tuple(final_values),
         maximum_distribution=maximum_distribution,
         truncation_fallback_count=fallback_count,
     )

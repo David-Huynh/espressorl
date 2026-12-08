@@ -17,13 +17,8 @@ from espresso_rl.domain.cpbo import (
     RecipeParameter,
     RecipePoint,
     RecipeSpace,
+    TrustRegionState,
 )
-from espresso_rl.domain.cpbo_level1 import (
-    Level1ControlSpace,
-    Level1TrustRegionState,
-    update_level1_trust_region,
-)
-from espresso_rl.domain.hydraulic_control import SplineTrajectoryBasis
 from espresso_rl.domain.models import GrinderStepDirection
 from espresso_rl.optimizers.cpbo_config import (
     MESConfig,
@@ -44,8 +39,9 @@ from espresso_rl.optimizers.cpbo_embedded_ref import (
     fit_embedded_preference_gp,
     gauss_hermite_jnd_elbo_terms,
     phi0_numpy,
-    suggest_level1_embedded_cpbo,
+    suggest_embedded_cpbo,
 )
+from espresso_rl.optimizers.cpbo_trust_region import update_trust_region
 from espresso_rl.optimizers.cpbo_kernel import PhysicsInformedAdditiveKernel
 from espresso_rl.optimizers.cpbo_mes import evaluate_cpbo_mes
 from espresso_rl.optimizers.cpbo_model import fit_preference_gp, posterior_at
@@ -80,7 +76,7 @@ class EmbeddedCPBOParityAndLevel1Tests(unittest.TestCase):
         forbidden = ("torch", "gpytorch", "botorch", "psycopg", "paho", "espresso_rl.adapters")
         self.assertFalse(any(name.startswith(forbidden) for name in imports), f"forbidden imports: {imports}")
 
-    def test_controller_mode_preserves_static_fingerprint_and_isolates_level1(self) -> None:
+    def test_controller_mode_preserves_static_fingerprint_and_isolates_neubay_rl(self) -> None:
         static_ctx = OptimizationRunContext(
             install_id="inst_1",
             machine_id="mach_1",
@@ -93,28 +89,18 @@ class EmbeddedCPBOParityAndLevel1Tests(unittest.TestCase):
         self.assertEqual(reloaded.controller_mode, ControllerMode.STATIC_PROFILE)
         self.assertEqual(reloaded.fingerprint, static_ctx.fingerprint)
 
-        assist_ctx = OptimizationRunContext(
+        rl_ctx = OptimizationRunContext(
             install_id="inst_1",
             machine_id="mach_1",
             bean_context_id="bean_1",
             grinder_context_id="grinder_1",
-            profile_id="nkI24hnCTB",
-            controller_mode=ControllerMode.LEVEL1_ASSIST,
+            profile_id="espressorl_adaptive",
+            controller_mode=ControllerMode.NEUBAY_RL,
         )
-        spline_ctx = OptimizationRunContext(
-            install_id="inst_1",
-            machine_id="mach_1",
-            bean_context_id="bean_1",
-            grinder_context_id="grinder_1",
-            profile_id="nkI24hnCTB",
-            controller_mode=ControllerMode.LEVEL1_SPLINE_MPC,
-        )
-        self.assertNotEqual(static_ctx.fingerprint, assist_ctx.fingerprint)
-        self.assertNotEqual(static_ctx.fingerprint, spline_ctx.fingerprint)
-        self.assertNotEqual(assist_ctx.fingerprint, spline_ctx.fingerprint)
+        self.assertNotEqual(static_ctx.fingerprint, rl_ctx.fingerprint)
         self.assertEqual(
-            OptimizationRunContext.from_dict(spline_ctx.to_dict()).controller_mode,
-            ControllerMode.LEVEL1_SPLINE_MPC,
+            OptimizationRunContext.from_dict(rl_ctx.to_dict()).controller_mode,
+            ControllerMode.NEUBAY_RL,
         )
 
     def test_phi0_and_additive_kernel_match_pytorch_and_analytic_grads_match_fd(self) -> None:
@@ -400,34 +386,23 @@ class EmbeddedCPBOParityAndLevel1Tests(unittest.TestCase):
         noisy_surrogate = EmbeddedTraceSurrogate(cfg)
         self.assertFalse(noisy_surrogate.fit(x, rng.normal(0.0, 1.0, size=signal.shape)))
 
-    def test_level1_spline_cpbo_converges_on_6d_and_spline_only_spaces(self) -> None:
+    def test_embedded_cpbo_locks_to_2d_grind_dose_in_neubay_rl_mode_and_preserves_3d_fallback(self) -> None:
         recipe_space = _recipe_space()
-        # 6D co-optimized space: [grind, dose, yield, early, mid, late]
-        l1_space = Level1ControlSpace(
-            recipe_space=recipe_space,
-            controller_mode=ControllerMode.LEVEL1_SPLINE_MPC,
-            spline_basis=SplineTrajectoryBasis(knot_count=3, max_abs_delta=1.0),
-            spline_resolution=0.05,
-            tune_recipe=True,
-        )
-        self.assertEqual(l1_space.dimension, 6)
-        baseline = l1_space.encode_point(
-            "run_l1", grind_size=0.0, dose_g=18.0, target_output_g=36.0, spline_deltas=(0.0, 0.0, 0.0)
-        )
-        self.assertEqual(baseline.spline_deltas, (0.0, 0.0, 0.0))
-        self.assertEqual(baseline.normalized_x[3:], (0.5, 0.5, 0.5))
+        baseline = RecipePoint.create("run_2d", recipe_space, grind_size=0.0, dose_g=18.0, target_output_g=36.0, created_at=0)
 
-        # Synthetic target preference optimum in 6D well separated from baseline
-        target_norm = np.array([0.85, 0.20, 0.80, 0.90, 0.15, 0.85])
+        # Synthetic 2D [grind, dose] preference optimum well separated from baseline.
+        target_2d = np.array([0.85, 0.25])
 
-        def _oracle_u(pt) -> float:
-            return -float(np.sum((np.asarray(pt.normalized_x) - target_norm) ** 2))
+        def _oracle_u(rec: RecipePoint) -> float:
+            xy = np.asarray(rec.normalized_x[:2], dtype=np.float64)
+            return -float(np.sum((xy - target_2d) ** 2))
 
-        points = [baseline]
+        recipes = [baseline]
         pairs: list[tuple[int, int]] = []
         labels: list[PreferenceLabel] = []
         incumbent_idx = 0
-        tr_state = Level1TrustRegionState(center=baseline.normalized_x, length=0.70)
+        tr_cfg = TrustRegionConfig(initial_length=0.65)
+        tr_state = TrustRegionState(center=baseline.normalized_x, length=0.65)
         mes_cfg = MESConfig(
             sobol_candidate_count=96,
             local_candidate_count=24,
@@ -438,69 +413,60 @@ class EmbeddedCPBOParityAndLevel1Tests(unittest.TestCase):
         )
 
         baseline_u = _oracle_u(baseline)
-        for step in range(12):
-            suggestion = suggest_level1_embedded_cpbo(
-                run_id="run_l1",
-                control_space=l1_space,
-                evaluated_points=points,
+        for step in range(10):
+            suggestion = suggest_embedded_cpbo(
+                run_id="run_2d",
+                recipe_space=recipe_space,
+                evaluated_recipes=recipes,
                 comparison_pairs=pairs,
                 comparison_labels=labels,
                 anchor_index=incumbent_idx,
                 trust_region_state=tr_state,
                 comparison_mode=ComparisonMode.BEST_INCUMBENT,
+                controller_mode=ControllerMode.NEUBAY_RL,
                 mes_config=mes_cfg,
-                trust_config=TrustRegionConfig(initial_length=0.70),
+                trust_config=tr_cfg,
                 seed=17 + step * 7,
             )
-            cand = suggestion.selected_point
+            cand = suggestion.selected_recipe
             self.assertTrue(cand.inside_search_space)
-            self.assertNotIn(cand.point_id, {p.point_id for p in points})
-            new_idx = len(points)
-            points.append(cand)
-            diff = _oracle_u(cand) - _oracle_u(points[incumbent_idx])
-            if diff > 0.04:
+            self.assertNotIn(cand.recipe_id, {r.recipe_id for r in recipes})
+            # Critical invariant: in NEUBAY_RL mode, outer-loop CPBO locks target_output_g strictly!
+            self.assertAlmostEqual(cand.target_output_g, 36.0, places=6)
+            new_idx = len(recipes)
+            recipes.append(cand)
+            diff = _oracle_u(cand) - _oracle_u(recipes[incumbent_idx])
+            if diff > 0.03:
                 lbl = PreferenceLabel.NEW_BETTER
-            elif diff < -0.04:
+            elif diff < -0.03:
                 lbl = PreferenceLabel.ANCHOR_BETTER
             else:
                 lbl = PreferenceLabel.TIE
             pairs.append((new_idx, incumbent_idx))
             labels.append(lbl)
-            tr_state = update_level1_trust_region(tr_state, lbl, candidate_center=cand.normalized_x)
+            tr_state = update_trust_region(tr_state, lbl, candidate_center=cand.normalized_x, config=tr_cfg)
             if lbl == PreferenceLabel.NEW_BETTER:
                 incumbent_idx = new_idx
             if tr_state.locally_converged:
                 break
 
-        self.assertGreater(_oracle_u(points[incumbent_idx]), baseline_u)
+        self.assertGreater(_oracle_u(recipes[incumbent_idx]), baseline_u)
 
-        # Also verify spline-only mode (tune_recipe=False, K=3 knots over fixed base recipe)
-        spline_only_space = Level1ControlSpace(
+        # Verify mandatory 3D [grind, dose, yield] BO fallback stays unlocked in STATIC_PROFILE mode!
+        sugg_3d = suggest_embedded_cpbo(
+            run_id="run_3d",
             recipe_space=recipe_space,
-            controller_mode=ControllerMode.LEVEL1_SPLINE_MPC,
-            spline_basis=SplineTrajectoryBasis(knot_count=3, max_abs_delta=1.0),
-            spline_resolution=0.05,
-            tune_recipe=False,
-        )
-        self.assertEqual(spline_only_space.dimension, 3)
-        p0 = spline_only_space.encode_point("run_s", grind_size=1.0, dose_g=18.0, target_output_g=38.0)
-        sugg = suggest_level1_embedded_cpbo(
-            run_id="run_s",
-            control_space=spline_only_space,
-            evaluated_points=[p0],
+            evaluated_recipes=[RecipePoint.create("run_3d", recipe_space, 0.0, 18.0, 36.0, created_at=0)],
             comparison_pairs=[],
             comparison_labels=[],
             anchor_index=0,
-            trust_region_state=Level1TrustRegionState(center=p0.normalized_x, length=0.4),
-            comparison_mode=ComparisonMode.BEST_INCUMBENT,
+            trust_region_state=TrustRegionState(center=baseline.normalized_x, length=0.65),
+            comparison_mode=ComparisonMode.GLOBAL_PREVIOUS,
+            controller_mode=ControllerMode.STATIC_PROFILE,
             mes_config=mes_cfg,
-            seed=31,
+            seed=41,
         )
-        # Fixed recipe stays identical while spline deltas explore smoothly!
-        self.assertEqual(sugg.selected_point.recipe.grind_size, 1.0)
-        self.assertEqual(sugg.selected_point.recipe.dose_g, 18.0)
-        self.assertEqual(sugg.selected_point.recipe.target_output_g, 38.0)
-        self.assertNotEqual(sugg.selected_point.spline_deltas, (0.0, 0.0, 0.0))
+        self.assertLess(sugg_3d.lower_bounds[2], sugg_3d.upper_bounds[2])
 
 
 if __name__ == "__main__":

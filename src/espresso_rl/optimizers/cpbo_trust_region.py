@@ -5,6 +5,7 @@ from torch import Tensor
 
 from espresso_rl.domain.cpbo import (
     PreferenceLabel,
+    RecipeSpace,
     TrustRegionAction,
     TrustRegionState,
     TrustRegionTransition,
@@ -147,6 +148,58 @@ def trust_region_bounds(
         tuple(float(value) for value in lower),
         tuple(float(value) for value in upper),
     )
+
+
+def apply_per_shot_step_cap(
+    lower_bounds: tuple[float, float, float],
+    upper_bounds: tuple[float, float, float],
+    *,
+    anchor_normalized_x: tuple[float, float, float],
+    recipe_space: RecipeSpace,
+    config: TrustRegionConfig,
+    grinder_slope_calibrated: bool = False,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Intersect normalized `[lower, upper]` bounds with safe physical per-shot grind/dose caps.
+
+    Prevents blind wild jumps on wide grind search domains before observing the user's grinder
+    sensitivity (`grinder_slope_calibrated=False`), then permits a controlled bounded expansion
+    once >= 2 distinct grind settings have been observed.
+    """
+    lo = [float(v) for v in lower_bounds]
+    hi = [float(v) for v in upper_bounds]
+    ax = [float(min(1.0, max(0.0, v))) for v in anchor_normalized_x]
+    mult = float(config.calibrated_step_expansion_mult) if grinder_slope_calibrated else 1.0
+
+    if config.max_grind_step_per_shot is not None:
+        grind_span = max(recipe_space.grind.physical_max - recipe_space.grind.physical_min, 1e-6)
+        # Ensure at least one quantization step remains reachable so candidates never collapse.
+        min_step = max(recipe_space.grind.resolution, 1e-6)
+        max_step_phys = max(min_step, float(config.max_grind_step_per_shot) * mult)
+        cap_norm = min(1.0, max_step_phys / grind_span)
+        cap_lo = max(0.0, ax[0] - cap_norm)
+        cap_hi = min(1.0, ax[0] + cap_norm)
+        new_lo = max(lo[0], cap_lo)
+        new_hi = min(hi[0], cap_hi)
+        if new_lo <= new_hi:
+            lo[0], hi[0] = new_lo, new_hi
+        else:
+            lo[0], hi[0] = cap_lo, cap_hi
+
+    if config.max_dose_step_per_shot_g is not None:
+        dose_span = max(recipe_space.dose.physical_max - recipe_space.dose.physical_min, 1e-6)
+        min_dose_step = max(recipe_space.dose.resolution, 1e-6)
+        max_dose_phys = max(min_dose_step, float(config.max_dose_step_per_shot_g) * mult)
+        cap_norm = min(1.0, max_dose_phys / dose_span)
+        cap_lo = max(0.0, ax[1] - cap_norm)
+        cap_hi = min(1.0, ax[1] + cap_norm)
+        new_lo = max(lo[1], cap_lo)
+        new_hi = min(hi[1], cap_hi)
+        if new_lo <= new_hi:
+            lo[1], hi[1] = new_lo, new_hi
+        else:
+            lo[1], hi[1] = cap_lo, cap_hi
+
+    return (lo[0], lo[1], lo[2]), (hi[0], hi[1], hi[2])
 
 
 def validate_q_one() -> None:

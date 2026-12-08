@@ -383,15 +383,17 @@ class FixedCadenceShotSequence:
             object.__setattr__(self, field_name, array)
             lengths.add(len(array))
 
-        pump_modes = np.asarray(self.pump_target_mode, dtype=PUMP_TARGET_MODE_DTYPE)
-        if pump_modes.ndim != 1 or any(int(mode) not in PUMP_TARGET_MODE_VALUES for mode in pump_modes):
+        raw_modes = np.asarray(self.pump_target_mode)
+        if raw_modes.ndim != 1 or not np.all(np.isin(raw_modes, (0, 1, 2))):
             raise ValueError("pump_target_mode contains invalid values")
+        pump_modes = raw_modes.astype(PUMP_TARGET_MODE_DTYPE, copy=False)
         object.__setattr__(self, "pump_target_mode", pump_modes)
         lengths.add(len(pump_modes))
 
-        valve = np.asarray(self.valve_open, dtype=np.uint8)
-        if valve.ndim != 1 or any(int(value) not in {0, 1} for value in valve):
+        raw_valve = np.asarray(self.valve_open)
+        if raw_valve.ndim != 1 or not np.all((raw_valve == 0) | (raw_valve == 1)):
             raise ValueError("valve_open contains invalid values")
+        valve = raw_valve.astype(np.uint8, copy=False)
         object.__setattr__(self, "valve_open", valve)
         lengths.add(len(valve))
 

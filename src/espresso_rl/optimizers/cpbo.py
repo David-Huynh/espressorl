@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -9,6 +10,7 @@ from espresso_rl.domain.cpbo import (
     CPBO_MODEL_VERSION,
     AcquisitionDiagnostics,
     ComparisonMode,
+    ControllerMode,
     LocalOptimizationConvergedError,
     ModelRecommendation,
     OptimizationRun,
@@ -18,13 +20,20 @@ from espresso_rl.domain.cpbo import (
     PreferenceLabel,
     PreferenceShot,
     RecipePoint,
+    RecipeSpace,
     Suggestion,
     SuggestionComputation,
     TrustRegionDiagnostics,
     new_cpbo_id,
 )
+from espresso_rl.domain.cpbo_hydraulic_prior import (
+    ConductanceObservation,
+    MonotonicConductanceModel,
+    compute_shot_conductance,
+    derive_profile_hydraulic_target,
+)
 from espresso_rl.optimizers.cpbo_candidates import build_candidate_domain
-from espresso_rl.optimizers.cpbo_config import CPBOConfig
+from espresso_rl.optimizers.cpbo_config import CPBOConfig, HydraulicPriorConfig
 from espresso_rl.optimizers.cpbo_jnd import preference_label_indices
 from espresso_rl.optimizers.cpbo_mes import evaluate_cpbo_mes
 from espresso_rl.optimizers.cpbo_model import fit_preference_gp, posterior_at
@@ -38,6 +47,7 @@ from espresso_rl.optimizers.cpbo_trace import (
     IndependentTraceSurrogate,
 )
 from espresso_rl.optimizers.cpbo_trust_region import (
+    apply_per_shot_step_cap,
     resume_trust_region,
     trust_region_bounds,
     update_trust_region,
@@ -142,6 +152,20 @@ class ConsecutivePreferentialBayesianOptimizer:
                 raw_lengthscales,
                 self.config.trust_region,
             )
+        distinct_grinds = len({round(float(r.grind_size), 3) for r in training_recipes})
+        lower_bounds, upper_bounds = apply_per_shot_step_cap(
+            lower_bounds,
+            upper_bounds,
+            anchor_normalized_x=anchor_recipe.normalized_x,
+            recipe_space=run.recipe_space,
+            config=self.config.trust_region,
+            grinder_slope_calibrated=(distinct_grinds >= 2),
+        )
+        if run.context.controller_mode == ControllerMode.NEUBAY_RL:
+            # Outer-loop CPBO locks strictly to 2D [grind, dose] while the NEUBAY RL Actor owns yield-stop live at 4 Hz.
+            locked_y = float(min(1.0, max(0.0, anchor_recipe.normalized_x[2])))
+            lower_bounds = (lower_bounds[0], lower_bounds[1], locked_y)
+            upper_bounds = (upper_bounds[0], upper_bounds[1], locked_y)
         candidate_domain = build_candidate_domain(
             run_id=run.run_id,
             recipe_space=run.recipe_space,
@@ -159,6 +183,25 @@ class ConsecutivePreferentialBayesianOptimizer:
             encoded_domain,
             jitter=self.config.model.covariance_jitter,
         )
+        prior_log_weights: Tensor | None = None
+        hydraulic_prior_warnings: tuple[str, ...] = ()
+        if run.context.style_prior is not None and self.config.hydraulic_prior.enabled:
+            prior_mean_np, hydraulic_prior_warnings = _evaluate_hydraulic_prior_mean(
+                valid_shots=valid_shots,
+                recipe_by_id=recipe_by_id,
+                candidate_recipes=candidate_domain.proposal_recipes,
+                recipe_space=run.recipe_space,
+                style_prior=run.context.style_prior,
+                anchor_dose_g=anchor_recipe.dose_g,
+                comparison_count=len(comparisons),
+                config=self.config.hydraulic_prior,
+            )
+            if prior_mean_np is not None:
+                prior_log_weights = torch.as_tensor(
+                    prior_mean_np,
+                    dtype=posterior.mean.dtype,
+                    device=posterior.mean.device,
+                )
         mes = evaluate_cpbo_mes(
             posterior_mean=posterior.mean,
             posterior_covariance=posterior.covariance_matrix,
@@ -170,10 +213,11 @@ class ConsecutivePreferentialBayesianOptimizer:
             config=self.config.acquisition,
             seed=state.random_seed + state.iteration * 101,
             covariance_jitter=self.config.model.covariance_jitter,
+            prior_log_weights=prior_log_weights,
         )
         selected_recipe = candidate_domain.discretization_recipes[mes.candidate_index]
         fit_warnings = tuple(
-            sorted(set((*fit.warnings, *physics_warnings, *trace_warnings)))
+            sorted(set((*fit.warnings, *physics_warnings, *trace_warnings, *hydraulic_prior_warnings)))
         )
         acquisition = AcquisitionDiagnostics(
             acquisition_value=mes.acquisition_value,
@@ -532,3 +576,77 @@ def _unique_valid_recipes(
             seen.add(shot.recipe_id)
             result.append(recipe_by_id[shot.recipe_id])
     return result
+
+
+def _extract_shot_conductance_value(shot: PreferenceShot) -> float | None:
+    if shot.trace_features is not None and shot.trace_feature_names:
+        by_name = dict(zip(shot.trace_feature_names, shot.trace_features))
+        p = by_name.get("mean_pressure_bar")
+        q = by_name.get("mean_beverage_flow_g_s")
+        if p is not None and q is not None:
+            return compute_shot_conductance(q, p)
+    meta = shot.metadata
+    raw_g = meta.get("observed_conductance")
+    if isinstance(raw_g, (int, float)) and not isinstance(raw_g, bool):
+        g = float(raw_g)
+        if 0.02 < g <= 10.0:
+            return g
+    p_m = meta.get("mean_pressure_bar")
+    q_m = meta.get("mean_beverage_flow_g_s")
+    if isinstance(p_m, (int, float)) and isinstance(q_m, (int, float)) and not isinstance(p_m, bool) and not isinstance(q_m, bool):
+        return compute_shot_conductance(float(q_m), float(p_m))
+    return None
+
+
+def _evaluate_hydraulic_prior_mean(
+    *,
+    valid_shots: Sequence[PreferenceShot],
+    recipe_by_id: dict[str, RecipePoint],
+    candidate_recipes: Sequence[RecipePoint],
+    recipe_space: RecipeSpace,
+    style_prior,
+    anchor_dose_g: float,
+    comparison_count: int,
+    config: HydraulicPriorConfig,
+) -> tuple[np.ndarray | None, tuple[str, ...]]:
+    target = derive_profile_hydraulic_target(style_prior, dose_g=anchor_dose_g)
+    if not target.is_informative or config.prior_weight <= 0.0:
+        return None, ()
+    grind_span = max(recipe_space.grind.physical_max - recipe_space.grind.physical_min, 1e-6)
+    observations: list[ConductanceObservation] = []
+    for shot in valid_shots:
+        g = _extract_shot_conductance_value(shot)
+        if g is None:
+            continue
+        rec = recipe_by_id[shot.recipe_id]
+        coarser_steps = (1.0 - float(rec.normalized_x[0])) * grind_span
+        observations.append(
+            ConductanceObservation(
+                coarser_steps=coarser_steps,
+                dose_g=float(rec.dose_g),
+                conductance=g,
+            )
+        )
+    if not observations:
+        return None, ("hydraulic_prior_waiting_for_conductance_telemetry",)
+    model = MonotonicConductanceModel.fit(
+        observations,
+        prior_slope=config.default_grinder_slope,
+        prior_slope_std=config.prior_slope_std,
+        min_slope=config.min_grinder_slope,
+        max_slope=config.max_grinder_slope,
+        dose_slope_beta=config.dose_conductance_slope,
+        obs_noise_std=config.observation_noise_std,
+    )
+    cand_coarser = np.asarray([(1.0 - float(r.normalized_x[0])) * grind_span for r in candidate_recipes], dtype=np.float64)
+    cand_doses = np.asarray([float(r.dose_g) for r in candidate_recipes], dtype=np.float64)
+    m0 = model.prior_utility_mean(
+        cand_coarser,
+        cand_doses,
+        target=target,
+        comparison_count=comparison_count,
+        base_prior_weight=config.prior_weight,
+        comparison_decay_scale=config.comparison_decay_scale,
+        max_abs_utility=config.max_abs_utility,
+    )
+    return m0, ()
