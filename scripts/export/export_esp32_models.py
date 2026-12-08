@@ -17,6 +17,8 @@ from espresso_rl.adapters.file_neubay_policy_store import FileNeubayPolicyStore
 from espresso_rl.adapters.visualizer_preference_reward_source import FilePreferenceRewardStore
 from espresso_rl.domain.ed25519 import ED25519_SEED_BYTES, public_key_from_seed
 from espresso_rl.domain.esp32_binary_codec import (
+    ACTOR_QUANT_INT8_PER_CHANNEL,
+    ACTOR_QUANT_MODES,
     build_esp32_golden_parity_fixture,
     decode_actor_bin,
     decode_h3_bin,
@@ -57,6 +59,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional 64-hex-char (32-byte) Ed25519 private signing seed.",
     )
+    parser.add_argument(
+        "--quantize",
+        type=str,
+        default=ACTOR_QUANT_INT8_PER_CHANNEL,
+        choices=ACTOR_QUANT_MODES,
+        help="Actor 2D weight storage format (default: int8_per_channel, ~191 KiB; or fp32, ~717 KiB).",
+    )
     args = parser.parse_args(argv)
 
     actor = FileNeubayPolicyStore(args.actor_json).load_artifact()
@@ -74,7 +83,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("--signing-seed-hex must decode to exactly 32 bytes")
         pub_key = public_key_from_seed(signing_seed)
 
-    actor_bin = encode_actor_bin(actor, signing_seed=signing_seed)
+    actor_bin = encode_actor_bin(actor, signing_seed=signing_seed, quantize=args.quantize)
     h3_bin = encode_h3_bin(reward, signing_seed=signing_seed)
 
     # Zero-trust round-trip verification immediately before writing to disk.
@@ -87,12 +96,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     actor_out.write_bytes(actor_bin)
     h3_out.write_bytes(h3_bin)
 
-    fixture = build_esp32_golden_parity_fixture(actor, reward, signing_seed=signing_seed, include_binary_b64=False)
+    fixture = build_esp32_golden_parity_fixture(
+        actor,
+        reward,
+        signing_seed=signing_seed,
+        include_binary_b64=False,
+        quantize=args.quantize,
+    )
     args.golden_out.parent.mkdir(parents=True, exist_ok=True)
     args.golden_out.write_text(json.dumps(fixture, indent=2) + "\n", encoding="utf-8")
 
     print(
-        f"Exported ESP32-S3 binaries:\n"
+        f"Exported ESP32-S3 binaries ({args.quantize}):\n"
         f"  actor.bin: {len(actor_bin):,} bytes ({len(actor_bin) / 1024.0:.1f} KB) -> {actor_out}\n"
         f"  h3.bin:    {len(h3_bin):,} bytes ({len(h3_bin) / 1024.0:.1f} KB) -> {h3_out}\n"
         f"  total:     {(len(actor_bin) + len(h3_bin)) / 1024.0:.1f} KB\n"

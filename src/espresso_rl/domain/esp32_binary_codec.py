@@ -1,12 +1,14 @@
-"""Zero-trust little-endian binary `float32` codecs for ESP32-S3 on-board RL deployment.
+"""Zero-trust little-endian binary codecs for ESP32-S3 on-board RL deployment.
 
 Produces and verifies compact, pickle-free, CRC32 + optional RFC 8032 Ed25519-signed binary
 artifacts for native C++17 execution inside `gaggiuino-gaggimate/lib/EspressoRLCore`:
-  - `ACT1` (`actor.bin`): Closed-loop Recurrent NEUBAY Actor (`~565 KB` unquantized float32)
-  - `H3R1` (`h3.bin`): History-Conditioned Distance-Gated H3 Preference Encoder (`~21 KB` float32)
+  - `ACT1` (`actor.bin`): Closed-loop Recurrent NEUBAY Actor (`~191 KiB` per-channel INT8 or `~717 KiB` FP32)
+  - `H3R1` (`h3.bin`): History-Conditioned Distance-Gated H3 Preference Encoder (`~20.4 KiB` FP32)
 
-All numeric arrays are stored row-major IEEE-754 little-endian `float32` (`<f4`) with strict
-bounds, size, finiteness, CRC32, and Ed25519 signature validation on decode.
+All numeric headers, 1D biases, LayerNorm parameters, and row scales are stored little-endian
+IEEE-754 `float32` (`<f4`); 2D Actor weight matrices support both FP32 and per-channel symmetric
+`int8` (`[-127, +127]`, `ACTOR_FLAG_INT8_PER_CHANNEL`) with strict bounds, size, finiteness,
+CRC32, and Ed25519 signature validation on decode.
 """
 from __future__ import annotations
 
@@ -60,7 +62,13 @@ ACTOR_FLAG_DUAL_LIMIT = 0x0004
 ACTOR_FLAG_WINNER_SUMMARY = 0x0008
 ACTOR_FLAG_DEEPSETS = 0x0010
 ACTOR_FLAG_DEEPSETS_H3_ONLY = 0x0020
+ACTOR_FLAG_INT8_PER_CHANNEL = 0x0040
 H3_FLAG_USE_LOCAL_OVERRIDE = 0x0002
+
+ACTOR_QUANT_FP32 = "fp32"
+ACTOR_QUANT_INT8_PER_CHANNEL = "int8_per_channel"
+ACTOR_QUANT_MODES = (ACTOR_QUANT_FP32, ACTOR_QUANT_INT8_PER_CHANNEL)
+MAX_INT8_ROW_SCALE = 1.0e6
 
 ACTOR_META_STRUCT = struct.Struct("<6I10f4I")  # 80 bytes
 ACTOR_DEEPSETS_META_STRUCT = struct.Struct("<2I")  # 8 bytes: history_set_hidden_dim, history_set_out_dim
@@ -126,6 +134,55 @@ def _unpack_f32(buf: memoryview, offset: int, shape: tuple[int, ...], name: str)
     return arr, offset + n_bytes
 
 
+def _pack_int8_per_channel(arr: np.ndarray, expected_shape: tuple[int, ...], name: str) -> bytes:
+    """Pack a 2D weight matrix as `<f4` per-row scales `[rows]` followed by symmetric `<i1` `[-127, +127]` weights."""
+    if len(expected_shape) != 2:
+        raise ValueError(f"per-channel INT8 packing requires 2D tensor for {name}, got {expected_shape}")
+    c = np.ascontiguousarray(arr, dtype=np.float32)
+    if c.shape != expected_shape or not np.all(np.isfinite(c)):
+        raise ValueError(f"tensor {name} must be finite with shape {expected_shape}, got {c.shape}")
+    rows, _cols = expected_shape
+    row_max = np.max(np.abs(c), axis=1).astype(np.float32)
+    scales = (row_max / np.float32(127.0)).astype("<f4")
+    if not np.all(np.isfinite(scales)) or np.any(scales < 0.0) or np.any(scales > MAX_INT8_ROW_SCALE):
+        raise ValueError(f"per-channel INT8 scales out of bounds for {name}")
+    safe_scales = np.where(scales > 0.0, scales, np.float32(1.0)).reshape(rows, 1)
+    q = np.where(
+        scales.reshape(rows, 1) > 0.0,
+        np.clip(np.rint(c / safe_scales), -127.0, 127.0),
+        0.0,
+    ).astype("<i1")
+    return scales.tobytes() + q.tobytes()
+
+
+def _unpack_int8_per_channel(
+    buf: memoryview,
+    offset: int,
+    shape: tuple[int, ...],
+    name: str,
+) -> tuple[np.ndarray, int]:
+    """Zero-trust unpack & dequantize a per-channel symmetric INT8 2D weight matrix."""
+    if len(shape) != 2:
+        raise ValueError(f"per-channel INT8 unpacking requires 2D tensor for {name}, got {shape}")
+    rows, cols = int(shape[0]), int(shape[1])
+    scale_bytes = rows * 4
+    weight_bytes = rows * cols
+    if offset + scale_bytes + weight_bytes > len(buf):
+        raise ValueError(f"truncated INT8 binary payload while reading {name}")
+    scales = np.frombuffer(buf[offset : offset + scale_bytes], dtype="<f4").astype(np.float32, copy=True)
+    offset += scale_bytes
+    if not np.all(np.isfinite(scales)) or np.any(scales < 0.0) or np.any(scales > MAX_INT8_ROW_SCALE):
+        raise ValueError(f"invalid per-channel INT8 scales in {name}")
+    q = np.frombuffer(buf[offset : offset + weight_bytes], dtype="<i1").reshape(rows, cols)
+    offset += weight_bytes
+    if np.any(q < -127):
+        raise ValueError(f"asymmetric INT8 weight (-128) rejected in {name}")
+    deq = (q.astype(np.float32) * scales.reshape(rows, 1)).astype(np.float32, copy=False)
+    if not np.all(np.isfinite(deq)):
+        raise ValueError(f"non-finite dequantized float32 values in {name}")
+    return deq, offset
+
+
 def _wrap_envelope(
     *,
     magic: int,
@@ -188,8 +245,12 @@ def encode_actor_bin(
     artifact: NeubayActorArtifact,
     *,
     signing_seed: bytes | None = None,
+    quantize: str = ACTOR_QUANT_FP32,
 ) -> bytes:
     """Serialize a validated `NeubayActorArtifact` into compact little-endian `ACT1` binary."""
+    if quantize not in ACTOR_QUANT_MODES:
+        raise ValueError(f"unsupported actor quantization mode {quantize!r}; expected one of {ACTOR_QUANT_MODES}")
+    use_int8 = quantize == ACTOR_QUANT_INT8_PER_CHANNEL
     flags = 0
     if artifact.skip_bean_context:
         flags |= ACTOR_FLAG_SKIP_BEAN_CONTEXT
@@ -201,6 +262,8 @@ def encode_actor_bin(
         flags |= ACTOR_FLAG_DEEPSETS
     elif artifact.history_encoding_mode == HISTORY_ENCODING_DEEPSETS_H3_ONLY:
         flags |= ACTOR_FLAG_DEEPSETS_H3_ONLY
+    if use_int8:
+        flags |= ACTOR_FLAG_INT8_PER_CHANNEL
     s = artifact.safety_config
     meta = ACTOR_META_STRUCT.pack(
         int(artifact.obs_dim),
@@ -237,7 +300,11 @@ def encode_actor_bin(
     )
     chunks = [meta]
     for key in ACTOR_WEIGHT_ORDER:
-        chunks.append(_pack_f32(artifact.weights[key], expected_shapes[key], key))
+        shape = expected_shapes[key]
+        if use_int8 and len(shape) == 2:
+            chunks.append(_pack_int8_per_channel(artifact.weights[key], shape, key))
+        else:
+            chunks.append(_pack_f32(artifact.weights[key], shape, key))
     if artifact.has_history_set_encoder:
         chunks.append(
             ACTOR_DEEPSETS_META_STRUCT.pack(
@@ -246,7 +313,11 @@ def encode_actor_bin(
             )
         )
         for key in ACTOR_HISTORY_SET_WEIGHT_ORDER:
-            chunks.append(_pack_f32(artifact.weights[key], expected_shapes[key], key))
+            shape = expected_shapes[key]
+            if use_int8 and len(shape) == 2:
+                chunks.append(_pack_int8_per_channel(artifact.weights[key], shape, key))
+            else:
+                chunks.append(_pack_f32(artifact.weights[key], shape, key))
     payload = b"".join(chunks)
     if HEADER_SIZE + len(payload) + ED25519_SIGNATURE_BYTES > MAX_ACTOR_BIN_BYTES:
         raise ValueError("actor binary exceeds ESP32 size budget")
@@ -259,7 +330,7 @@ def decode_actor_bin(
     public_key: bytes | None = None,
     require_signature: bool = False,
 ) -> NeubayActorArtifact:
-    """Parse and verify an `ACT1` binary artifact into a validated `NeubayActorArtifact`."""
+    """Parse and verify an `ACT1` binary artifact (FP32 or per-channel INT8) into a validated `NeubayActorArtifact`."""
     flags, payload = _unwrap_envelope(
         raw,
         expected_magic=ACTOR_BIN_MAGIC,
@@ -274,9 +345,11 @@ def decode_actor_bin(
         | ACTOR_FLAG_WINNER_SUMMARY
         | ACTOR_FLAG_DEEPSETS
         | ACTOR_FLAG_DEEPSETS_H3_ONLY
+        | ACTOR_FLAG_INT8_PER_CHANNEL
     )
     if flags & ~known_flags:
         raise ValueError(f"unsupported ACT1 flags: 0x{flags:x}")
+    use_int8 = bool(flags & ACTOR_FLAG_INT8_PER_CHANNEL)
     hist_flag_bits = (
         int(bool(flags & ACTOR_FLAG_WINNER_SUMMARY))
         + int(bool(flags & ACTOR_FLAG_DEEPSETS))
@@ -330,7 +403,11 @@ def decode_actor_bin(
     offset = ACTOR_META_STRUCT.size
     weights: dict[str, np.ndarray] = {}
     for key in ACTOR_WEIGHT_ORDER:
-        weights[key], offset = _unpack_f32(payload, offset, base_expected[key], key)
+        shape = base_expected[key]
+        if use_int8 and len(shape) == 2:
+            weights[key], offset = _unpack_int8_per_channel(payload, offset, shape, key)
+        else:
+            weights[key], offset = _unpack_f32(payload, offset, shape, key)
     hist_set_h = 0
     hist_set_o = 0
     if uses_history_set_encoder(hist_mode):
@@ -350,7 +427,11 @@ def decode_actor_bin(
             history_set_out_dim=int(hist_set_o),
         )
         for key in ACTOR_HISTORY_SET_WEIGHT_ORDER:
-            weights[key], offset = _unpack_f32(payload, offset, full_expected[key], key)
+            shape = full_expected[key]
+            if use_int8 and len(shape) == 2:
+                weights[key], offset = _unpack_int8_per_channel(payload, offset, shape, key)
+            else:
+                weights[key], offset = _unpack_f32(payload, offset, shape, key)
     if offset != len(payload):
         raise ValueError("ACT1 payload has trailing unread bytes")
 
@@ -497,9 +578,10 @@ def build_esp32_golden_parity_fixture(
     *,
     signing_seed: bytes | None = None,
     include_binary_b64: bool = False,
+    quantize: str = ACTOR_QUANT_FP32,
 ) -> dict[str, Any]:
     """Generate deterministic golden Python-vs-C++ parity vectors for `pio test -e native`."""
-    actor_bytes = encode_actor_bin(actor, signing_seed=signing_seed)
+    actor_bytes = encode_actor_bin(actor, signing_seed=signing_seed, quantize=quantize)
     h3_bytes = encode_h3_bin(reward, signing_seed=signing_seed)
     pub_hex = public_key_from_seed(signing_seed).hex() if signing_seed is not None else None
 
@@ -740,6 +822,7 @@ def build_esp32_golden_parity_fixture(
             "live_obs_dim": actor_f32.live_obs_dim,
             "skip_bean_context": actor_f32.skip_bean_context,
             "dual_limit": actor_f32.dual_limit,
+            "quantize": quantize,
             "history_encoding_mode": actor_f32.history_encoding_mode,
             "history_set_hidden_dim": actor_f32.history_set_hidden_dim,
             "history_set_out_dim": actor_f32.history_set_out_dim,

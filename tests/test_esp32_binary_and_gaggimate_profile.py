@@ -18,6 +18,11 @@ from espresso_rl.adapters.visualizer_preference_reward_source import FilePrefere
 from espresso_rl.application.imagined_profile_service import build_cold_fallback_preview
 from espresso_rl.domain.ed25519 import generate_keypair, public_key_from_seed
 from espresso_rl.domain.esp32_binary_codec import (
+    ACTOR_FLAG_INT8_PER_CHANNEL,
+    ACTOR_QUANT_FP32,
+    ACTOR_QUANT_INT8_PER_CHANNEL,
+    HEADER_SIZE,
+    HEADER_STRUCT,
     build_esp32_golden_parity_fixture,
     decode_actor_bin,
     decode_h3_bin,
@@ -303,6 +308,79 @@ class Esp32BinaryCodecAndGaggimateProfileTests(unittest.TestCase):
         self.assertGreaterEqual(len(rendered["phases"]), 4)
         self.assertEqual(rendered["phases"][-1]["targets"][0]["type"], "volumetric")
         self.assertEqual(len(rendered["espressorl_preview"]["pressure_p50_bar"]), len(preview.pressure_p50_bar))
+
+    def test_actor_int8_per_channel_codec_parity_size_and_zero_trust_rejection(self) -> None:
+        import struct
+        import zlib
+
+        actor_art, h3_art = _make_artifacts(emb_dim=8)
+        seed, pub = generate_keypair()
+        _, wrong_pub = generate_keypair()
+
+        fp32_bin = encode_actor_bin(actor_art, quantize=ACTOR_QUANT_FP32)
+        int8_bin = encode_actor_bin(actor_art, signing_seed=seed, quantize=ACTOR_QUANT_INT8_PER_CHANNEL)
+        self.assertLess(len(int8_bin), len(fp32_bin) * 0.45)
+
+        magic, version, flags, payload_bytes, _crc = HEADER_STRUCT.unpack_from(int8_bin, 0)
+        self.assertTrue(bool(flags & ACTOR_FLAG_INT8_PER_CHANNEL))
+
+        decoded_int8 = decode_actor_bin(int8_bin, public_key=pub, require_signature=True)
+        self.assertEqual(decoded_int8.obs_dim, actor_art.obs_dim)
+        self.assertEqual(decoded_int8.action_dim, actor_art.action_dim)
+
+        # Inference parity vs FP32 across 4 sequential recurrent ticks stays tightly bounded.
+        rng = np.random.default_rng(19)
+        h_fp = actor_art.initial_hidden()
+        h_q = decoded_int8.initial_hidden()
+        max_act_err = 0.0
+        for _ in range(4):
+            obs = rng.normal(0.0, 0.4, size=(actor_art.obs_dim,)).astype(np.float32)
+            a_fp, h_fp = actor_art.step_raw_numpy(obs, h_fp)
+            a_q, h_q = decoded_int8.step_raw_numpy(obs, h_q)
+            max_act_err = max(max_act_err, float(np.max(np.abs(a_fp - a_q))))
+        self.assertLess(max_act_err, 0.025)
+
+        # Re-encoding an already quantized artifact preserves exact weights on round-trip.
+        reencoded = encode_actor_bin(decoded_int8, quantize=ACTOR_QUANT_INT8_PER_CHANNEL)
+        redecoded = decode_actor_bin(reencoded)
+        for k in actor_art.weights:
+            np.testing.assert_allclose(decoded_int8.weights[k], redecoded.weights[k], atol=1e-5)
+
+        # Wrong key & unsupported quantize mode rejected cleanly.
+        with self.assertRaises(ValueError):
+            decode_actor_bin(int8_bin, public_key=wrong_pub, require_signature=True)
+        with self.assertRaises(ValueError):
+            encode_actor_bin(actor_art, quantize="int4_bogus")
+
+        # Zero-trust payload tampering with valid recomputed CRC32:
+        # (a) negative scale in first row of enc_in_w -> rejected.
+        unsigned_int8 = encode_actor_bin(actor_art, quantize=ACTOR_QUANT_INT8_PER_CHANNEL)
+        def _rewrap(mod_payload: bytes) -> bytes:
+            m, v, fl, _pb, _c = HEADER_STRUCT.unpack_from(unsigned_int8, 0)
+            new_crc = zlib.crc32(mod_payload) & 0xFFFFFFFF
+            return HEADER_STRUCT.pack(m, v, fl, len(mod_payload), new_crc) + mod_payload
+
+        bad_scale_payload = bytearray(unsigned_int8[HEADER_SIZE:])
+        struct.pack_into("<f", bad_scale_payload, 80, -0.05)  # enc_in_w scale[0] at offset 80 (right after meta)
+        with self.assertRaises(ValueError):
+            decode_actor_bin(_rewrap(bytes(bad_scale_payload)))
+
+        # (b) asymmetric -128 (0x80) weight byte in enc_in_w -> rejected.
+        bad_q_payload = bytearray(unsigned_int8[HEADER_SIZE:])
+        first_q_off = 80 + actor_art.rnn_hidden_dim * 4
+        bad_q_payload[first_q_off] = 0x80
+        with self.assertRaises(ValueError):
+            decode_actor_bin(_rewrap(bytes(bad_q_payload)))
+
+        # Golden parity fixture works end-to-end with int8_per_channel.
+        fix_q = build_esp32_golden_parity_fixture(
+            actor_art,
+            h3_art,
+            signing_seed=seed,
+            quantize=ACTOR_QUANT_INT8_PER_CHANNEL,
+        )
+        self.assertEqual(fix_q["actor_meta"]["quantize"], ACTOR_QUANT_INT8_PER_CHANNEL)
+        self.assertEqual(fix_q["actor_bin_bytes"], len(int8_bin))
 
 
 if __name__ == "__main__":
