@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from espresso_rl.adapters.file_neubay_policy_store import FileNeubayPolicyStore
+from espresso_rl.adapters.gaggimate_profile_adapter import (
+    parse_gaggimate_profile_to_style_prior,
+    render_gaggimate_adaptive_profile,
+)
+from espresso_rl.adapters.visualizer_preference_reward_source import FilePreferenceRewardStore
+from espresso_rl.application.imagined_profile_service import build_cold_fallback_preview
+from espresso_rl.domain.ed25519 import generate_keypair, public_key_from_seed
+from espresso_rl.domain.esp32_binary_codec import (
+    build_esp32_golden_parity_fixture,
+    decode_actor_bin,
+    decode_h3_bin,
+    encode_actor_bin,
+    encode_h3_bin,
+)
+from espresso_rl.domain.neubay_policy import (
+    ADAPTIVE_SYSTEM_PROFILE_ID,
+    ADAPTIVE_SYSTEM_PROFILE_LABEL,
+    STYLE_MODE_FLOW,
+    STYLE_MODE_PRESSURE,
+    BrewStylePrior,
+    PolicySafetyConfig,
+    policy_obs_dim,
+)
+from espresso_rl.domain.preference_reward import (
+    REWARD_FEATURE_DIM,
+    BeanPreferenceHistory,
+    HistoricalPreferenceObservation,
+    PreferenceRewardEvalMetrics,
+    RewardShotFeatures,
+)
+from espresso_rl.optimizers.neubay_actor_critic import RecurrentTanhGaussianActor
+from espresso_rl.optimizers.preference_reward_trainer import NeuralKernelPreferenceGP
+
+BIG_SUR_SOUP_JSON = {
+    "label": "Big Sur Soup",
+    "type": "pro",
+    "description": (
+        'Soup recipe according to Big Sur in Shanghai. 17g of coffee at a very coarse grind size. '
+        'At the coarse end of your usual filter grind size or coarser. Don\'t tamp. '
+        'Flow rate at around 5ml/s is perfect.'
+    ),
+    "temperature": 88,
+    "utility": False,
+    "phases": [
+        {
+            "name": "Pump",
+            "phase": "brew",
+            "valve": 1,
+            "duration": 20,
+            "temperature": 88,
+            "transition": {"type": "instant", "target": "time", "duration": 0, "adaptive": True},
+            "pump": {"target": "flow", "pressure": 0, "flow": 5.2},
+            "targets": [{"type": "volumetric", "operator": "gte", "value": 80}],
+        }
+    ],
+}
+
+SOUP_PRO_BETA_JSON = {
+    "label": "Soup Pro Beta",
+    "type": "pro",
+    "description": "Ratio 1:3, Temp ?, Pressure less than 1 bar. ",
+    "temperature": 86,
+    "utility": False,
+    "phases": [
+        {
+            "name": "Headspace",
+            "phase": "preinfusion",
+            "valve": 1,
+            "duration": 2,
+            "temperature": 0,
+            "transition": {"type": "ease-out", "duration": 1, "adaptive": True},
+            "pump": {"target": "flow", "pressure": 1, "flow": 8},
+            "targets": [{"type": "volumetric", "operator": "gte", "value": 0.5}],
+        },
+        {
+            "name": "Soak",
+            "phase": "preinfusion",
+            "valve": 1,
+            "duration": 2,
+            "temperature": 0,
+            "transition": {"type": "ease-in", "duration": 1, "adaptive": False},
+            "pump": {"target": "flow", "pressure": 1, "flow": 2.5},
+            "targets": [{"type": "volumetric", "operator": "gte", "value": 1}],
+        },
+        {
+            "name": "YeeYee",
+            "phase": "brew",
+            "valve": 1,
+            "duration": 25,
+            "temperature": 0,
+            "transition": {"type": "linear", "duration": 3, "adaptive": False},
+            "pump": {"target": "flow", "pressure": 0, "flow": 8},
+            "targets": [{"type": "volumetric", "operator": "gte", "value": 47}],
+        },
+    ],
+}
+
+
+def _make_artifacts(emb_dim: int = 8) -> tuple:
+    torch.manual_seed(17)
+    h3_mod = NeuralKernelPreferenceGP(
+        feature_dim=REWARD_FEATURE_DIM,
+        hidden_dim=16,
+        emb_dim=emb_dim,
+        dropout=0.0,
+        use_local_override=True,
+    )
+    h3_art = h3_mod.to_artifact(
+        feature_median=np.zeros(REWARD_FEATURE_DIM, dtype=np.float32),
+        feature_scale=np.ones(REWARD_FEATURE_DIM, dtype=np.float32),
+        temperature=1.25,
+        max_history_pairs=10,
+        training_shot_count=100,
+        training_pair_count=80,
+        training_user_count=12,
+    )
+    obs_d = policy_obs_dim(emb_dim, dual_limit=True)
+    actor_mod = RecurrentTanhGaussianActor(
+        obs_dim=obs_d,
+        rnn_hidden_dim=16,
+        mlp_hidden_dim=16,
+        skip_bean_context=True,
+        dual_limit=True,
+    ).eval()
+    safety = PolicySafetyConfig(
+        min_pressure_bar=0.5,
+        max_pressure_bar=10.5,
+        max_flow_ml_s=8.0,
+        max_yield_stop_g=85.0,
+        min_yield_ratio_mult=0.65,
+        max_yield_ratio_mult=1.45,
+    )
+    actor_art = actor_mod.to_artifact(
+        h3_emb_dim=emb_dim,
+        safety_config=safety,
+        world_model_ensemble_size=100,
+        training_steps=6000,
+    )
+    return actor_art, h3_art
+
+
+class Esp32BinaryCodecAndGaggimateProfileTests(unittest.TestCase):
+    def test_actor_and_h3_binary_codecs_roundtrip_parity_signing_and_tamper_rejection(self) -> None:
+        actor_art, h3_art = _make_artifacts(emb_dim=8)
+        seed, pub = generate_keypair()
+        _, wrong_pub = generate_keypair()
+
+        # 1. Signed ACT1 binary round-trip + bit-for-bit inference parity.
+        actor_bin = encode_actor_bin(actor_art, signing_seed=seed)
+        decoded_actor = decode_actor_bin(actor_bin, public_key=pub, require_signature=True)
+        self.assertTrue(decoded_actor.dual_limit)
+        self.assertTrue(decoded_actor.skip_bean_context)
+        self.assertEqual(decoded_actor.action_dim, 4)
+        self.assertAlmostEqual(decoded_actor.safety_config.max_flow_ml_s, 8.0, places=5)
+        self.assertAlmostEqual(decoded_actor.safety_config.max_yield_stop_g, 85.0, places=5)
+
+        rng = np.random.default_rng(7)
+        h_a = actor_art.initial_hidden()
+        h_b = decoded_actor.initial_hidden()
+        for _ in range(4):
+            obs = rng.normal(0.0, 0.4, size=(actor_art.obs_dim,)).astype(np.float32)
+            a1, h_a = actor_art.step_raw_numpy(obs, h_a)
+            a2, h_b = decoded_actor.step_raw_numpy(obs, h_b)
+            np.testing.assert_allclose(a1, a2, atol=1e-6)
+            np.testing.assert_allclose(h_a, h_b, atol=1e-6)
+
+        # Tampering, wrong key, truncation, and unsigned rejection.
+        with self.assertRaises(ValueError):
+            decode_actor_bin(actor_bin, public_key=wrong_pub, require_signature=True)
+        with self.assertRaises(ValueError):
+            decode_actor_bin(encode_actor_bin(actor_art), public_key=pub, require_signature=True)
+        with self.assertRaises(ValueError):
+            decode_actor_bin(actor_bin[:-10], public_key=pub, require_signature=True)
+        corrupted = bytearray(actor_bin)
+        corrupted[len(corrupted) // 2] ^= 0x80
+        with self.assertRaises(ValueError):
+            decode_actor_bin(bytes(corrupted), public_key=pub, require_signature=True)
+
+        # 2. Signed H3R1 binary round-trip + exact score parity.
+        h3_bin = encode_h3_bin(h3_art, signing_seed=seed)
+        decoded_h3 = decode_h3_bin(h3_bin, public_key=pub, require_signature=True)
+        self.assertTrue(decoded_h3.use_local_override)
+        self.assertAlmostEqual(decoded_h3.prior_strength, h3_art.prior_strength, places=5)
+        self.assertAlmostEqual(decoded_h3.local_prior_decay, h3_art.local_prior_decay, places=5)
+
+        f1 = RewardShotFeatures(tuple(float(i) * 0.1 for i in range(REWARD_FEATURE_DIM)))
+        f2 = RewardShotFeatures(tuple(float(i) * 0.1 + 0.5 for i in range(REWARD_FEATURE_DIM)))
+        hist = BeanPreferenceHistory(
+            comparisons=(HistoricalPreferenceObservation(f1, f2, 1.0),),
+            prior_shot_features=(f1, f2),
+        )
+        self.assertAlmostEqual(h3_art.score(f1, hist), decoded_h3.score(f1, hist), places=5)
+        self.assertAlmostEqual(h3_art.score(f2, hist), decoded_h3.score(f2, hist), places=5)
+
+        with self.assertRaises(ValueError):
+            decode_h3_bin(h3_bin, public_key=wrong_pub, require_signature=True)
+
+        # 3. Golden parity fixture + export CLI smoke test.
+        fixture = build_esp32_golden_parity_fixture(actor_art, h3_art, signing_seed=seed, include_binary_b64=True)
+        self.assertEqual(fixture["format"], "espresso_rl_esp32_golden_v1")
+        self.assertEqual(fixture["ed25519_public_key_hex"], public_key_from_seed(seed).hex())
+        self.assertEqual(len(fixture["h3_cases"]), 3)
+        self.assertEqual(len(fixture["actor_scenarios"]), 2)
+        for sc in fixture["actor_scenarios"]:
+            self.assertEqual(len(sc["ticks"]), 5)
+            for tk in sc["ticks"]:
+                self.assertEqual(len(tk["expected_raw_action"]), 4)
+        json.dumps(fixture, allow_nan=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            a_json = tmp_p / "actor.json"
+            h_json = tmp_p / "h3.json"
+            # Save minimal JSON artifacts and run scripts/export/export_esp32_models.py.
+            a_json.write_text(json.dumps(actor_art.to_dict()), encoding="utf-8")
+            FilePreferenceRewardStore(h_json).save_artifact(
+                h3_art,
+                PreferenceRewardEvalMetrics(10, 2, 0.7, 0.75, 0.8, 0.8, 0.5, 1.25),
+            )
+            export_dir = Path(__file__).parents[1] / "scripts" / "export"
+            sys.path.insert(0, str(export_dir))
+            try:
+                import export_esp32_models as exp_cli
+
+                rc = exp_cli.main(
+                    [
+                        "--actor-json",
+                        str(a_json),
+                        "--h3-json",
+                        str(h_json),
+                        "--out-dir",
+                        str(tmp_p / "bins"),
+                        "--golden-out",
+                        str(tmp_p / "golden.json"),
+                        "--signing-seed-hex",
+                        seed.hex(),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                self.assertTrue((tmp_p / "bins" / "actor.bin").is_file())
+                self.assertTrue((tmp_p / "bins" / "h3.bin").is_file())
+                self.assertTrue((tmp_p / "golden.json").is_file())
+            finally:
+                sys.path.remove(str(export_dir))
+
+    def test_gaggimate_profile_adapter_parses_real_soup_profiles_and_renders_adaptive_system_profile(self) -> None:
+        # 1. Real Big Sur Soup JSON: `"pressure": 0` in Flow Mode MUST NOT collapse to 0 bar!
+        big_sur = parse_gaggimate_profile_to_style_prior(BIG_SUR_SOUP_JSON)
+        self.assertEqual(big_sur.primary_pump_mode, STYLE_MODE_FLOW)
+        self.assertEqual(big_sur.min_pressure_bar, 0.5)
+        self.assertAlmostEqual(big_sur.max_pressure_bar, 3.5, places=5)
+        self.assertGreaterEqual(big_sur.max_flow_ml_s, 5.2)
+        self.assertAlmostEqual(big_sur.default_temperature_c, 88.0, places=5)
+        self.assertAlmostEqual(big_sur.default_brew_ratio, 80.0 / 17.0, places=2)
+
+        # 2. Real Soup Pro Beta JSON: `< 1 bar` + 8 mL/s Flow Mode + 86 C!
+        soup_beta = parse_gaggimate_profile_to_style_prior(SOUP_PRO_BETA_JSON)
+        self.assertEqual(soup_beta.primary_pump_mode, STYLE_MODE_FLOW)
+        self.assertLessEqual(soup_beta.max_pressure_bar, 3.5)
+        self.assertAlmostEqual(soup_beta.max_flow_ml_s, 8.0, places=5)
+        self.assertAlmostEqual(soup_beta.default_temperature_c, 86.0, places=5)
+
+        # 3. Classic Pressure-Mode profile with `"flow": 0` (unconstrained flow cap).
+        classic_json = {
+            "label": "Classic 9 Bar",
+            "temperature": 93,
+            "utility": False,
+            "phases": [
+                {"name": "Brew", "phase": "brew", "duration": 30, "pump": {"target": "pressure", "pressure": 9.0, "flow": 0}, "targets": [{"type": "volumetric", "value": 36}]}
+            ],
+        }
+        classic = parse_gaggimate_profile_to_style_prior(classic_json)
+        self.assertEqual(classic.primary_pump_mode, STYLE_MODE_PRESSURE)
+        self.assertGreaterEqual(classic.max_pressure_bar, 9.0)
+        self.assertGreaterEqual(classic.max_flow_ml_s, 6.0)
+        self.assertAlmostEqual(classic.default_brew_ratio, 2.0, places=2)
+
+        # 4. Reject utility profiles and malformed payloads cleanly.
+        with self.assertRaises(ValueError):
+            parse_gaggimate_profile_to_style_prior({"label": "Backflush", "utility": True, "phases": [{}]})
+        with self.assertRaises(ValueError):
+            parse_gaggimate_profile_to_style_prior({"label": "Empty", "phases": []})
+
+        # 5. Render canonical preview into Gaggimate `[RL] Adaptive Espresso` JSON preserving immutable profile id.
+        preview = build_cold_fallback_preview(style_prior=BrewStylePrior.soup(), dose_in_g=17.0)
+        rendered = render_gaggimate_adaptive_profile(preview)
+        self.assertEqual(rendered["id"], ADAPTIVE_SYSTEM_PROFILE_ID)
+        self.assertEqual(rendered["label"], ADAPTIVE_SYSTEM_PROFILE_LABEL)
+        self.assertEqual(rendered["temperature"], 88.0)
+        self.assertFalse(rendered["utility"])
+        self.assertGreaterEqual(len(rendered["phases"]), 4)
+        self.assertEqual(rendered["phases"][-1]["targets"][0]["type"], "volumetric")
+        self.assertEqual(len(rendered["espressorl_preview"]["pressure_p50_bar"]), len(preview.pressure_p50_bar))
+
+
+if __name__ == "__main__":
+    unittest.main()

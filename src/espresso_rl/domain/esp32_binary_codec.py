@@ -1,0 +1,764 @@
+"""Zero-trust little-endian binary `float32` codecs for ESP32-S3 on-board RL deployment.
+
+Produces and verifies compact, pickle-free, CRC32 + optional RFC 8032 Ed25519-signed binary
+artifacts for native C++17 execution inside `gaggiuino-gaggimate/lib/EspressoRLCore`:
+  - `ACT1` (`actor.bin`): Closed-loop Recurrent NEUBAY Actor (`~565 KB` unquantized float32)
+  - `H3R1` (`h3.bin`): History-Conditioned Distance-Gated H3 Preference Encoder (`~21 KB` float32)
+
+All numeric arrays are stored row-major IEEE-754 little-endian `float32` (`<f4`) with strict
+bounds, size, finiteness, CRC32, and Ed25519 signature validation on decode.
+"""
+from __future__ import annotations
+
+import base64
+import math
+import struct
+import zlib
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from espresso_rl.domain.ed25519 import (
+    ED25519_PUBLIC_KEY_BYTES,
+    ED25519_SEED_BYTES,
+    ED25519_SIGNATURE_BYTES,
+    public_key_from_seed,
+    sign as ed25519_sign,
+    verify as ed25519_verify,
+)
+from espresso_rl.domain.neubay_policy import (
+    HISTORY_ENCODING_DEEPSETS,
+    HISTORY_ENCODING_DEEPSETS_H3_ONLY,
+    HISTORY_ENCODING_LEGACY,
+    HISTORY_ENCODING_WINNER_SUMMARY,
+    BrewStylePrior,
+    NeubayActorArtifact,
+    PolicySafetyConfig,
+    build_live_policy_obs,
+    uses_history_set_encoder,
+)
+from espresso_rl.domain.preference_reward import (
+    REWARD_FEATURE_DIM,
+    BeanPreferenceHistory,
+    HistoricalPreferenceObservation,
+    PreferenceRewardArtifact,
+    RewardShotFeatures,
+    extract_reward_features_22d,
+)
+from espresso_rl.domain.profile import PUMP_TARGET_MODE_FLOW, PUMP_TARGET_MODE_PRESSURE
+
+ACTOR_BIN_MAGIC = 0x31544341  # "ACT1" little-endian
+H3_BIN_MAGIC = 0x31523348     # "H3R1" little-endian
+BIN_FORMAT_VERSION = 1
+
+HEADER_STRUCT = struct.Struct("<5I")  # magic, version, flags, payload_bytes, payload_crc32
+HEADER_SIZE = HEADER_STRUCT.size      # 20 bytes
+
+FLAG_SIGNED = 0x0001
+ACTOR_FLAG_SKIP_BEAN_CONTEXT = 0x0002
+ACTOR_FLAG_DUAL_LIMIT = 0x0004
+ACTOR_FLAG_WINNER_SUMMARY = 0x0008
+ACTOR_FLAG_DEEPSETS = 0x0010
+ACTOR_FLAG_DEEPSETS_H3_ONLY = 0x0020
+H3_FLAG_USE_LOCAL_OVERRIDE = 0x0002
+
+ACTOR_META_STRUCT = struct.Struct("<6I10f4I")  # 80 bytes
+ACTOR_DEEPSETS_META_STRUCT = struct.Struct("<2I")  # 8 bytes: history_set_hidden_dim, history_set_out_dim
+H3_META_STRUCT = struct.Struct("<4I5f")        # 36 bytes
+
+MAX_ACTOR_BIN_BYTES = 2 * 1024 * 1024  # 2 MiB hard zero-trust ceiling
+MAX_H3_BIN_BYTES = 512 * 1024          # 512 KiB hard zero-trust ceiling
+
+ACTOR_WEIGHT_ORDER: tuple[str, ...] = (
+    "enc_in_w",
+    "enc_in_b",
+    "enc_ln_w",
+    "enc_ln_b",
+    "gru_w_ih",
+    "gru_b_ih",
+    "gru_w_hh",
+    "gru_b_hh",
+    "fc1_w",
+    "fc1_b",
+    "ln1_w",
+    "ln1_b",
+    "fc2_w",
+    "fc2_b",
+    "ln2_w",
+    "ln2_b",
+    "mu_w",
+    "mu_b",
+)
+
+ACTOR_HISTORY_SET_WEIGHT_ORDER: tuple[str, ...] = (
+    "hist_fc1_w",
+    "hist_fc1_b",
+    "hist_ln1_w",
+    "hist_ln1_b",
+    "hist_val_w",
+    "hist_val_b",
+    "hist_attn_w",
+    "hist_attn_b",
+    "hist_pool_w",
+    "hist_pool_b",
+    "hist_pool_ln_w",
+    "hist_pool_ln_b",
+)
+
+
+def _pack_f32(arr: np.ndarray, expected_shape: tuple[int, ...], name: str) -> bytes:
+    c = np.ascontiguousarray(arr, dtype="<f4")
+    if c.shape != expected_shape or not np.all(np.isfinite(c)):
+        raise ValueError(f"tensor {name} must be finite with shape {expected_shape}, got {c.shape}")
+    return c.tobytes()
+
+
+def _unpack_f32(buf: memoryview, offset: int, shape: tuple[int, ...], name: str) -> tuple[np.ndarray, int]:
+    count = 1
+    for dim in shape:
+        count *= int(dim)
+    n_bytes = count * 4
+    if offset + n_bytes > len(buf):
+        raise ValueError(f"truncated binary payload while reading {name}")
+    arr = np.frombuffer(buf[offset : offset + n_bytes], dtype="<f4").astype(np.float32, copy=True).reshape(shape)
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"non-finite float32 values in {name}")
+    return arr, offset + n_bytes
+
+
+def _wrap_envelope(
+    *,
+    magic: int,
+    flags: int,
+    payload: bytes,
+    signing_seed: bytes | None,
+) -> bytes:
+    if signing_seed is not None:
+        if not isinstance(signing_seed, (bytes, bytearray)) or len(signing_seed) != ED25519_SEED_BYTES:
+            raise ValueError("signing_seed must be exactly 32 bytes")
+        flags |= FLAG_SIGNED
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    header = HEADER_STRUCT.pack(magic, BIN_FORMAT_VERSION, flags, len(payload), crc)
+    body = header + payload
+    if signing_seed is not None:
+        sig = ed25519_sign(bytes(signing_seed), body)
+        return body + sig
+    return body
+
+
+def _unwrap_envelope(
+    raw: bytes | bytearray | memoryview,
+    *,
+    expected_magic: int,
+    max_bytes: int,
+    public_key: bytes | None = None,
+    require_signature: bool = False,
+) -> tuple[int, memoryview]:
+    data = bytes(raw)
+    if len(data) < HEADER_SIZE or len(data) > max_bytes:
+        raise ValueError(f"binary artifact length {len(data)} outside valid envelope range")
+    magic, version, flags, payload_bytes, expected_crc = HEADER_STRUCT.unpack_from(data, 0)
+    if magic != expected_magic:
+        raise ValueError(f"invalid binary magic: expected 0x{expected_magic:08x}, got 0x{magic:08x}")
+    if version != BIN_FORMAT_VERSION:
+        raise ValueError(f"unsupported binary version: {version}")
+    is_signed = bool(flags & FLAG_SIGNED)
+    if require_signature and not is_signed:
+        raise ValueError("binary artifact signature is required but FLAG_SIGNED is unset")
+    expected_total = HEADER_SIZE + payload_bytes + (ED25519_SIGNATURE_BYTES if is_signed else 0)
+    if len(data) != expected_total:
+        raise ValueError(f"binary artifact length mismatch: expected {expected_total}, got {len(data)}")
+    payload_mv = memoryview(data)[HEADER_SIZE : HEADER_SIZE + payload_bytes]
+    actual_crc = zlib.crc32(payload_mv) & 0xFFFFFFFF
+    if actual_crc != expected_crc:
+        raise ValueError("binary artifact CRC32 mismatch")
+    if is_signed:
+        if public_key is not None:
+            if len(public_key) != ED25519_PUBLIC_KEY_BYTES:
+                raise ValueError("public_key must be exactly 32 bytes")
+            sig = data[HEADER_SIZE + payload_bytes :]
+            if not ed25519_verify(public_key, data[: HEADER_SIZE + payload_bytes], sig):
+                raise ValueError("binary artifact Ed25519 signature verification failed")
+        elif require_signature:
+            raise ValueError("public_key is required when require_signature=True")
+    return flags, payload_mv
+
+
+def encode_actor_bin(
+    artifact: NeubayActorArtifact,
+    *,
+    signing_seed: bytes | None = None,
+) -> bytes:
+    """Serialize a validated `NeubayActorArtifact` into compact little-endian `ACT1` binary."""
+    flags = 0
+    if artifact.skip_bean_context:
+        flags |= ACTOR_FLAG_SKIP_BEAN_CONTEXT
+    if artifact.dual_limit:
+        flags |= ACTOR_FLAG_DUAL_LIMIT
+    if artifact.history_encoding_mode == HISTORY_ENCODING_WINNER_SUMMARY:
+        flags |= ACTOR_FLAG_WINNER_SUMMARY
+    elif artifact.history_encoding_mode == HISTORY_ENCODING_DEEPSETS:
+        flags |= ACTOR_FLAG_DEEPSETS
+    elif artifact.history_encoding_mode == HISTORY_ENCODING_DEEPSETS_H3_ONLY:
+        flags |= ACTOR_FLAG_DEEPSETS_H3_ONLY
+    s = artifact.safety_config
+    meta = ACTOR_META_STRUCT.pack(
+        int(artifact.obs_dim),
+        int(artifact.h3_emb_dim),
+        int(artifact.rnn_hidden_dim),
+        int(artifact.mlp_hidden_dim),
+        int(artifact.action_dim),
+        int(artifact.live_obs_dim),
+        float(s.min_pressure_bar),
+        float(s.max_pressure_bar),
+        float(s.max_pressure_slew_bar_s),
+        float(s.min_flow_ml_s),
+        float(s.max_flow_ml_s),
+        float(s.max_flow_slew_ml_s2),
+        float(s.min_yield_stop_g),
+        float(s.max_yield_stop_g),
+        float(s.min_yield_ratio_mult),
+        float(s.max_yield_ratio_mult),
+        int(s.min_shot_steps),
+        int(s.max_shot_steps),
+        int(artifact.world_model_ensemble_size),
+        int(artifact.training_steps),
+    )
+    expected_shapes = NeubayActorArtifact.expected_weight_shapes(
+        artifact.obs_dim,
+        artifact.rnn_hidden_dim,
+        artifact.mlp_hidden_dim,
+        skip_bean_context=artifact.skip_bean_context,
+        dual_limit=artifact.dual_limit,
+        h3_emb_dim=artifact.h3_emb_dim,
+        history_encoding_mode=artifact.history_encoding_mode,
+        history_set_hidden_dim=artifact.history_set_hidden_dim,
+        history_set_out_dim=artifact.history_set_out_dim,
+    )
+    chunks = [meta]
+    for key in ACTOR_WEIGHT_ORDER:
+        chunks.append(_pack_f32(artifact.weights[key], expected_shapes[key], key))
+    if artifact.has_history_set_encoder:
+        chunks.append(
+            ACTOR_DEEPSETS_META_STRUCT.pack(
+                int(artifact.history_set_hidden_dim),
+                int(artifact.history_set_out_dim),
+            )
+        )
+        for key in ACTOR_HISTORY_SET_WEIGHT_ORDER:
+            chunks.append(_pack_f32(artifact.weights[key], expected_shapes[key], key))
+    payload = b"".join(chunks)
+    if HEADER_SIZE + len(payload) + ED25519_SIGNATURE_BYTES > MAX_ACTOR_BIN_BYTES:
+        raise ValueError("actor binary exceeds ESP32 size budget")
+    return _wrap_envelope(magic=ACTOR_BIN_MAGIC, flags=flags, payload=payload, signing_seed=signing_seed)
+
+
+def decode_actor_bin(
+    raw: bytes | bytearray | memoryview,
+    *,
+    public_key: bytes | None = None,
+    require_signature: bool = False,
+) -> NeubayActorArtifact:
+    """Parse and verify an `ACT1` binary artifact into a validated `NeubayActorArtifact`."""
+    flags, payload = _unwrap_envelope(
+        raw,
+        expected_magic=ACTOR_BIN_MAGIC,
+        max_bytes=MAX_ACTOR_BIN_BYTES,
+        public_key=public_key,
+        require_signature=require_signature,
+    )
+    known_flags = (
+        FLAG_SIGNED
+        | ACTOR_FLAG_SKIP_BEAN_CONTEXT
+        | ACTOR_FLAG_DUAL_LIMIT
+        | ACTOR_FLAG_WINNER_SUMMARY
+        | ACTOR_FLAG_DEEPSETS
+        | ACTOR_FLAG_DEEPSETS_H3_ONLY
+    )
+    if flags & ~known_flags:
+        raise ValueError(f"unsupported ACT1 flags: 0x{flags:x}")
+    hist_flag_bits = (
+        int(bool(flags & ACTOR_FLAG_WINNER_SUMMARY))
+        + int(bool(flags & ACTOR_FLAG_DEEPSETS))
+        + int(bool(flags & ACTOR_FLAG_DEEPSETS_H3_ONLY))
+    )
+    if hist_flag_bits > 1:
+        raise ValueError("ACT1 flags cannot set multiple mutually exclusive history encoding flags")
+    if flags & ACTOR_FLAG_DEEPSETS_H3_ONLY:
+        hist_mode = HISTORY_ENCODING_DEEPSETS_H3_ONLY
+    elif flags & ACTOR_FLAG_DEEPSETS:
+        hist_mode = HISTORY_ENCODING_DEEPSETS
+    elif flags & ACTOR_FLAG_WINNER_SUMMARY:
+        hist_mode = HISTORY_ENCODING_WINNER_SUMMARY
+    else:
+        hist_mode = HISTORY_ENCODING_LEGACY
+    if len(payload) < ACTOR_META_STRUCT.size:
+        raise ValueError("ACT1 payload shorter than metadata header")
+    (
+        obs_dim,
+        h3_emb_dim,
+        rnn_h,
+        mlp_h,
+        action_dim,
+        live_obs_dim,
+        min_p,
+        max_p,
+        max_p_slew,
+        min_q,
+        max_q,
+        max_q_slew,
+        min_y,
+        max_y,
+        min_y_mult,
+        max_y_mult,
+        min_steps,
+        max_steps,
+        wm_ens,
+        train_steps,
+    ) = ACTOR_META_STRUCT.unpack_from(payload, 0)
+    skip_bean = bool(flags & ACTOR_FLAG_SKIP_BEAN_CONTEXT)
+    dual_limit = bool(flags & ACTOR_FLAG_DUAL_LIMIT)
+    base_expected = NeubayActorArtifact.expected_weight_shapes(
+        obs_dim,
+        rnn_h,
+        mlp_h,
+        skip_bean_context=skip_bean,
+        dual_limit=dual_limit,
+        h3_emb_dim=h3_emb_dim,
+        history_encoding_mode=HISTORY_ENCODING_LEGACY,
+    )
+    offset = ACTOR_META_STRUCT.size
+    weights: dict[str, np.ndarray] = {}
+    for key in ACTOR_WEIGHT_ORDER:
+        weights[key], offset = _unpack_f32(payload, offset, base_expected[key], key)
+    hist_set_h = 0
+    hist_set_o = 0
+    if uses_history_set_encoder(hist_mode):
+        if offset + ACTOR_DEEPSETS_META_STRUCT.size > len(payload):
+            raise ValueError("ACT1 payload truncated before DeepSets metadata header")
+        hist_set_h, hist_set_o = ACTOR_DEEPSETS_META_STRUCT.unpack_from(payload, offset)
+        offset += ACTOR_DEEPSETS_META_STRUCT.size
+        full_expected = NeubayActorArtifact.expected_weight_shapes(
+            obs_dim,
+            rnn_h,
+            mlp_h,
+            skip_bean_context=skip_bean,
+            dual_limit=dual_limit,
+            h3_emb_dim=h3_emb_dim,
+            history_encoding_mode=hist_mode,
+            history_set_hidden_dim=int(hist_set_h),
+            history_set_out_dim=int(hist_set_o),
+        )
+        for key in ACTOR_HISTORY_SET_WEIGHT_ORDER:
+            weights[key], offset = _unpack_f32(payload, offset, full_expected[key], key)
+    if offset != len(payload):
+        raise ValueError("ACT1 payload has trailing unread bytes")
+
+    safety = PolicySafetyConfig(
+        min_pressure_bar=float(min_p),
+        max_pressure_bar=float(max_p),
+        max_pressure_slew_bar_s=float(max_p_slew),
+        min_flow_ml_s=float(min_q),
+        max_flow_ml_s=float(max_q),
+        max_flow_slew_ml_s2=float(max_q_slew),
+        min_yield_stop_g=float(min_y),
+        max_yield_stop_g=float(max_y),
+        min_yield_ratio_mult=float(min_y_mult),
+        max_yield_ratio_mult=float(max_y_mult),
+        min_shot_steps=int(min_steps),
+        max_shot_steps=int(max_steps),
+    )
+    artifact = NeubayActorArtifact(
+        obs_dim=int(obs_dim),
+        h3_emb_dim=int(h3_emb_dim),
+        rnn_hidden_dim=int(rnn_h),
+        mlp_hidden_dim=int(mlp_h),
+        safety_config=safety,
+        weights=weights,
+        world_model_ensemble_size=int(wm_ens),
+        training_steps=int(train_steps),
+        skip_bean_context=skip_bean,
+        dual_limit=dual_limit,
+        history_encoding_mode=hist_mode,
+        history_set_hidden_dim=int(hist_set_h),
+        history_set_out_dim=int(hist_set_o),
+    )
+    if artifact.action_dim != int(action_dim) or artifact.live_obs_dim != int(live_obs_dim):
+        raise ValueError("ACT1 action_dim/live_obs_dim header mismatch")
+    return artifact
+
+
+def encode_h3_bin(
+    artifact: PreferenceRewardArtifact,
+    *,
+    signing_seed: bytes | None = None,
+) -> bytes:
+    """Serialize a validated `PreferenceRewardArtifact` into compact little-endian `H3R1` binary."""
+    flags = H3_FLAG_USE_LOCAL_OVERRIDE if artifact.use_local_override else 0
+    d = REWARD_FEATURE_DIM
+    h = artifact.hidden_dim
+    e = artifact.emb_dim
+    meta = H3_META_STRUCT.pack(
+        int(d),
+        int(h),
+        int(e),
+        int(artifact.max_history_pairs),
+        float(artifact.log_lengthscale),
+        float(artifact.kernel_weight),
+        float(artifact.temperature),
+        float(artifact.prior_strength),
+        float(artifact.local_prior_decay),
+    )
+    chunks = [
+        meta,
+        _pack_f32(np.asarray(artifact.feature_median, dtype=np.float32), (d,), "feature_median"),
+        _pack_f32(np.asarray(artifact.feature_scale, dtype=np.float32), (d,), "feature_scale"),
+        _pack_f32(np.asarray(artifact.g_lin, dtype=np.float32), (d,), "g_lin"),
+        _pack_f32(np.asarray(artifact.g_quad, dtype=np.float32), (d,), "g_quad"),
+        _pack_f32(np.asarray(artifact.g_rel_quad, dtype=np.float32), (d,), "g_rel_quad"),
+        _pack_f32(np.asarray(artifact.phi_fc1_weight, dtype=np.float32), (h, 2 * d), "phi_fc1_weight"),
+        _pack_f32(np.asarray(artifact.phi_fc1_bias, dtype=np.float32), (h,), "phi_fc1_bias"),
+        _pack_f32(np.asarray(artifact.phi_ln_weight, dtype=np.float32), (h,), "phi_ln_weight"),
+        _pack_f32(np.asarray(artifact.phi_ln_bias, dtype=np.float32), (h,), "phi_ln_bias"),
+        _pack_f32(np.asarray(artifact.phi_fc2_weight, dtype=np.float32), (e, h), "phi_fc2_weight"),
+        _pack_f32(np.asarray(artifact.phi_fc2_bias, dtype=np.float32), (e,), "phi_fc2_bias"),
+    ]
+    payload = b"".join(chunks)
+    if HEADER_SIZE + len(payload) + ED25519_SIGNATURE_BYTES > MAX_H3_BIN_BYTES:
+        raise ValueError("H3 binary exceeds ESP32 size budget")
+    return _wrap_envelope(magic=H3_BIN_MAGIC, flags=flags, payload=payload, signing_seed=signing_seed)
+
+
+def decode_h3_bin(
+    raw: bytes | bytearray | memoryview,
+    *,
+    public_key: bytes | None = None,
+    require_signature: bool = False,
+) -> PreferenceRewardArtifact:
+    """Parse and verify an `H3R1` binary artifact into a validated `PreferenceRewardArtifact`."""
+    flags, payload = _unwrap_envelope(
+        raw,
+        expected_magic=H3_BIN_MAGIC,
+        max_bytes=MAX_H3_BIN_BYTES,
+        public_key=public_key,
+        require_signature=require_signature,
+    )
+    known_flags = FLAG_SIGNED | H3_FLAG_USE_LOCAL_OVERRIDE
+    if flags & ~known_flags:
+        raise ValueError(f"unsupported H3R1 flags: 0x{flags:x}")
+    if len(payload) < H3_META_STRUCT.size:
+        raise ValueError("H3R1 payload shorter than metadata header")
+    d, h, e, max_hist, log_ls, kw, temp, ps, lpd = H3_META_STRUCT.unpack_from(payload, 0)
+    if int(d) != REWARD_FEATURE_DIM:
+        raise ValueError(f"H3R1 feature_dim mismatch: expected {REWARD_FEATURE_DIM}, got {d}")
+    if int(h) < 4 or int(h) > 512 or int(e) < 4 or int(e) > 256:
+        raise ValueError("H3R1 hidden_dim/emb_dim out of bounds")
+
+    offset = H3_META_STRUCT.size
+    med, offset = _unpack_f32(payload, offset, (d,), "feature_median")
+    sc, offset = _unpack_f32(payload, offset, (d,), "feature_scale")
+    g_lin, offset = _unpack_f32(payload, offset, (d,), "g_lin")
+    g_quad, offset = _unpack_f32(payload, offset, (d,), "g_quad")
+    g_rel, offset = _unpack_f32(payload, offset, (d,), "g_rel_quad")
+    w1, offset = _unpack_f32(payload, offset, (h, 2 * d), "phi_fc1_weight")
+    b1, offset = _unpack_f32(payload, offset, (h,), "phi_fc1_bias")
+    ln_w, offset = _unpack_f32(payload, offset, (h,), "phi_ln_weight")
+    ln_b, offset = _unpack_f32(payload, offset, (h,), "phi_ln_bias")
+    w2, offset = _unpack_f32(payload, offset, (e, h), "phi_fc2_weight")
+    b2, offset = _unpack_f32(payload, offset, (e,), "phi_fc2_bias")
+    if offset != len(payload):
+        raise ValueError("H3R1 payload has trailing unread bytes")
+
+    return PreferenceRewardArtifact(
+        feature_median=tuple(float(v) for v in med),
+        feature_scale=tuple(float(v) for v in sc),
+        g_lin=tuple(float(v) for v in g_lin),
+        g_quad=tuple(float(v) for v in g_quad),
+        g_rel_quad=tuple(float(v) for v in g_rel),
+        phi_fc1_weight=tuple(tuple(float(x) for x in row) for row in w1),
+        phi_fc1_bias=tuple(float(v) for v in b1),
+        phi_ln_weight=tuple(float(v) for v in ln_w),
+        phi_ln_bias=tuple(float(v) for v in ln_b),
+        phi_fc2_weight=tuple(tuple(float(x) for x in row) for row in w2),
+        phi_fc2_bias=tuple(float(v) for v in b2),
+        log_lengthscale=float(log_ls),
+        kernel_weight=float(kw),
+        temperature=float(temp),
+        max_history_pairs=int(max_hist),
+        use_local_override=bool(flags & H3_FLAG_USE_LOCAL_OVERRIDE),
+        prior_strength=float(ps),
+        local_prior_decay=float(lpd),
+    )
+
+
+def build_esp32_golden_parity_fixture(
+    actor: NeubayActorArtifact,
+    reward: PreferenceRewardArtifact,
+    *,
+    signing_seed: bytes | None = None,
+    include_binary_b64: bool = False,
+) -> dict[str, Any]:
+    """Generate deterministic golden Python-vs-C++ parity vectors for `pio test -e native`."""
+    actor_bytes = encode_actor_bin(actor, signing_seed=signing_seed)
+    h3_bytes = encode_h3_bin(reward, signing_seed=signing_seed)
+    pub_hex = public_key_from_seed(signing_seed).hex() if signing_seed is not None else None
+
+    # Decode right back through binary path so golden expectations match float32 binary weights bit-for-bit!
+    pub_bytes = public_key_from_seed(signing_seed) if signing_seed is not None else None
+    actor_f32 = decode_actor_bin(actor_bytes, public_key=pub_bytes, require_signature=(signing_seed is not None))
+    h3_f32 = decode_h3_bin(h3_bytes, public_key=pub_bytes, require_signature=(signing_seed is not None))
+
+    # Build three contrasting synthetic preference shots (SOUP, Modern Turbo, and Classic 9-bar)
+    # so multi-pair DeepSets attention pooling and H3 kernel voting are exercised non-trivially.
+    soup_vec = [
+        3.2, 18.0, 24.0, 3.0, 2.6, 2.2, 2.7, 2.8, 0.3, 1.8, 1.2, 0.6, 0.25, 88.0,
+        1.9, 2.4, 0.2, 1.2, 0.4, 0.15, 0.3, -0.5,
+    ]
+    turbo_vec = [
+        2.6, 18.0, 19.0, 4.0, 2.3, 1.9, 2.4, 2.5, 0.4, 5.8, 4.9, 0.9, 0.20, 91.5,
+        1.05, 1.35, 0.15, 1.15, 0.30, 0.12, 0.22, -0.25,
+    ]
+    classic_vec = [
+        2.0, 18.0, 30.0, 6.0, 1.2, 0.8, 1.3, 1.4, 0.2, 9.0, 7.8, 1.2, 0.15, 93.0,
+        0.45, 0.55, 0.05, 1.1, 0.1, 0.20, 0.2, 0.0,
+    ]
+    f_soup = RewardShotFeatures(tuple(soup_vec))
+    f_turbo = RewardShotFeatures(tuple(turbo_vec))
+    f_classic = RewardShotFeatures(tuple(classic_vec))
+    hist_soup_pairs_json = [
+        {"winner": soup_vec, "loser": classic_vec, "confidence": 1.2},
+        {"winner": turbo_vec, "loser": classic_vec, "confidence": 0.85},
+    ]
+    hist_soup_prior_json = [soup_vec, turbo_vec, classic_vec]
+    hist_soup = BeanPreferenceHistory(
+        comparisons=(
+            HistoricalPreferenceObservation(f_soup, f_classic, confidence=1.2),
+            HistoricalPreferenceObservation(f_turbo, f_classic, confidence=0.85),
+        ),
+        prior_shot_features=(f_soup, f_turbo, f_classic),
+    )
+
+    h3_cases = [
+        {
+            "name": "cold_soup",
+            "features": soup_vec,
+            "history_pairs": [],
+            "prior_shot_features": [],
+            "expected_score": float(h3_f32.score(f_soup, BeanPreferenceHistory.empty())),
+        },
+        {
+            "name": "warm_soup_given_soup_history",
+            "features": soup_vec,
+            "history_pairs": hist_soup_pairs_json,
+            "prior_shot_features": hist_soup_prior_json,
+            "expected_score": float(h3_f32.score(f_soup, hist_soup)),
+        },
+        {
+            "name": "warm_classic_given_soup_history",
+            "features": classic_vec,
+            "history_pairs": hist_soup_pairs_json,
+            "prior_shot_features": hist_soup_prior_json,
+            "expected_score": float(h3_f32.score(f_classic, hist_soup)),
+        },
+    ]
+
+    # Deterministic 22D feature extraction parity vector (includes extended-recording & cup-removal ticks to test filtering).
+    fe_elapsed: list[float] = []
+    fe_p: list[float] = []
+    fe_pt: list[float] = []
+    fe_q: list[float] = []
+    fe_w: list[float] = []
+    fe_temp: list[float] = []
+    fe_valve: list[int] = []
+    fe_sys: list[int] = []
+    w_acc = 0.0
+    for i in range(44):
+        t_s = 0.25 * i
+        is_ext = i >= 42
+        is_cup_drop = i == 41
+        valve_on = 1 if i < 40 else 0
+        p_t = 2.0 if i < 8 else (8.5 - 0.08 * (i - 8) if i < 40 else 0.0)
+        p_v = max(0.0, p_t - 0.15 * math.sin(0.3 * i)) if valve_on else 0.0
+        q_v = 0.0 if i < 8 else (1.55 + 0.02 * (i - 8) if valve_on else 0.0)
+        if not is_cup_drop and not is_ext:
+            w_acc += 0.25 * q_v
+            w_v = w_acc
+        elif is_cup_drop:
+            w_v = max(0.0, w_acc - 5.0)
+        else:
+            w_v = w_acc
+        fe_elapsed.append(round(t_s, 4))
+        fe_p.append(round(p_v, 5))
+        fe_pt.append(round(p_t, 5))
+        fe_q.append(round(q_v, 5))
+        fe_w.append(round(w_v, 5))
+        fe_temp.append(round(92.8 + 0.01 * i, 4))
+        fe_valve.append(valve_on)
+        fe_sys.append(16 if is_ext else 0)
+    fe_expected = extract_reward_features_22d(
+        elapsed_s=fe_elapsed,
+        pressure_bar=fe_p,
+        beverage_flow_gs=fe_q,
+        weight_g=fe_w,
+        dose_g=18.0,
+        pressure_target_bar=fe_pt,
+        temperature_c=fe_temp,
+        valve_open=[bool(v) for v in fe_valve],
+        system_info=fe_sys,
+        roast_level_code=2.0,
+    )
+    feature_extraction_case = {
+        "dose_g": 18.0,
+        "roast_level_code": 2.0,
+        "elapsed_s": fe_elapsed,
+        "pressure_bar": fe_p,
+        "pressure_target_bar": fe_pt,
+        "beverage_flow_gs": fe_q,
+        "weight_g": fe_w,
+        "temperature_c": fe_temp,
+        "valve_open": fe_valve,
+        "system_info": fe_sys,
+        "expected_features_22d": [float(v) for v in fe_expected.values],
+    }
+
+    # Build multi-tick closed-loop golden trace for both Open Adaptive (warm, 2-pair DeepSets) and Equipped SOUP (cold).
+    scenarios: list[dict[str, Any]] = []
+    for name, sp, hist, hist_pairs_j, hist_prior_j, dose, y_hint, roast in (
+        ("open_adaptive_warm_soup", BrewStylePrior.open_adaptive(), hist_soup, hist_soup_pairs_json, hist_soup_prior_json, 18.0, 58.0, 2.0),
+        ("equipped_soup_cold", BrewStylePrior.soup(), BeanPreferenceHistory.empty(), [], [], 17.0, 54.4, 1.0),
+    ):
+        b_ctx = actor_f32.build_runtime_bean_context(
+            h3_f32,
+            hist,
+            dose_in_g=dose,
+            target_yield_hint_g=y_hint,
+            roast_level_code=roast,
+            style_prior=sp if actor_f32.dual_limit else None,
+        )
+        h_state = actor_f32.initial_hidden()
+        prev_p = 1.0
+        prev_q = 4.0
+        prev_y = y_hint
+        prev_mode = PUMP_TARGET_MODE_FLOW if sp.primary_pump_mode == PUMP_TARGET_MODE_FLOW else PUMP_TARGET_MODE_PRESSURE
+        ticks: list[dict[str, Any]] = []
+        for idx in range(5):
+            elapsed_s = idx * 0.25
+            p_cur = min(sp.max_pressure_bar, 0.4 + 0.35 * idx)
+            qp_cur = 2.0 + 0.4 * idx
+            qb_cur = 0.0 if idx < 2 else 0.8 * (idx - 1)
+            w_cur = 0.0 if idx < 2 else 0.25 * qb_cur * (idx - 1)
+            wp_cur = 10.0 + 0.7 * idx
+            obs = build_live_policy_obs(
+                pressure_bar=p_cur,
+                pump_flow_ml_s=qp_cur,
+                beverage_flow_g_s=qb_cur,
+                weight_g=w_cur,
+                water_pumped_ml=wp_cur,
+                temperature_c=sp.default_temperature_c,
+                elapsed_s=elapsed_s,
+                prev_pressure_target_bar=prev_p,
+                prev_yield_stop_g=prev_y,
+                target_yield_hint_g=y_hint,
+                bean_context=b_ctx,
+                prev_flow_target_ml_s=prev_q if actor_f32.dual_limit else None,
+                prev_pump_mode=prev_mode,
+            )
+            raw_act, h_state = actor_f32.step_raw_numpy(obs, h_state)
+            if actor_f32.dual_limit:
+                cmd = actor_f32.safety_config.decode_safe_dual_action(
+                    raw_act,
+                    previous_pressure_bar=prev_p,
+                    previous_flow_ml_s=prev_q,
+                    target_yield_hint_g=y_hint,
+                    style_prior=sp,
+                    dt_s=0.25,
+                )
+            else:
+                cmd = actor_f32.safety_config.decode_safe_action(
+                    raw_act,
+                    previous_pressure_bar=prev_p,
+                    target_yield_hint_g=y_hint,
+                    dt_s=0.25,
+                )
+            ticks.append(
+                {
+                    "tick": idx,
+                    "telemetry": {
+                        "pressure_bar": float(p_cur),
+                        "pump_flow_ml_s": float(qp_cur),
+                        "beverage_flow_g_s": float(qb_cur),
+                        "weight_g": float(w_cur),
+                        "water_pumped_ml": float(wp_cur),
+                        "temperature_c": float(sp.default_temperature_c),
+                        "elapsed_s": float(elapsed_s),
+                        "prev_pressure_target_bar": float(prev_p),
+                        "prev_flow_target_ml_s": float(prev_q),
+                        "prev_yield_stop_g": float(prev_y),
+                        "prev_pump_mode": int(prev_mode),
+                    },
+                    "obs": [float(v) for v in obs],
+                    "expected_raw_action": [float(v) for v in raw_act],
+                    "expected_command": {
+                        "pump_target_mode": int(cmd.pump_target_mode),
+                        "pressure_target_bar": float(cmd.pressure_target_bar),
+                        "flow_target_ml_s": float(cmd.flow_target_ml_s),
+                        "yield_stop_g": float(cmd.yield_stop_g),
+                    },
+                }
+            )
+            prev_p = cmd.pressure_target_bar
+            prev_q = cmd.flow_target_ml_s
+            prev_y = cmd.yield_stop_g
+            prev_mode = cmd.pump_target_mode
+        scenarios.append(
+            {
+                "name": name,
+                "style_prior": sp.to_dict(),
+                "history_pairs": hist_pairs_j,
+                "prior_shot_features": hist_prior_j,
+                "dose_in_g": dose,
+                "target_yield_hint_g": y_hint,
+                "roast_level_code": roast,
+                "bean_context_vector": [float(v) for v in b_ctx.vector],
+                "ticks": ticks,
+            }
+        )
+
+    out: dict[str, Any] = {
+        "format": "espresso_rl_esp32_golden_v1",
+        "actor_bin_bytes": len(actor_bytes),
+        "actor_bin_crc32": zlib.crc32(actor_bytes[HEADER_SIZE : HEADER_SIZE + HEADER_STRUCT.unpack_from(actor_bytes, 0)[3]]) & 0xFFFFFFFF,
+        "h3_bin_bytes": len(h3_bytes),
+        "h3_bin_crc32": zlib.crc32(h3_bytes[HEADER_SIZE : HEADER_SIZE + HEADER_STRUCT.unpack_from(h3_bytes, 0)[3]]) & 0xFFFFFFFF,
+        "ed25519_public_key_hex": pub_hex,
+        "actor_meta": {
+            "obs_dim": actor_f32.obs_dim,
+            "h3_emb_dim": actor_f32.h3_emb_dim,
+            "rnn_hidden_dim": actor_f32.rnn_hidden_dim,
+            "mlp_hidden_dim": actor_f32.mlp_hidden_dim,
+            "action_dim": actor_f32.action_dim,
+            "live_obs_dim": actor_f32.live_obs_dim,
+            "skip_bean_context": actor_f32.skip_bean_context,
+            "dual_limit": actor_f32.dual_limit,
+            "history_encoding_mode": actor_f32.history_encoding_mode,
+            "history_set_hidden_dim": actor_f32.history_set_hidden_dim,
+            "history_set_out_dim": actor_f32.history_set_out_dim,
+        },
+        "h3_meta": {
+            "feature_dim": REWARD_FEATURE_DIM,
+            "hidden_dim": h3_f32.hidden_dim,
+            "emb_dim": h3_f32.emb_dim,
+            "use_local_override": h3_f32.use_local_override,
+            "prior_strength": h3_f32.prior_strength,
+            "local_prior_decay": h3_f32.local_prior_decay,
+            "kernel_weight": h3_f32.kernel_weight,
+            "temperature": h3_f32.temperature,
+        },
+        "feature_extraction_case": feature_extraction_case,
+        "h3_cases": h3_cases,
+        "actor_scenarios": scenarios,
+    }
+    if include_binary_b64:
+        out["actor_bin_b64"] = base64.b64encode(actor_bytes).decode("ascii")
+        out["h3_bin_b64"] = base64.b64encode(h3_bytes).decode("ascii")
+    return out
