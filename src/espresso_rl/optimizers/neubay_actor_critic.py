@@ -1,0 +1,2396 @@
+from __future__ import annotations
+
+import copy
+import math
+from dataclasses import dataclass, field
+from typing import Callable, Sequence
+
+import numpy as np
+import torch
+from torch import nn
+import torch.nn.functional as F
+
+from espresso_rl.domain.hydraulic_world_model import HydraulicTrainingEpisode
+from espresso_rl.domain.neubay_policy import (
+    DEFAULT_HISTORY_SET_HIDDEN_DIM,
+    DEFAULT_HISTORY_SET_OUT_DIM,
+    DUAL_POLICY_ACTION_DIM,
+    DUAL_POLICY_LIVE_OBS_DIM,
+    HISTORY_ENCODING_DEEPSETS,
+    HISTORY_ENCODING_LEGACY,
+    HISTORY_ENCODING_WINNER_SUMMARY,
+    POLICY_ACTION_DIM,
+    POLICY_LIVE_OBS_DIM,
+    STYLE_MODE_ADAPTIVE,
+    STYLE_MODE_FLOW,
+    STYLE_MODE_PRESSURE,
+    AntiHackAuditMetrics,
+    BeanTasteContext,
+    BrewStylePrior,
+    DistributionSummary,
+    NeubayActorArtifact,
+    NeubayPolicyEvalMetrics,
+    PolicySafetyConfig,
+    build_bean_taste_context,
+    extract_history_pair_tensors,
+    history_pair_feature_dim,
+    invert_preference_history,
+    nominal_yield_for_dose,
+    policy_obs_dim,
+    uses_history_set_encoder,
+    validate_history_encoding_mode,
+)
+from espresso_rl.domain.preference_reward import (
+    REWARD_FEATURE_DIM,
+    BeanPreferenceHistory,
+    HistoricalPreferenceObservation,
+    PreferenceRewardArtifact,
+    RewardShotFeatures,
+    extract_reward_features_22d,
+    standardize_reward_features,
+)
+from espresso_rl.domain.profile import PUMP_TARGET_MODE_FLOW, PUMP_TARGET_MODE_PRESSURE
+from espresso_rl.optimizers.hydraulic_world_model_trainer import (
+    VectorizedHydraulicGRUEnsemble,
+    resolve_torch_device,
+)
+from espresso_rl.optimizers.preference_reward_trainer import NeuralKernelPreferenceGP
+
+_LOG_STD_MIN = -5.0
+_LOG_STD_MAX = 2.0
+
+
+@dataclass(frozen=True)
+class NeubayTrainingConfig:
+    """Hyperparameters for Recurrent REDQ NEUBAY closed-loop policy training (no explicit conservatism)."""
+
+    rnn_hidden_dim: int = 128
+    mlp_hidden_dim: int = 128
+    critic_ensemble_size: int = 10
+    redq_subset_size: int = 2
+    actor_lr: float = 1e-4
+    critic_lr: float = 1e-4
+    rnn_lr: float = 3e-5
+    alpha_lr: float = 1e-3
+    initial_alpha: float = 0.01
+    min_alpha: float = 1e-4
+    max_alpha: float = 1.0
+    reward_scale: float = 10.0
+    gamma: float = 0.995
+    td_lambda: float = 0.95
+    tau: float = 0.005
+    grad_clip_norm: float = 10.0
+    real_data_ratio: float = 0.5
+    rollout_batch_size: int = 64
+    train_batch_size: int = 32
+    total_iterations: int = 200
+    updates_per_iteration: int = 10
+    warmup_rollout_batches: int = 8
+    max_model_buffer_episodes: int = 4096
+    seed_prefix_prob: float = 0.5
+    max_seed_prefix_steps: int = 24
+    eval_episode_count: int = 128
+    eval_every_iterations: int = 0
+    history_sample_prob: float | None = None
+    skip_bean_context: bool = False
+    dual_limit: bool = False
+    ou_rho_pressure: float = 0.97
+    ou_rho_flow: float = 0.97
+    ou_rho_yield: float = 0.995
+    ou_rho_mode: float = 0.985
+    soup_sample_prob: float | None = None
+    style_randomization_prob: float = 0.35
+    history_encoding_mode: str = HISTORY_ENCODING_LEGACY
+    history_set_hidden_dim: int = DEFAULT_HISTORY_SET_HIDDEN_DIM
+    history_set_out_dim: int = DEFAULT_HISTORY_SET_OUT_DIM
+    bracketed_history_prob: float = 0.0
+    safety: PolicySafetyConfig = field(default_factory=PolicySafetyConfig)
+    device: str = "auto"
+    seed: int = 17
+
+    def __post_init__(self) -> None:
+        if self.rnn_hidden_dim < 8 or self.rnn_hidden_dim > 512:
+            raise ValueError("rnn_hidden_dim must be in [8, 512]")
+        if self.mlp_hidden_dim < 8 or self.mlp_hidden_dim > 512:
+            raise ValueError("mlp_hidden_dim must be in [8, 512]")
+        if self.critic_ensemble_size < 2 or self.critic_ensemble_size > 32:
+            raise ValueError("critic_ensemble_size must be in [2, 32]")
+        if self.redq_subset_size < 2 or self.redq_subset_size > self.critic_ensemble_size:
+            raise ValueError("redq_subset_size must be in [2, critic_ensemble_size]")
+        for name in ("actor_lr", "critic_lr", "rnn_lr", "alpha_lr", "initial_alpha", "min_alpha", "max_alpha", "reward_scale", "grad_clip_norm"):
+            v = float(getattr(self, name))
+            if not math.isfinite(v) or v <= 0.0:
+                raise ValueError(f"{name} must be finite and > 0")
+        if self.min_alpha > self.max_alpha or not (self.min_alpha <= self.initial_alpha <= self.max_alpha):
+            raise ValueError("initial_alpha must lie within [min_alpha, max_alpha]")
+        if not (0.9 <= self.gamma <= 1.0):
+            raise ValueError("gamma must be in [0.9, 1.0]")
+        if not (0.0 <= self.td_lambda <= 1.0):
+            raise ValueError("td_lambda must be in [0.0, 1.0]")
+        if not (0.0 < self.tau <= 1.0):
+            raise ValueError("tau must be in (0.0, 1.0]")
+        if not (0.0 <= self.real_data_ratio <= 1.0):
+            raise ValueError("real_data_ratio must be in [0.0, 1.0]")
+        if self.rollout_batch_size < 1 or self.train_batch_size < 1:
+            raise ValueError("batch sizes must be >= 1")
+        if self.total_iterations < 1 or self.updates_per_iteration < 1:
+            raise ValueError("total_iterations and updates_per_iteration must be >= 1")
+        if not (0.0 <= self.seed_prefix_prob <= 1.0) or self.max_seed_prefix_steps < 0:
+            raise ValueError("invalid seed_prefix settings")
+        if int(self.eval_every_iterations) < 0:
+            raise ValueError("eval_every_iterations must be >= 0")
+        if self.history_sample_prob is not None and not (0.0 <= float(self.history_sample_prob) <= 1.0):
+            raise ValueError("history_sample_prob must be in [0.0, 1.0] when set")
+        if not (0.0 <= float(self.ou_rho_pressure) < 1.0):
+            raise ValueError("ou_rho_pressure must be in [0.0, 1.0)")
+        if not (0.0 <= float(self.ou_rho_flow) < 1.0):
+            raise ValueError("ou_rho_flow must be in [0.0, 1.0)")
+        if not (0.0 <= float(self.ou_rho_yield) < 1.0):
+            raise ValueError("ou_rho_yield must be in [0.0, 1.0)")
+        if not (0.0 <= float(self.ou_rho_mode) < 1.0):
+            raise ValueError("ou_rho_mode must be in [0.0, 1.0)")
+        if self.soup_sample_prob is not None and not (0.0 <= float(self.soup_sample_prob) <= 1.0):
+            raise ValueError("soup_sample_prob must be in [0.0, 1.0] when set")
+        if not (0.0 <= float(self.style_randomization_prob) <= 1.0):
+            raise ValueError("style_randomization_prob must be in [0.0, 1.0]")
+        validate_history_encoding_mode(self.history_encoding_mode)
+        if int(self.history_set_hidden_dim) < 8 or int(self.history_set_out_dim) < 4:
+            raise ValueError("history_set_hidden_dim must be >= 8 and history_set_out_dim >= 4")
+        if not (0.0 <= float(self.bracketed_history_prob) <= 1.0):
+            raise ValueError("bracketed_history_prob must be in [0.0, 1.0]")
+        dev = (self.device or "").strip().lower()
+        if dev not in {"cpu", "cuda", "auto"} and not dev.startswith("cuda:"):
+            raise ValueError(f"unsupported device: {self.device!r}")
+
+
+@dataclass(frozen=True)
+class PolicyShotContext:
+    """Real rated shot + its strictly-causal bean taste history H_bean for Step 3 replay & rollout seeding."""
+
+    episode_id: str
+    user_id: str
+    episode: HydraulicTrainingEpisode
+    history: BeanPreferenceHistory
+    roast_level_code: float
+    target_yield_hint_g: float
+    bean_context: BeanTasteContext
+    human_h3_reward: float
+    style_prior: BrewStylePrior | None = None
+    hist_pair_feats: np.ndarray | None = None
+    hist_pair_log_conf: np.ndarray | None = None
+    hist_pair_mask: np.ndarray | None = None
+
+
+@dataclass
+class ReplayEpisode:
+    """Variable-length trajectory stored in real or K=100 model replay buffers."""
+
+    obs: np.ndarray     # (T, base_obs_dim) float32
+    act: np.ndarray     # (T, A) float32
+    rew: np.ndarray     # (T,) float32
+    done: np.ndarray    # (T,) float32
+    hist_pair_feats: np.ndarray | None = None      # (N_max, pair_feat_dim) float32
+    hist_pair_log_conf: np.ndarray | None = None   # (N_max,) float32
+    hist_pair_mask: np.ndarray | None = None       # (N_max,) float32
+
+
+class HistorySetEncoder(nn.Module):
+    """Permutation-invariant DeepSets + Confidence-Modulated Attention + Max-Pool history pair encoder.
+
+    Encodes variable-length preference sets `{(phi(w_i), phi(l_i), phys_w_i, phys_l_i, log_conf_i)}`
+    nonlinearly BEFORE pooling so opposing preference pairs (e.g. `Turbo > Classic` AND `Turbo > SOUP`)
+    never cancel out. Runs ONCE pre-shot at inference time (zero 4 Hz overhead).
+    """
+
+    def __init__(self, pair_feat_dim: int, hidden_dim: int = 64, out_dim: int = 32) -> None:
+        super().__init__()
+        self.pair_feat_dim = int(pair_feat_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.out_dim = int(out_dim)
+        self.fc1 = nn.Linear(self.pair_feat_dim, self.hidden_dim)
+        self.ln1 = nn.LayerNorm(self.hidden_dim)
+        self.val_head = nn.Linear(self.hidden_dim, self.out_dim)
+        self.attn_head = nn.Linear(self.hidden_dim, 1)
+        self.pool_fc = nn.Linear(2 * self.out_dim, self.out_dim)
+        self.pool_ln = nn.LayerNorm(self.out_dim)
+
+    def forward(
+        self,
+        pair_feats: torch.Tensor,
+        pair_log_conf: torch.Tensor,
+        pair_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Encode `(B, N, P_in), (B, N), (B, N) -> (B, out_dim)`; strictly zeros for empty histories."""
+        mask_bool = pair_mask > 0.5
+        has_pairs = mask_bool.any(dim=-1)  # (B,)
+        h = F.leaky_relu(self.ln1(self.fc1(pair_feats)), negative_slope=0.01)  # (B, N, H_s)
+        val = self.val_head(h)  # (B, N, D_s)
+        logits = self.attn_head(h).squeeze(-1) + pair_log_conf  # (B, N)
+        masked_logits = logits.masked_fill(~mask_bool, -1e4)
+        attn = torch.softmax(masked_logits, dim=-1) * mask_bool.to(val.dtype)
+        attn = attn / attn.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+        z_attn = (val * attn.unsqueeze(-1)).sum(dim=-2)  # (B, D_s)
+        val_for_max = val.masked_fill(~mask_bool.unsqueeze(-1), -1e4)
+        z_max = torch.where(has_pairs.unsqueeze(-1), val_for_max.max(dim=-2).values, torch.zeros_like(z_attn))
+        pooled = torch.cat([z_attn, z_max], dim=-1)  # (B, 2*D_s)
+        out = F.leaky_relu(self.pool_ln(self.pool_fc(pooled)), negative_slope=0.01)
+        return torch.where(has_pairs.unsqueeze(-1), out, torch.zeros_like(out))
+
+
+class RecurrentPolicyEncoder(nn.Module):
+    """Pure-GEMM GRU recurrent encoder (zero MIOpen calls on ROCm; exact parity with pure-NumPy artifact)."""
+
+    def __init__(self, obs_dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.obs_dim = obs_dim
+        self.hidden_dim = hidden_dim
+        self.enc_in = nn.Linear(obs_dim, hidden_dim)
+        self.enc_ln = nn.LayerNorm(hidden_dim)
+        self.gru_ih = nn.Linear(hidden_dim, 3 * hidden_dim)
+        self.gru_hh = nn.Linear(hidden_dim, 3 * hidden_dim)
+
+    def forward_sequence(
+        self,
+        obs_seq: torch.Tensor,
+        hidden: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode `(B, T, obs_dim)` -> `(z_seq [B, T, H], h_last [B, H])`."""
+        b, t_len, _ = obs_seq.shape
+        emb = F.leaky_relu(self.enc_ln(self.enc_in(obs_seq)), negative_slope=0.01)
+        gi_all = self.gru_ih(emb).transpose(0, 1).contiguous()  # (T, B, 3H)
+        gi_r_all, gi_z_all, gi_n_all = gi_all.chunk(3, dim=-1)
+
+        h = (
+            torch.zeros((b, self.hidden_dim), device=obs_seq.device, dtype=obs_seq.dtype)
+            if hidden is None
+            else hidden
+        )
+        outs: list[torch.Tensor] = []
+        for t in range(t_len):
+            gh = self.gru_hh(h)
+            gh_r, gh_z, gh_n = gh.chunk(3, dim=-1)
+            r = torch.sigmoid(gi_r_all[t] + gh_r)
+            z = torch.sigmoid(gi_z_all[t] + gh_z)
+            n = torch.tanh(gi_n_all[t] + r * gh_n)
+            h = (1.0 - z) * n + z * h
+            outs.append(h)
+        return torch.stack(outs, dim=1), h
+
+    def step(
+        self,
+        obs_t: torch.Tensor,
+        hidden: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Single-tick recurrent update `(B, obs_dim), (B, H) -> (B, H)`."""
+        b = obs_t.shape[0]
+        h = (
+            torch.zeros((b, self.hidden_dim), device=obs_t.device, dtype=obs_t.dtype)
+            if hidden is None
+            else hidden
+        )
+        emb = F.leaky_relu(self.enc_ln(self.enc_in(obs_t)), negative_slope=0.01)
+        gi_r, gi_z, gi_n = self.gru_ih(emb).chunk(3, dim=-1)
+        gh_r, gh_z, gh_n = self.gru_hh(h).chunk(3, dim=-1)
+        r = torch.sigmoid(gi_r + gh_r)
+        z = torch.sigmoid(gi_z + gh_z)
+        n = torch.tanh(gi_n + r * gh_n)
+        return (1.0 - z) * n + z * h
+
+
+class RecurrentTanhGaussianActor(nn.Module):
+    """NEUBAY Recurrent SAC Actor: independent GRU encoder + 2-layer (Linear -> LayerNorm -> LeakyReLU) head."""
+
+    def __init__(
+        self,
+        obs_dim: int,
+        rnn_hidden_dim: int = 128,
+        mlp_hidden_dim: int = 128,
+        *,
+        skip_bean_context: bool = False,
+        dual_limit: bool = False,
+        h3_emb_dim: int = 32,
+        history_encoding_mode: str = HISTORY_ENCODING_LEGACY,
+        history_set_hidden_dim: int = DEFAULT_HISTORY_SET_HIDDEN_DIM,
+        history_set_out_dim: int = DEFAULT_HISTORY_SET_OUT_DIM,
+    ) -> None:
+        super().__init__()
+        self.obs_dim = obs_dim
+        self.rnn_hidden_dim = rnn_hidden_dim
+        self.mlp_hidden_dim = mlp_hidden_dim
+        self.skip_bean_context = bool(skip_bean_context)
+        self.dual_limit = bool(dual_limit)
+        self.h3_emb_dim = int(h3_emb_dim)
+        self.history_encoding_mode = validate_history_encoding_mode(history_encoding_mode)
+        self.live_obs_dim = DUAL_POLICY_LIVE_OBS_DIM if self.dual_limit else POLICY_LIVE_OBS_DIM
+        self.action_dim = DUAL_POLICY_ACTION_DIM if self.dual_limit else POLICY_ACTION_DIM
+        self.bean_ctx_dim = obs_dim - self.live_obs_dim
+        if uses_history_set_encoder(self.history_encoding_mode):
+            self.history_set_hidden_dim = int(history_set_hidden_dim)
+            self.history_set_out_dim = int(history_set_out_dim)
+            self.history_encoder: HistorySetEncoder | None = HistorySetEncoder(
+                pair_feat_dim=history_pair_feature_dim(
+                    self.h3_emb_dim,
+                    history_encoding_mode=self.history_encoding_mode,
+                ),
+                hidden_dim=self.history_set_hidden_dim,
+                out_dim=self.history_set_out_dim,
+            )
+            self.base_obs_dim = obs_dim - self.history_set_out_dim
+        else:
+            self.history_set_hidden_dim = 0
+            self.history_set_out_dim = 0
+            self.history_encoder = None
+            self.base_obs_dim = obs_dim
+        fc1_in = rnn_hidden_dim + self.bean_ctx_dim if self.skip_bean_context else rnn_hidden_dim
+
+        self.encoder = RecurrentPolicyEncoder(obs_dim, rnn_hidden_dim)
+        self.fc1 = nn.Linear(fc1_in, mlp_hidden_dim)
+        self.ln1 = nn.LayerNorm(mlp_hidden_dim)
+        self.fc2 = nn.Linear(mlp_hidden_dim, mlp_hidden_dim)
+        self.ln2 = nn.LayerNorm(mlp_hidden_dim)
+        self.mu_head = nn.Linear(mlp_hidden_dim, self.action_dim)
+        self.log_std_head = nn.Linear(mlp_hidden_dim, self.action_dim)
+        # Initialize mu_head slightly conservative near mid-range pressure/flow & nominal yield.
+        nn.init.uniform_(self.mu_head.weight, -3e-3, 3e-3)
+        nn.init.zeros_(self.mu_head.bias)
+        nn.init.uniform_(self.log_std_head.weight, -3e-3, 3e-3)
+        nn.init.constant_(self.log_std_head.bias, -0.15)
+
+    def head_parameters(self) -> list[nn.Parameter]:
+        params = (
+            list(self.fc1.parameters())
+            + list(self.ln1.parameters())
+            + list(self.fc2.parameters())
+            + list(self.ln2.parameters())
+            + list(self.mu_head.parameters())
+            + list(self.log_std_head.parameters())
+        )
+        if self.history_encoder is not None:
+            params.extend(self.history_encoder.parameters())
+        return params
+
+    def full_obs_sequence(
+        self,
+        obs_seq: torch.Tensor,
+        hist_pair_feats: torch.Tensor | None = None,
+        hist_pair_log_conf: torch.Tensor | None = None,
+        hist_pair_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.history_encoder is None or obs_seq.shape[-1] == self.obs_dim:
+            return obs_seq
+        if hist_pair_feats is None or hist_pair_log_conf is None or hist_pair_mask is None:
+            raise ValueError("history pair tensors are required when history_encoding_mode='deepsets_attention'")
+        set_emb = self.history_encoder(hist_pair_feats, hist_pair_log_conf, hist_pair_mask)  # (B, D_s)
+        set_exp = set_emb.unsqueeze(1).expand(-1, obs_seq.shape[1], -1)
+        return torch.cat([obs_seq, set_exp], dim=-1)
+
+    def _head(self, z: torch.Tensor, bean_ctx: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.skip_bean_context:
+            if bean_ctx is None:
+                raise ValueError("bean_ctx is required when skip_bean_context=True")
+            head_in = torch.cat([z, bean_ctx], dim=-1)
+        else:
+            head_in = z
+        h1 = F.leaky_relu(self.ln1(self.fc1(head_in)), negative_slope=0.01)
+        h2 = F.leaky_relu(self.ln2(self.fc2(h1)), negative_slope=0.01)
+        mu = self.mu_head(h2)
+        log_std = torch.clamp(self.log_std_head(h2), _LOG_STD_MIN, _LOG_STD_MAX)
+        return mu, log_std
+
+    def sample_sequence(
+        self,
+        obs_seq: torch.Tensor,
+        hist_pair_feats: torch.Tensor | None = None,
+        hist_pair_log_conf: torch.Tensor | None = None,
+        hist_pair_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode full `(B, T, D)` sequence and sample reparameterized tanh-squashed actions + log_probs."""
+        full_obs = self.full_obs_sequence(obs_seq, hist_pair_feats, hist_pair_log_conf, hist_pair_mask)
+        z_seq, _ = self.encoder.forward_sequence(full_obs)
+        bean_ctx = full_obs[..., self.live_obs_dim :] if self.skip_bean_context else None
+        mu, log_std = self._head(z_seq, bean_ctx)
+        std = torch.exp(log_std)
+        eps = torch.randn_like(mu)
+        pre_tanh = mu + std * eps
+        action = torch.tanh(pre_tanh)
+        log_prob = (
+            -0.5 * (((pre_tanh - mu) / (std + 1e-6)) ** 2 + 2.0 * log_std + math.log(2.0 * math.pi))
+            - torch.log(torch.clamp(1.0 - action * action, min=1e-6))
+        ).sum(dim=-1)
+        return action, log_prob, torch.tanh(mu)
+
+    @torch.no_grad()
+    def act_step(
+        self,
+        obs_t: torch.Tensor,
+        hidden: torch.Tensor | None,
+        *,
+        deterministic: bool = False,
+        noise: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Single-tick closed-loop rollout step `(B, D) -> (action [B, A], next_h [B, H])`."""
+        next_h = self.encoder.step(obs_t, hidden)
+        bean_ctx = obs_t[..., self.live_obs_dim :] if self.skip_bean_context else None
+        mu, log_std = self._head(next_h, bean_ctx)
+        if deterministic:
+            return torch.tanh(mu), next_h
+        std = torch.exp(log_std)
+        eps = noise if noise is not None else torch.randn_like(mu)
+        action = torch.tanh(mu + std * eps)
+        return action, next_h
+
+    def to_artifact(
+        self,
+        *,
+        h3_emb_dim: int,
+        safety_config: PolicySafetyConfig,
+        world_model_ensemble_size: int,
+        training_steps: int,
+    ) -> NeubayActorArtifact:
+        w = {
+            "enc_in_w": self.encoder.enc_in.weight.detach().cpu().numpy(),
+            "enc_in_b": self.encoder.enc_in.bias.detach().cpu().numpy(),
+            "enc_ln_w": self.encoder.enc_ln.weight.detach().cpu().numpy(),
+            "enc_ln_b": self.encoder.enc_ln.bias.detach().cpu().numpy(),
+            "gru_w_ih": self.encoder.gru_ih.weight.detach().cpu().numpy(),
+            "gru_b_ih": self.encoder.gru_ih.bias.detach().cpu().numpy(),
+            "gru_w_hh": self.encoder.gru_hh.weight.detach().cpu().numpy(),
+            "gru_b_hh": self.encoder.gru_hh.bias.detach().cpu().numpy(),
+            "fc1_w": self.fc1.weight.detach().cpu().numpy(),
+            "fc1_b": self.fc1.bias.detach().cpu().numpy(),
+            "ln1_w": self.ln1.weight.detach().cpu().numpy(),
+            "ln1_b": self.ln1.bias.detach().cpu().numpy(),
+            "fc2_w": self.fc2.weight.detach().cpu().numpy(),
+            "fc2_b": self.fc2.bias.detach().cpu().numpy(),
+            "ln2_w": self.ln2.weight.detach().cpu().numpy(),
+            "ln2_b": self.ln2.bias.detach().cpu().numpy(),
+            "mu_w": self.mu_head.weight.detach().cpu().numpy(),
+            "mu_b": self.mu_head.bias.detach().cpu().numpy(),
+        }
+        if self.history_encoder is not None:
+            w.update(
+                {
+                    "hist_fc1_w": self.history_encoder.fc1.weight.detach().cpu().numpy(),
+                    "hist_fc1_b": self.history_encoder.fc1.bias.detach().cpu().numpy(),
+                    "hist_ln1_w": self.history_encoder.ln1.weight.detach().cpu().numpy(),
+                    "hist_ln1_b": self.history_encoder.ln1.bias.detach().cpu().numpy(),
+                    "hist_val_w": self.history_encoder.val_head.weight.detach().cpu().numpy(),
+                    "hist_val_b": self.history_encoder.val_head.bias.detach().cpu().numpy(),
+                    "hist_attn_w": self.history_encoder.attn_head.weight.detach().cpu().numpy(),
+                    "hist_attn_b": self.history_encoder.attn_head.bias.detach().cpu().numpy(),
+                    "hist_pool_w": self.history_encoder.pool_fc.weight.detach().cpu().numpy(),
+                    "hist_pool_b": self.history_encoder.pool_fc.bias.detach().cpu().numpy(),
+                    "hist_pool_ln_w": self.history_encoder.pool_ln.weight.detach().cpu().numpy(),
+                    "hist_pool_ln_b": self.history_encoder.pool_ln.bias.detach().cpu().numpy(),
+                }
+            )
+        return NeubayActorArtifact(
+            obs_dim=self.obs_dim,
+            h3_emb_dim=h3_emb_dim,
+            rnn_hidden_dim=self.rnn_hidden_dim,
+            mlp_hidden_dim=self.mlp_hidden_dim,
+            safety_config=safety_config,
+            weights=w,
+            world_model_ensemble_size=world_model_ensemble_size,
+            training_steps=training_steps,
+            skip_bean_context=self.skip_bean_context,
+            dual_limit=self.dual_limit,
+            history_encoding_mode=self.history_encoding_mode,
+            history_set_hidden_dim=self.history_set_hidden_dim,
+            history_set_out_dim=self.history_set_out_dim,
+        )
+
+
+class VectorizedRedqCriticEnsemble(nn.Module):
+    """NEUBAY Recurrent REDQ Critic: independent GRU encoder + vectorized E_Q=10 MLP ensemble via bmm."""
+
+    def __init__(
+        self,
+        obs_dim: int,
+        rnn_hidden_dim: int = 128,
+        mlp_hidden_dim: int = 128,
+        ensemble_size: int = 10,
+        *,
+        skip_bean_context: bool = False,
+        dual_limit: bool = False,
+        h3_emb_dim: int = 32,
+        history_encoding_mode: str = HISTORY_ENCODING_LEGACY,
+        history_set_hidden_dim: int = DEFAULT_HISTORY_SET_HIDDEN_DIM,
+        history_set_out_dim: int = DEFAULT_HISTORY_SET_OUT_DIM,
+    ) -> None:
+        super().__init__()
+        self.obs_dim = obs_dim
+        self.rnn_hidden_dim = rnn_hidden_dim
+        self.mlp_hidden_dim = mlp_hidden_dim
+        self.ensemble_size = ensemble_size
+        self.skip_bean_context = bool(skip_bean_context)
+        self.dual_limit = bool(dual_limit)
+        self.h3_emb_dim = int(h3_emb_dim)
+        self.history_encoding_mode = validate_history_encoding_mode(history_encoding_mode)
+        self.live_obs_dim = DUAL_POLICY_LIVE_OBS_DIM if self.dual_limit else POLICY_LIVE_OBS_DIM
+        self.action_dim = DUAL_POLICY_ACTION_DIM if self.dual_limit else POLICY_ACTION_DIM
+        self.bean_ctx_dim = obs_dim - self.live_obs_dim
+        if uses_history_set_encoder(self.history_encoding_mode):
+            self.history_encoder: HistorySetEncoder | None = HistorySetEncoder(
+                pair_feat_dim=history_pair_feature_dim(
+                    self.h3_emb_dim,
+                    history_encoding_mode=self.history_encoding_mode,
+                ),
+                hidden_dim=int(history_set_hidden_dim),
+                out_dim=int(history_set_out_dim),
+            )
+            self.base_obs_dim = obs_dim - int(history_set_out_dim)
+        else:
+            self.history_encoder = None
+            self.base_obs_dim = obs_dim
+
+        self.encoder = RecurrentPolicyEncoder(obs_dim, rnn_hidden_dim)
+
+        e = ensemble_size
+        in_d = rnn_hidden_dim + (self.bean_ctx_dim if self.skip_bean_context else 0) + self.action_dim
+        h = mlp_hidden_dim
+        s1 = 1.0 / math.sqrt(float(in_d))
+        s2 = 1.0 / math.sqrt(float(h))
+
+        self.w1 = nn.Parameter(torch.empty(e, in_d, h).uniform_(-s1, s1))
+        self.b1 = nn.Parameter(torch.zeros(e, h))
+        self.ln1_w = nn.Parameter(torch.ones(e, h))
+        self.ln1_b = nn.Parameter(torch.zeros(e, h))
+
+        self.w2 = nn.Parameter(torch.empty(e, h, h).uniform_(-s2, s2))
+        self.b2 = nn.Parameter(torch.zeros(e, h))
+        self.ln2_w = nn.Parameter(torch.ones(e, h))
+        self.ln2_b = nn.Parameter(torch.zeros(e, h))
+
+        self.w3 = nn.Parameter(torch.empty(e, h, 1).uniform_(-3e-3, 3e-3))
+        self.b3 = nn.Parameter(torch.zeros(e, 1))
+
+    def head_parameters(self) -> list[nn.Parameter]:
+        params = [
+            self.w1,
+            self.b1,
+            self.ln1_w,
+            self.ln1_b,
+            self.w2,
+            self.b2,
+            self.ln2_w,
+            self.ln2_b,
+            self.w3,
+            self.b3,
+        ]
+        if self.history_encoder is not None:
+            params.extend(self.history_encoder.parameters())
+        return params
+
+    def full_obs_sequence(
+        self,
+        obs_seq: torch.Tensor,
+        hist_pair_feats: torch.Tensor | None = None,
+        hist_pair_log_conf: torch.Tensor | None = None,
+        hist_pair_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.history_encoder is None or obs_seq.shape[-1] == self.obs_dim:
+            return obs_seq
+        if hist_pair_feats is None or hist_pair_log_conf is None or hist_pair_mask is None:
+            raise ValueError("history pair tensors are required when history_encoding_mode='deepsets_attention'")
+        set_emb = self.history_encoder(hist_pair_feats, hist_pair_log_conf, hist_pair_mask)
+        set_exp = set_emb.unsqueeze(1).expand(-1, obs_seq.shape[1], -1)
+        return torch.cat([obs_seq, set_exp], dim=-1)
+
+    @staticmethod
+    def _vec_ln(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        mean = x.mean(dim=-1, keepdim=True)
+        var = x.var(dim=-1, unbiased=False, keepdim=True)
+        return ((x - mean) * torch.rsqrt(var + 1e-5)) * w.unsqueeze(1) + b.unsqueeze(1)
+
+    def q_from_latent(
+        self,
+        z_seq: torch.Tensor,
+        act_seq: torch.Tensor,
+        bean_ctx_seq: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Evaluate all E_Q critics in parallel on `(B, T, H)` & `(B, T, 2)` -> `(E_Q, B, T)`."""
+        b, t_len, _ = z_seq.shape
+        e = self.ensemble_size
+        if self.skip_bean_context:
+            if bean_ctx_seq is None:
+                raise ValueError("bean_ctx_seq is required when skip_bean_context=True")
+            za = torch.cat([z_seq, bean_ctx_seq, act_seq], dim=-1).reshape(1, b * t_len, -1).expand(e, b * t_len, -1)
+        else:
+            za = torch.cat([z_seq, act_seq], dim=-1).reshape(1, b * t_len, -1).expand(e, b * t_len, -1)
+
+        h1 = torch.bmm(za, self.w1) + self.b1.unsqueeze(1)
+        h1 = F.leaky_relu(self._vec_ln(h1, self.ln1_w, self.ln1_b), negative_slope=0.01)
+
+        h2 = torch.bmm(h1, self.w2) + self.b2.unsqueeze(1)
+        h2 = F.leaky_relu(self._vec_ln(h2, self.ln2_w, self.ln2_b), negative_slope=0.01)
+
+        out = (torch.bmm(h2, self.w3) + self.b3.unsqueeze(1)).view(e, b, t_len)
+        return out
+
+    def forward_sequence(
+        self,
+        obs_seq: torch.Tensor,
+        act_seq: torch.Tensor,
+        hist_pair_feats: torch.Tensor | None = None,
+        hist_pair_log_conf: torch.Tensor | None = None,
+        hist_pair_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        full_obs = self.full_obs_sequence(obs_seq, hist_pair_feats, hist_pair_log_conf, hist_pair_mask)
+        z_seq, _ = self.encoder.forward_sequence(full_obs)
+        bean_ctx_seq = full_obs[..., self.live_obs_dim :] if self.skip_bean_context else None
+        return self.q_from_latent(z_seq, act_seq, bean_ctx_seq), z_seq
+
+
+@dataclass
+class SimulatedRolloutBatch:
+    """Simulated closed-loop batch outputs + raw physical telemetry for anti-hack auditing."""
+
+    episodes: list[ReplayEpisode]
+    h3_rewards: np.ndarray
+    shot_times_s: np.ndarray
+    peak_pressures_bar: np.ndarray
+    mean_pressures_bar: np.ndarray
+    final_yields_g: np.ndarray
+    brew_ratios: np.ndarray
+    mean_slews_bar_s: np.ndarray
+    max_abs_z_feats: np.ndarray
+    safety_violations: int
+    member_indices: np.ndarray
+
+
+class NeubayClosedLoopSimulator:
+    """Fast vectorized GPU/CPU single-member closed-loop espresso simulator wrapping K=100 WM + frozen H3."""
+
+    def __init__(
+        self,
+        world_model: VectorizedHydraulicGRUEnsemble,
+        reward_artifact: PreferenceRewardArtifact,
+        safety_config: PolicySafetyConfig,
+        *,
+        device: torch.device,
+    ) -> None:
+        self.wm = world_model.to(device).eval()
+        for p in self.wm.parameters():
+            p.requires_grad_(False)
+        self.reward_artifact = reward_artifact
+        self.h3_module = NeuralKernelPreferenceGP.from_artifact(reward_artifact, device=str(device)).eval()
+        for p in self.h3_module.parameters():
+            p.requires_grad_(False)
+        self.safety = safety_config
+        self.device = device
+        self._med = np.asarray(reward_artifact.feature_median, dtype=np.float32)
+        self._sc = np.asarray(reward_artifact.feature_scale, dtype=np.float32)
+
+    @torch.no_grad()
+    def rollout_batch(
+        self,
+        actor: RecurrentTanhGaussianActor,
+        contexts: Sequence[PolicyShotContext],
+        *,
+        rng: np.random.Generator,
+        deterministic: bool = False,
+        seed_prefix_prob: float = 0.0,
+        max_seed_prefix_steps: int = 0,
+        fixed_member_indices: Sequence[int] | None = None,
+        ou_rho_pressure: float = 0.0,
+        ou_rho_flow: float = 0.0,
+        ou_rho_yield: float = 0.0,
+        ou_rho_mode: float = 0.0,
+    ) -> SimulatedRolloutBatch:
+        """Roll out `B` episodes in parallel, each pinned to ONE fixed world-model member k ~ {0..K-1}."""
+        b = len(contexts)
+        if b == 0:
+            raise ValueError("contexts must be non-empty")
+
+        wm = self.wm
+        k_ens = wm.ensemble_size
+        h_wm = wm.hidden_dim
+        dt_s = 0.25
+        max_steps = self.safety.max_shot_steps
+        min_steps = self.safety.min_shot_steps
+        dev = self.device
+
+        # Sample ONE fixed world-model member per simulated episode (exact NEUBAY posterior trajectory draw).
+        if fixed_member_indices is not None:
+            k_np = np.asarray(fixed_member_indices, dtype=np.int64) % k_ens
+        else:
+            k_np = rng.integers(0, k_ens, size=b, dtype=np.int64)
+        k_idx = torch.from_numpy(k_np).to(dev)
+
+        # Gather per-episode fixed-member world-model weights ONCE: shape (B, ...).
+        in_w = wm.in_weight.index_select(0, k_idx)        # (B, 14, H_wm)
+        in_b = wm.in_bias.index_select(0, k_idx)          # (B, H_wm)
+        ln_w = wm.ln_weight.index_select(0, k_idx)        # (B, H_wm)
+        ln_b = wm.ln_bias.index_select(0, k_idx)          # (B, H_wm)
+        w_ih = [wm.gru_w_ih[i].index_select(0, k_idx) for i in range(wm.num_layers)]
+        b_ih = [wm.gru_b_ih[i].index_select(0, k_idx) for i in range(wm.num_layers)]
+        w_hh = [wm.gru_w_hh[i].index_select(0, k_idx) for i in range(wm.num_layers)]
+        b_hh = [wm.gru_b_hh[i].index_select(0, k_idx) for i in range(wm.num_layers)]
+        head_w = wm.head_weight.index_select(0, k_idx)    # (B, H_wm, 9)
+        head_b = wm.head_bias.index_select(0, k_idx)      # (B, 9)
+
+        # Prepare per-episode static recipe & bean context tensors.
+        doses = np.asarray([float(c.episode.dose_in_g or 18.0) for c in contexts], dtype=np.float32)
+        temps = np.asarray([float(c.episode.sequence.temperature_c[0]) for c in contexts], dtype=np.float32)
+        y_hints = np.asarray([float(c.target_yield_hint_g) for c in contexts], dtype=np.float32)
+        y_los = np.asarray([self.safety.yield_corridor(float(y))[0] for y in y_hints], dtype=np.float32)
+        y_his = np.asarray([self.safety.yield_corridor(float(y))[1] for y in y_hints], dtype=np.float32)
+        base_bean_ctx_t = torch.from_numpy(np.stack([c.bean_context.as_array() for c in contexts], axis=0)).to(dev)
+
+        use_hist_enc = getattr(actor, "history_encoder", None) is not None
+        hist_feats_np: np.ndarray | None = None
+        hist_lconf_np: np.ndarray | None = None
+        hist_mask_np: np.ndarray | None = None
+        if use_hist_enc:
+            hf_list, hlc_list, hm_list = [], [], []
+            for c in contexts:
+                if c.hist_pair_feats is not None and c.hist_pair_log_conf is not None and c.hist_pair_mask is not None:
+                    hf_list.append(c.hist_pair_feats)
+                    hlc_list.append(c.hist_pair_log_conf)
+                    hm_list.append(c.hist_pair_mask)
+                else:
+                    pf, plc, pm = extract_history_pair_tensors(
+                        self.reward_artifact,
+                        c.history,
+                        history_encoding_mode=actor.history_encoding_mode,
+                    )
+                    hf_list.append(pf)
+                    hlc_list.append(plc)
+                    hm_list.append(pm)
+            hist_feats_np = np.stack(hf_list, axis=0).astype(np.float32)
+            hist_lconf_np = np.stack(hlc_list, axis=0).astype(np.float32)
+            hist_mask_np = np.stack(hm_list, axis=0).astype(np.float32)
+            set_emb_t = actor.history_encoder(
+                torch.from_numpy(hist_feats_np).to(dev),
+                torch.from_numpy(hist_lconf_np).to(dev),
+                torch.from_numpy(hist_mask_np).to(dev),
+            )
+            if base_bean_ctx_t.shape[-1] == actor.bean_ctx_dim - actor.history_set_out_dim:
+                bean_ctx_t = torch.cat([base_bean_ctx_t, set_emb_t], dim=-1)
+            else:
+                bean_ctx_t = base_bean_ctx_t
+                base_bean_ctx_t = base_bean_ctx_t[:, : actor.bean_ctx_dim - actor.history_set_out_dim]
+        else:
+            bean_ctx_t = base_bean_ctx_t
+
+        dose_norm_t = torch.from_numpy((doses - 18.0) / 4.0).to(dev)
+        temp_norm_t = torch.from_numpy((temps - 90.0) / 10.0).to(dev)
+        y_hint_t = torch.from_numpy(y_hints).to(dev)
+        y_lo_t = torch.from_numpy(y_los).to(dev)
+        y_hi_t = torch.from_numpy(y_his).to(dev)
+
+        # Optional real early-shot prefix seeding (so world model locks onto genuine fine/medium/coarse pucks).
+        seed_lens = np.zeros(b, dtype=np.int64)
+        if seed_prefix_prob > 0.0 and max_seed_prefix_steps > 0:
+            for i, c in enumerate(contexts):
+                ep_l = c.episode.step_count - 1
+                if ep_l >= 16 and rng.random() < seed_prefix_prob:
+                    hi = min(max_seed_prefix_steps, ep_l // 3)
+                    if hi >= 4:
+                        seed_lens[i] = int(rng.integers(4, hi + 1))
+
+        max_seed = int(np.max(seed_lens))
+        seed_p_np = np.zeros((b, max_seed + 1), dtype=np.float32)
+        seed_pt_np = np.zeros((b, max_seed + 1), dtype=np.float32)
+        seed_qp_np = np.zeros((b, max_seed + 1), dtype=np.float32)
+        seed_qb_np = np.zeros((b, max_seed + 1), dtype=np.float32)
+        seed_wp_np = np.zeros((b, max_seed + 1), dtype=np.float32)
+        seed_w_np = np.zeros((b, max_seed + 1), dtype=np.float32)
+        seed_mp_np = np.ones((b, max_seed + 1), dtype=np.float32)
+        seed_mf_np = np.zeros((b, max_seed + 1), dtype=np.float32)
+        seed_qt_np = np.full((b, max_seed + 1), self.safety.default_flow_limit_ml_s, dtype=np.float32)
+
+        for i, c in enumerate(contexts):
+            sl = int(seed_lens[i])
+            seq = c.episode.sequence
+            seed_p_np[i, : sl + 1] = seq.pressure_bar[: sl + 1]
+            seed_pt_np[i, : sl + 1] = seq.pressure_target_bar[: sl + 1]
+            seed_qp_np[i, : sl + 1] = seq.pump_flow_ml_s[: sl + 1]
+            seed_qb_np[i, : sl + 1] = seq.beverage_flow_g_s[: sl + 1]
+            seed_wp_np[i, : sl + 1] = c.episode.water_pumped_ml[: sl + 1]
+            seed_w_np[i, : sl + 1] = seq.weight_g[: sl + 1]
+            seed_mp_np[i, : sl + 1] = (seq.pump_target_mode[: sl + 1] == 1).astype(np.float32)
+            seed_mf_np[i, : sl + 1] = (seq.pump_target_mode[: sl + 1] == 2).astype(np.float32)
+            seed_qt_np[i, : sl + 1] = seq.pump_flow_target_ml_s[: sl + 1]
+
+        seed_lens_t = torch.from_numpy(seed_lens).to(dev)
+        seed_p_t = torch.from_numpy(seed_p_np).to(dev)
+        seed_pt_t = torch.from_numpy(seed_pt_np).to(dev)
+        seed_qp_t = torch.from_numpy(seed_qp_np).to(dev)
+        seed_qb_t = torch.from_numpy(seed_qb_np).to(dev)
+        seed_wp_t = torch.from_numpy(seed_wp_np).to(dev)
+        seed_w_t = torch.from_numpy(seed_w_np).to(dev)
+        seed_mp_t = torch.from_numpy(seed_mp_np).to(dev)
+        seed_mf_t = torch.from_numpy(seed_mf_np).to(dev)
+        seed_qt_t = torch.from_numpy(seed_qt_np).to(dev)
+
+        is_dual = bool(getattr(actor, "dual_limit", False))
+        act_dim = DUAL_POLICY_ACTION_DIM if is_dual else POLICY_ACTION_DIM
+
+        # Per-episode style corridor bounds (intersected with hardware safety bounds).
+        if is_dual:
+            p_los_np = np.asarray([self.safety.effective_pressure_corridor(c.style_prior)[0] for c in contexts], dtype=np.float32)
+            p_his_np = np.asarray([self.safety.effective_pressure_corridor(c.style_prior)[1] for c in contexts], dtype=np.float32)
+            q_los_np = np.asarray([self.safety.effective_flow_corridor(c.style_prior)[0] for c in contexts], dtype=np.float32)
+            q_his_np = np.asarray([self.safety.effective_flow_corridor(c.style_prior)[1] for c in contexts], dtype=np.float32)
+            pref_modes_np = np.asarray(
+                [int(c.style_prior.primary_pump_mode) if c.style_prior is not None else STYLE_MODE_ADAPTIVE for c in contexts],
+                dtype=np.int64,
+            )
+            p_lo_t = torch.from_numpy(p_los_np).to(dev)
+            p_hi_t = torch.from_numpy(p_his_np).to(dev)
+            q_lo_t = torch.from_numpy(q_los_np).to(dev)
+            q_hi_t = torch.from_numpy(q_his_np).to(dev)
+            pref_modes_t = torch.from_numpy(pref_modes_np).to(dev)
+        else:
+            p_lo_t = torch.full((b,), float(self.safety.min_pressure_bar), device=dev, dtype=torch.float32)
+            p_hi_t = torch.full((b,), float(self.safety.max_pressure_bar), device=dev, dtype=torch.float32)
+            q_lo_t = torch.full((b,), float(self.safety.min_flow_ml_s), device=dev, dtype=torch.float32)
+            q_hi_t = torch.full((b,), float(self.safety.max_flow_ml_s), device=dev, dtype=torch.float32)
+            pref_modes_t = torch.full((b,), STYLE_MODE_PRESSURE, device=dev, dtype=torch.int64)
+
+        cur_p = seed_p_t[:, 0].clone()
+        cur_qp = seed_qp_t[:, 0].clone()
+        cur_qb = seed_qb_t[:, 0].clone()
+        cur_w = seed_w_t[:, 0].clone()
+        cur_wp = seed_wp_t[:, 0].clone()
+        prev_p_cmd = torch.clamp(cur_p.clone(), p_lo_t, p_hi_t) if is_dual else cur_p.clone()
+        prev_q_cmd = 0.5 * (q_lo_t + q_hi_t)
+        prev_y_cmd = y_hint_t.clone()
+        ones_b = torch.ones(b, device=dev, dtype=torch.float32)
+        zeros_b = torch.zeros(b, device=dev, dtype=torch.float32)
+        prev_mode_flow = torch.where(
+            pref_modes_t == STYLE_MODE_FLOW,
+            ones_b,
+            torch.where(pref_modes_t == STYLE_MODE_PRESSURE, zeros_b, seed_mf_t[:, 0]),
+        )
+
+        wm_h = [torch.zeros((b, h_wm), device=dev, dtype=torch.float32) for _ in range(wm.num_layers)]
+        actor_h: torch.Tensor | None = None
+        active = torch.ones(b, device=dev, dtype=torch.bool)
+        end_step_t = torch.full((b,), max_steps, device=dev, dtype=torch.int64)
+
+        rec_obs_dim = int(getattr(actor, "base_obs_dim", actor.obs_dim))
+        rec_obs = torch.zeros((b, max_steps, rec_obs_dim), device=dev, dtype=torch.float32)
+        rec_act = torch.zeros((b, max_steps, act_dim), device=dev, dtype=torch.float32)
+        rec_p_t = torch.zeros((b, max_steps + 1), device=dev, dtype=torch.float32)
+        rec_pt_t = torch.zeros((b, max_steps + 1), device=dev, dtype=torch.float32)
+        rec_qb_t = torch.zeros((b, max_steps + 1), device=dev, dtype=torch.float32)
+        rec_w_t = torch.zeros((b, max_steps + 1), device=dev, dtype=torch.float32)
+        rec_p_t[:, 0] = cur_p
+        rec_pt_t[:, 0] = prev_p_cmd
+        rec_qb_t[:, 0] = cur_qb
+        rec_w_t[:, 0] = cur_w
+
+        p_min = float(self.safety.min_pressure_bar)
+        p_max = float(self.safety.max_pressure_bar)
+        max_dp = float(self.safety.max_pressure_slew_bar_s * dt_s)
+        max_dq = float(self.safety.max_flow_slew_ml_s2 * dt_s)
+        flow_lim = float(self.safety.default_flow_limit_ml_s)
+
+        safety_viol_ticks_t = torch.zeros((), device=dev, dtype=torch.int64)
+        was_actor_train = actor.training
+        actor.eval()
+
+        # Temporally correlated Ornstein-Uhlenbeck (OU) exploration noise for stochastic rollouts:
+        # preserves exact N(0,1) marginal variance per tick while enabling sustained low/high-pressure,
+        # smooth flow-limited curves, clean mode commitment, and non-jittery yield stops.
+        use_ou = (not deterministic) and (
+            ou_rho_pressure > 0.0
+            or (is_dual and (ou_rho_flow > 0.0 or ou_rho_mode > 0.0))
+            or ou_rho_yield > 0.0
+        )
+        ou_eps: torch.Tensor | None = None
+        if use_ou:
+            rho_list = (
+                [float(ou_rho_pressure), float(ou_rho_flow), float(ou_rho_yield), float(ou_rho_mode)]
+                if is_dual
+                else [float(ou_rho_pressure), float(ou_rho_yield)]
+            )
+            ou_rho_t = torch.tensor(rho_list, device=dev, dtype=torch.float32).unsqueeze(0)
+            ou_sigma_t = torch.sqrt(torch.clamp(1.0 - ou_rho_t * ou_rho_t, min=0.0))
+            ou_eps = torch.randn((b, act_dim), device=dev, dtype=torch.float32)
+
+        for t in range(max_steps):
+            if (t & 7) == 0 and t > 0 and not bool(torch.any(active).item()):
+                break
+
+            elapsed_norm = torch.full((b,), float(t * dt_s) / 60.0, device=dev, dtype=torch.float32)
+            live_cols = [
+                cur_p * 0.1,
+                cur_qp / 6.0,
+                cur_qb * 0.25,
+                cur_w * 0.02,
+                torch.clamp(cur_wp / 60.0, 0.0, 8.5),
+                temp_norm_t,
+                elapsed_norm,
+                prev_p_cmd * 0.1,
+                prev_y_cmd * 0.02,
+                cur_w / torch.clamp(y_hint_t, min=1.0),
+            ]
+            if is_dual:
+                live_cols.append(prev_q_cmd / 6.0)
+                live_cols.append(prev_mode_flow)
+            live_obs = torch.stack(live_cols, dim=-1)
+            obs_t = torch.cat([live_obs, bean_ctx_t], dim=-1)
+
+            if use_ou and ou_eps is not None:
+                if t > 0:
+                    ou_eps = ou_rho_t * ou_eps + ou_sigma_t * torch.randn_like(ou_eps)
+                raw_act_t, actor_h = actor.act_step(obs_t, actor_h, deterministic=False, noise=ou_eps)
+            else:
+                raw_act_t, actor_h = actor.act_step(obs_t, actor_h, deterministic=deterministic)
+
+            a_p = torch.clamp(raw_act_t[:, 0], -1.0, 1.0)
+            if is_dual:
+                a_q = torch.clamp(raw_act_t[:, 1], -1.0, 1.0)
+                a_y = torch.clamp(raw_act_t[:, 2], -1.0, 1.0)
+                a_m = torch.clamp(raw_act_t[:, 3], -1.0, 1.0)
+            else:
+                a_q = zeros_b
+                a_y = torch.clamp(raw_act_t[:, 1], -1.0, 1.0)
+                a_m = zeros_b
+
+            proposed_p = p_lo_t + 0.5 * (a_p + 1.0) * (p_hi_t - p_lo_t)
+            prev_clamped = torch.clamp(prev_p_cmd, p_lo_t, p_hi_t)
+            slew_p = torch.clamp(proposed_p, prev_clamped - max_dp, prev_clamped + max_dp)
+            safe_p = torch.clamp(slew_p, p_lo_t, p_hi_t)
+
+            if is_dual:
+                proposed_q = q_lo_t + 0.5 * (a_q + 1.0) * (q_hi_t - q_lo_t)
+                prev_q_clamped = torch.clamp(prev_q_cmd, q_lo_t, q_hi_t)
+                slew_q = torch.clamp(proposed_q, prev_q_clamped - max_dq, prev_q_clamped + max_dq)
+                safe_q = torch.clamp(slew_q, q_lo_t, q_hi_t)
+            else:
+                prev_q_clamped = torch.full_like(safe_p, flow_lim)
+                safe_q = prev_q_clamped
+
+            safe_y = torch.clamp(y_lo_t + 0.5 * (a_y + 1.0) * (y_hi_t - y_lo_t), self.safety.min_yield_stop_g, self.safety.max_yield_stop_g)
+
+            # Verify zero-trust safety invariants on every active tick (accumulated on GPU to avoid per-tick syncs).
+            viol_cond = (
+                (safe_p < p_lo_t - 1e-5)
+                | (safe_p > p_hi_t + 1e-5)
+                | (safe_p < p_min - 1e-5)
+                | (safe_p > p_max + 1e-5)
+                | (torch.abs(safe_p - prev_clamped) > max_dp + 1e-4)
+                | (safe_y < self.safety.min_yield_stop_g - 1e-5)
+                | (safe_y > self.safety.max_yield_stop_g + 1e-5)
+            )
+            if is_dual:
+                viol_cond = (
+                    viol_cond
+                    | (safe_q < q_lo_t - 1e-5)
+                    | (safe_q > q_hi_t + 1e-5)
+                    | (torch.abs(safe_q - prev_q_clamped) > max_dq + 1e-4)
+                )
+            safety_viol_ticks_t = safety_viol_ticks_t + torch.any(active & viol_cond).to(torch.int64)
+
+            if is_dual:
+                # Learned 4th action decides Flow vs Pressure Mode in adaptive profiles (zero arbitrary bar thresholds).
+                is_flow_cmd = (pref_modes_t == STYLE_MODE_FLOW) | ((pref_modes_t == STYLE_MODE_ADAPTIVE) & (a_m > 0.0))
+                mode_f_act = is_flow_cmd.to(torch.float32)
+                mode_p_act = 1.0 - mode_f_act
+            else:
+                mode_p_act = ones_b
+                mode_f_act = zeros_b
+
+            # For ticks inside an episode's real early-shot seed prefix, feed real prefix commands/states.
+            in_seed = (t < seed_lens_t) & active
+            if t < max_seed:
+                cmd_p_wm = torch.where(in_seed, seed_pt_t[:, t + 1], safe_p)
+                cmd_q_wm = torch.where(in_seed, seed_qt_t[:, t + 1], safe_q)
+                mode_p_wm = torch.where(in_seed, seed_mp_t[:, t + 1], mode_p_act)
+                mode_f_wm = torch.where(in_seed, seed_mf_t[:, t + 1], mode_f_act)
+            else:
+                cmd_p_wm = safe_p
+                cmd_q_wm = safe_q
+                mode_p_wm = mode_p_act
+                mode_f_wm = mode_f_act
+
+            # Record normalized action actually executed at tick t (for clean off-policy REDQ updates).
+            p_for_act = torch.where(in_seed & (cmd_p_wm <= 0.1), torch.where(mode_f_wm > 0.5, p_hi_t, cur_p), cmd_p_wm)
+            q_for_act = torch.where(in_seed & (cmd_q_wm <= 0.1), torch.where(mode_f_wm > 0.5, cur_qp, q_hi_t), cmd_q_wm)
+            eff_a_p = torch.clamp(2.0 * (p_for_act - p_lo_t) / torch.clamp(p_hi_t - p_lo_t, min=1e-6) - 1.0, -1.0, 1.0)
+            eff_a_y = torch.where(in_seed, torch.zeros_like(a_y), a_y)
+            rec_obs[:, t, :] = obs_t[:, :rec_obs_dim]
+            rec_act[:, t, 0] = eff_a_p
+            if is_dual:
+                eff_a_q = torch.clamp(2.0 * (q_for_act - q_lo_t) / torch.clamp(q_hi_t - q_lo_t, min=1e-6) - 1.0, -1.0, 1.0)
+                forced_m = torch.where(
+                    pref_modes_t == STYLE_MODE_FLOW,
+                    torch.full_like(a_m, 0.8),
+                    torch.where(pref_modes_t == STYLE_MODE_PRESSURE, torch.full_like(a_m, -0.8), a_m),
+                )
+                eff_a_m = torch.where(
+                    in_seed,
+                    torch.where(mode_f_wm > 0.5, torch.full_like(a_m, 0.8), torch.full_like(a_m, -0.8)),
+                    forced_m,
+                )
+                rec_act[:, t, 1] = eff_a_q
+                rec_act[:, t, 2] = eff_a_y
+                rec_act[:, t, 3] = eff_a_m
+            else:
+                rec_act[:, t, 1] = eff_a_y
+
+            # Advance each episode's assigned fixed world-model member k_b by 1 tick.
+            wp_clamped = torch.clamp(cur_wp, 0.0, 510.0)
+            wm_in = torch.stack(
+                [
+                    cur_p * 0.1,
+                    cmd_p_wm * 0.1,
+                    cur_qp / 6.0,
+                    cmd_q_wm / 6.0,
+                    wp_clamped / 60.0,
+                    temp_norm_t,
+                    ones_b,
+                    mode_p_wm,
+                    mode_f_wm,
+                    zeros_b,
+                    zeros_b,
+                    zeros_b,
+                    ones_b,
+                    dose_norm_t,
+                ],
+                dim=-1,
+            )  # (B, 14)
+
+            proj = torch.bmm(wm_in.unsqueeze(1), in_w).squeeze(1) + in_b
+            p_mean = proj.mean(dim=-1, keepdim=True)
+            p_var = proj.var(dim=-1, unbiased=False, keepdim=True)
+            cur_h_wm = F.silu(((proj - p_mean) * torch.rsqrt(p_var + 1e-5)) * ln_w + ln_b)
+            for l_idx in range(wm.num_layers):
+                gi = torch.bmm(cur_h_wm.unsqueeze(1), w_ih[l_idx]).squeeze(1) + b_ih[l_idx]
+                gh = torch.bmm(wm_h[l_idx].unsqueeze(1), w_hh[l_idx]).squeeze(1) + b_hh[l_idx]
+                gi_r, gi_z, gi_n = gi.chunk(3, dim=-1)
+                gh_r, gh_z, gh_n = gh.chunk(3, dim=-1)
+                r_g = torch.sigmoid(gi_r + gh_r)
+                z_g = torch.sigmoid(gi_z + gh_z)
+                n_g = torch.tanh(gi_n + r_g * gh_n)
+                h_next = (1.0 - z_g) * n_g + z_g * wm_h[l_idx]
+                wm_h[l_idx] = torch.where(active.unsqueeze(-1), h_next, wm_h[l_idx])
+                cur_h_wm = wm_h[l_idx]
+
+            raw_wm = torch.bmm(cur_h_wm.unsqueeze(1), head_w).squeeze(1) + head_b  # (B, 9 or 10)
+            alpha_ctrl = torch.sigmoid(raw_wm[:, 1])
+            hs_gate = torch.exp(-wp_clamped * 0.05)
+            g_pump = F.softplus(raw_wm[:, 2])
+            q_fill = F.softplus(raw_wm[:, 7]) * hs_gate
+            q_flow_ctrl = torch.clamp(cur_qp + alpha_ctrl * (cmd_q_wm - cur_qp) + raw_wm[:, 8] * 1.5, 0.0, 15.0)
+            if wm.dual_limit_physics:
+                has_q_cap = (cmd_q_wm > 0.1).to(raw_wm.dtype)
+                has_p_cap = (cmd_p_wm > 0.1).to(raw_wm.dtype)
+                flow_headroom = torch.sigmoid(3.0 * (cmd_q_wm - cur_qp - 0.3))
+                dp_tgt = cmd_p_wm - cur_p
+                eff_dp_tgt = torch.clamp(dp_tgt, max=0.0) + torch.clamp(dp_tgt, min=0.0) * (
+                    1.0 - has_q_cap + has_q_cap * flow_headroom
+                )
+                p_free = torch.clamp(cur_p + (alpha_ctrl * mode_p_wm) * eff_dp_tgt + raw_wm[:, 0] * 2.0, 0.0, 15.0)
+                next_p = torch.clamp(
+                    p_free - (mode_f_wm * has_p_cap) * F.softplus((p_free - cmd_p_wm) * 2.0) * 0.5,
+                    0.0,
+                    15.0,
+                )
+            else:
+                next_p = torch.clamp(cur_p + (alpha_ctrl * mode_p_wm) * (cmd_p_wm - cur_p) + raw_wm[:, 0] * 2.0, 0.0, 15.0)
+            p_drive = next_p * torch.rsqrt(next_p + 1.0)
+            q_darcy_pump = g_pump * p_drive + q_fill
+            if wm.dual_limit_physics:
+                has_q_cap = (cmd_q_wm > 0.1).to(raw_wm.dtype)
+                q_darcy_pump = torch.clamp(
+                    q_darcy_pump - has_q_cap * F.softplus((q_darcy_pump - cmd_q_wm) * 2.0) * 0.5,
+                    0.0,
+                    15.0,
+                )
+            next_qp = (1.0 - mode_f_wm) * q_darcy_pump + mode_f_wm * q_flow_ctrl
+            if wm.dual_limit_physics:
+                sat_gate = 1.0 - hs_gate
+                non_p_mode = 1.0 - mode_p_wm
+                c_pass = torch.sigmoid(raw_wm[:, 9] - 1.5)
+                next_qb = F.softplus(raw_wm[:, 3]) * p_drive + non_p_mode * (c_pass * sat_gate * next_qp)
+            else:
+                next_qb = F.softplus(raw_wm[:, 3]) * p_drive
+            next_w = cur_w + next_qb * dt_s
+            next_wp = cur_wp + next_qp * dt_s
+
+            if t < max_seed:
+                next_p = torch.where(in_seed, seed_p_t[:, t + 1], next_p)
+                next_qp = torch.where(in_seed, seed_qp_t[:, t + 1], next_qp)
+                next_qb = torch.where(in_seed, seed_qb_t[:, t + 1], next_qb)
+                next_w = torch.where(in_seed, seed_w_t[:, t + 1], next_w)
+                next_wp = torch.where(in_seed, seed_wp_t[:, t + 1], next_wp)
+
+            cur_p = torch.where(active, next_p, cur_p)
+            cur_qp = torch.where(active, next_qp, cur_qp)
+            cur_qb = torch.where(active, next_qb, cur_qb)
+            cur_w = torch.where(active, next_w, cur_w)
+            cur_wp = torch.where(active, next_wp, cur_wp)
+            prev_p_cmd = torch.where(active, p_for_act, prev_p_cmd)
+            prev_q_cmd = torch.where(active, q_for_act, prev_q_cmd)
+            prev_y_cmd = torch.where(active, safe_y, prev_y_cmd)
+            prev_mode_flow = torch.where(active, mode_f_wm, prev_mode_flow)
+
+            rec_p_t[:, t + 1] = cur_p
+            rec_pt_t[:, t + 1] = cmd_p_wm
+            rec_qb_t[:, t + 1] = cur_qb
+            rec_w_t[:, t + 1] = cur_w
+
+            # Check adaptive yield-stop or max-time termination (only after seed prefix & min_steps).
+            hit_stop = active & (~in_seed) & (
+                (((t + 1) >= min_steps) & (cur_w >= safe_y))
+                | ((t + 1) >= max_steps)
+            )
+            end_step_t = torch.where(hit_stop, torch.full_like(end_step_t, t + 1), end_step_t)
+            active = active & (~hit_stop)
+
+        actor.train(was_actor_train)
+
+        # Single bulk GPU->CPU transfer after rollout finishes.
+        rec_p = rec_p_t.cpu().numpy()
+        rec_pt = rec_pt_t.cpu().numpy()
+        rec_qb = rec_qb_t.cpu().numpy()
+        rec_w = rec_w_t.cpu().numpy()
+        end_step = end_step_t.cpu().numpy()
+        safety_violations = int(safety_viol_ticks_t.item())
+
+        # Extract 22D physics+conductance features, score with frozen H3, and collect anti-hack stats.
+        obs_np = rec_obs.cpu().numpy()
+        act_np = rec_act.cpu().numpy()
+        episodes: list[ReplayEpisode] = []
+        rewards_np = np.zeros(b, dtype=np.float32)
+        shot_times = np.zeros(b, dtype=np.float32)
+        peak_ps = np.zeros(b, dtype=np.float32)
+        mean_ps = np.zeros(b, dtype=np.float32)
+        final_ws = np.zeros(b, dtype=np.float32)
+        ratios = np.zeros(b, dtype=np.float32)
+        mean_slews = np.zeros(b, dtype=np.float32)
+        max_zs = np.zeros(b, dtype=np.float32)
+
+        for i, c in enumerate(contexts):
+            t_len = int(max(2, min(end_step[i], max_steps)))
+            n_pts = t_len + 1
+            elapsed = np.arange(n_pts, dtype=np.float64) * dt_s
+            p_arr = rec_p[i, :n_pts]
+            pt_arr = rec_pt[i, :n_pts]
+            qb_arr = rec_qb[i, :n_pts]
+            w_arr = rec_w[i, :n_pts]
+            temp_arr = np.full(n_pts, float(temps[i]), dtype=np.float64)
+            valve_arr = np.ones(n_pts, dtype=np.uint8)
+            dose_i = float(doses[i])
+
+            feat22 = extract_reward_features_22d(
+                elapsed_s=elapsed,
+                pressure_bar=p_arr,
+                pressure_target_bar=pt_arr,
+                beverage_flow_gs=qb_arr,
+                weight_g=w_arr,
+                temperature_c=temp_arr,
+                valve_open=valve_arr,
+                dose_g=dose_i,
+                beverage_out_g=float(w_arr[-1]),
+                shot_time_s=float(elapsed[-1]),
+                roast_level_code=c.roast_level_code,
+            )
+            r_val = float(self.reward_artifact.score(feat22, c.history))
+            z_vec = standardize_reward_features(feat22.as_array()[None, :], self._med, self._sc)[0]
+
+            rew_arr = np.zeros(t_len, dtype=np.float32)
+            done_arr = np.zeros(t_len, dtype=np.float32)
+            rew_arr[-1] = r_val
+            done_arr[-1] = 1.0
+            episodes.append(
+                ReplayEpisode(
+                    obs=obs_np[i, :t_len].copy(),
+                    act=act_np[i, :t_len].copy(),
+                    rew=rew_arr,
+                    done=done_arr,
+                    hist_pair_feats=hist_feats_np[i].copy() if hist_feats_np is not None else None,
+                    hist_pair_log_conf=hist_lconf_np[i].copy() if hist_lconf_np is not None else None,
+                    hist_pair_mask=hist_mask_np[i].copy() if hist_mask_np is not None else None,
+                )
+            )
+            rewards_np[i] = r_val
+            shot_times[i] = float(elapsed[-1])
+            peak_ps[i] = float(np.max(p_arr))
+            mean_ps[i] = float(np.mean(p_arr))
+            final_ws[i] = float(w_arr[-1])
+            ratios[i] = float(w_arr[-1]) / max(dose_i, 1e-3)
+            mean_slews[i] = float(np.mean(np.abs(np.diff(pt_arr)) / dt_s)) if len(pt_arr) >= 2 else 0.0
+            max_zs[i] = float(np.max(np.abs(z_vec)))
+
+        return SimulatedRolloutBatch(
+            episodes=episodes,
+            h3_rewards=rewards_np,
+            shot_times_s=shot_times,
+            peak_pressures_bar=peak_ps,
+            mean_pressures_bar=mean_ps,
+            final_yields_g=final_ws,
+            brew_ratios=ratios,
+            mean_slews_bar_s=mean_slews,
+            max_abs_z_feats=max_zs,
+            safety_violations=safety_violations,
+            member_indices=k_np,
+        )
+
+
+def build_real_replay_episode(
+    ctx: PolicyShotContext,
+    safety: PolicySafetyConfig,
+    *,
+    dual_limit: bool = False,
+    reward_artifact: PreferenceRewardArtifact | None = None,
+) -> ReplayEpisode:
+    """Convert one real logged hydraulic shot + bean context into a NEUBAY ReplayEpisode."""
+    ep = ctx.episode
+    seq = ep.sequence
+    t_len = min(ep.step_count - 1, safety.max_shot_steps)
+    dt_s = float(ep.dt_s)
+    y_hint = float(ctx.target_yield_hint_g)
+    actual_yield = float(ep.terminal_yield_g) if ep.terminal_yield_g is not None else float(seq.weight_g[t_len])
+    b_ctx = ctx.bean_context.as_array()
+    live_dim = DUAL_POLICY_LIVE_OBS_DIM if dual_limit else POLICY_LIVE_OBS_DIM
+    act_dim = DUAL_POLICY_ACTION_DIM if dual_limit else POLICY_ACTION_DIM
+    obs_dim = live_dim + len(b_ctx)
+
+    obs = np.zeros((t_len, obs_dim), dtype=np.float32)
+    act = np.zeros((t_len, act_dim), dtype=np.float32)
+    rew = np.zeros(t_len, dtype=np.float32)
+    done = np.zeros(t_len, dtype=np.float32)
+
+    p_lo, p_hi = safety.effective_pressure_corridor(ctx.style_prior)
+    q_lo, q_hi = safety.effective_flow_corridor(ctx.style_prior)
+    prev_mode_flow = 1.0 if int(seq.pump_target_mode[0]) == PUMP_TARGET_MODE_FLOW else 0.0
+    prev_p_cmd = float(seq.pressure_bar[0])
+    q0_raw = float(seq.pump_flow_target_ml_s[0])
+    if 0.1 < q0_raw <= 10.0:
+        prev_q_cmd = float(np.clip(q0_raw, q_lo, q_hi))
+    elif prev_mode_flow > 0.5:
+        prev_q_cmd = float(np.clip(seq.pump_flow_ml_s[0], q_lo, q_hi))
+    else:
+        prev_q_cmd = float(q_hi)
+    y_stop_ref = float(np.clip(actual_yield, safety.min_yield_stop_g, safety.max_yield_stop_g))
+
+    for t in range(t_len):
+        live_vec = [
+            float(seq.pressure_bar[t]) / 10.0,
+            float(seq.pump_flow_ml_s[t]) / 6.0,
+            float(seq.beverage_flow_g_s[t]) / 4.0,
+            float(seq.weight_g[t]) / 50.0,
+            float(ep.water_pumped_ml[t]) / 60.0,
+            (float(seq.temperature_c[t]) - 90.0) / 10.0,
+            float(t * dt_s) / 60.0,
+            prev_p_cmd / 10.0,
+            y_stop_ref / 50.0,
+            float(seq.weight_g[t]) / max(y_hint, 1.0),
+        ]
+        if dual_limit:
+            live_vec.append(prev_q_cmd / 6.0)
+            live_vec.append(prev_mode_flow)
+        obs[t, :live_dim] = np.asarray(live_vec, dtype=np.float32)
+        obs[t, live_dim:] = b_ctx
+        is_flow_t1 = int(seq.pump_target_mode[t + 1]) == PUMP_TARGET_MODE_FLOW
+        p_raw = float(seq.pressure_target_bar[t + 1])
+        q_raw = float(seq.pump_flow_target_ml_s[t + 1])
+        if dual_limit:
+            if is_flow_t1:
+                # In Flow Mode, pressure_target <= 0.1 (e.g. Gaggimate `"pressure": 0`) means unconstrained ceiling.
+                q_cmd = q_raw if (0.1 < q_raw <= 10.0) else float(np.clip(seq.pump_flow_ml_s[t + 1], q_lo, q_hi))
+                p_cmd = p_raw if p_raw > 0.1 else float(p_hi)
+            else:
+                # In Pressure Mode, flow_target <= 0.1 means unconstrained flow ceiling (q_hi), NOT puck-limited flow.
+                p_cmd = p_raw if p_raw > 0.1 else float(seq.pressure_bar[t + 1])
+                q_cmd = q_raw if (0.1 < q_raw <= 10.0) else float(q_hi)
+            act[t] = safety.encode_dual_action_from_physical(
+                pressure_cap_bar=p_cmd,
+                flow_cap_ml_s=q_cmd,
+                yield_stop_g=y_stop_ref,
+                target_yield_hint_g=y_hint,
+                pump_target_mode=PUMP_TARGET_MODE_FLOW if is_flow_t1 else PUMP_TARGET_MODE_PRESSURE,
+                style_prior=ctx.style_prior,
+            )
+            prev_p_cmd = float(np.clip(p_cmd, p_lo, p_hi))
+            prev_q_cmd = float(np.clip(q_cmd, q_lo, q_hi))
+            prev_mode_flow = 1.0 if is_flow_t1 else 0.0
+        else:
+            p_cmd = p_raw if p_raw > 0.1 else float(seq.pressure_bar[t + 1])
+            act[t] = safety.encode_action_from_physical(
+                pressure_target_bar=p_cmd,
+                yield_stop_g=y_stop_ref,
+                target_yield_hint_g=y_hint,
+            )
+            prev_p_cmd = p_cmd
+
+    rew[-1] = float(ctx.human_h3_reward)
+    done[-1] = 1.0
+    hf = ctx.hist_pair_feats
+    hlc = ctx.hist_pair_log_conf
+    hm = ctx.hist_pair_mask
+    if (
+        hf is None
+        and uses_history_set_encoder(ctx.bean_context.history_encoding_mode)
+        and reward_artifact is not None
+    ):
+        hf, hlc, hm = extract_history_pair_tensors(
+            reward_artifact,
+            ctx.history,
+            history_encoding_mode=ctx.bean_context.history_encoding_mode,
+        )
+    return ReplayEpisode(
+        obs=obs,
+        act=act,
+        rew=rew,
+        done=done,
+        hist_pair_feats=hf.copy() if hf is not None else None,
+        hist_pair_log_conf=hlc.copy() if hlc is not None else None,
+        hist_pair_mask=hm.copy() if hm is not None else None,
+    )
+
+
+def compute_human_audit(
+    contexts: Sequence[PolicyShotContext],
+    reward_artifact: PreferenceRewardArtifact,
+) -> AntiHackAuditMetrics:
+    """Compute baseline real-human shot realism statistics for side-by-side anti-hack comparison."""
+    med = np.asarray(reward_artifact.feature_median, dtype=np.float32)
+    sc = np.asarray(reward_artifact.feature_scale, dtype=np.float32)
+    times, peak_ps, mean_ps, yields, ratios, slews, max_zs = [], [], [], [], [], [], []
+    for c in contexts:
+        ep = c.episode
+        seq = ep.sequence
+        dt_s = float(ep.dt_s)
+        n = ep.step_count
+        elapsed = np.arange(n, dtype=np.float64) * dt_s
+        p = seq.pressure_bar
+        pt = np.where(seq.pressure_target_bar > 0.1, seq.pressure_target_bar, p)
+        w_end = float(ep.terminal_yield_g) if ep.terminal_yield_g is not None else float(np.max(seq.weight_g))
+        dose = float(ep.dose_in_g or 18.0)
+        feat22 = extract_reward_features_22d(
+            elapsed_s=elapsed,
+            pressure_bar=p,
+            pressure_target_bar=seq.pressure_target_bar,
+            beverage_flow_gs=seq.beverage_flow_g_s,
+            weight_g=seq.weight_g,
+            temperature_c=seq.temperature_c,
+            valve_open=seq.valve_open,
+            dose_g=dose,
+            beverage_out_g=w_end,
+            shot_time_s=float(elapsed[-1]),
+            roast_level_code=c.roast_level_code,
+        )
+        z = standardize_reward_features(feat22.as_array()[None, :], med, sc)[0]
+        times.append(float(elapsed[-1]))
+        peak_ps.append(float(np.max(p)))
+        mean_ps.append(float(np.mean(p)))
+        yields.append(w_end)
+        ratios.append(w_end / max(dose, 1e-3))
+        slews.append(float(np.mean(np.abs(np.diff(pt)) / dt_s)) if len(pt) >= 2 else 0.0)
+        max_zs.append(float(np.max(np.abs(z))))
+    return AntiHackAuditMetrics(
+        shot_time_s=DistributionSummary.from_values(times),
+        peak_pressure_bar=DistributionSummary.from_values(peak_ps),
+        mean_pressure_bar=DistributionSummary.from_values(mean_ps),
+        final_yield_g=DistributionSummary.from_values(yields),
+        brew_ratio=DistributionSummary.from_values(ratios),
+        mean_slew_bar_s=DistributionSummary.from_values(slews),
+        max_abs_z_feat=DistributionSummary.from_values(max_zs),
+        safety_violations=0,
+    )
+
+
+def _collate_replay_episodes(
+    episodes: Sequence[ReplayEpisode],
+    device: torch.device,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    b = len(episodes)
+    t_max = max(ep.obs.shape[0] for ep in episodes)
+    obs_dim = episodes[0].obs.shape[1]
+    act_dim = episodes[0].act.shape[1]
+    obs = np.zeros((b, t_max, obs_dim), dtype=np.float32)
+    act = np.zeros((b, t_max, act_dim), dtype=np.float32)
+    rew = np.zeros((b, t_max), dtype=np.float32)
+    done = np.zeros((b, t_max), dtype=np.float32)
+    mask = np.zeros((b, t_max), dtype=np.float32)
+    for i, ep in enumerate(episodes):
+        l = ep.obs.shape[0]
+        obs[i, :l] = ep.obs
+        act[i, :l] = ep.act
+        rew[i, :l] = ep.rew
+        done[i, :l] = ep.done
+        mask[i, :l] = 1.0
+    has_hist = episodes[0].hist_pair_feats is not None
+    if has_hist:
+        hf = np.stack([ep.hist_pair_feats for ep in episodes], axis=0).astype(np.float32)  # type: ignore[arg-type]
+        hlc = np.stack([ep.hist_pair_log_conf for ep in episodes], axis=0).astype(np.float32)  # type: ignore[arg-type]
+        hm = np.stack([ep.hist_pair_mask for ep in episodes], axis=0).astype(np.float32)  # type: ignore[arg-type]
+        hf_t: torch.Tensor | None = torch.from_numpy(hf).to(device)
+        hlc_t: torch.Tensor | None = torch.from_numpy(hlc).to(device)
+        hm_t: torch.Tensor | None = torch.from_numpy(hm).to(device)
+    else:
+        hf_t = hlc_t = hm_t = None
+    return (
+        torch.from_numpy(obs).to(device),
+        torch.from_numpy(act).to(device),
+        torch.from_numpy(rew).to(device),
+        torch.from_numpy(done).to(device),
+        torch.from_numpy(mask).to(device),
+        hf_t,
+        hlc_t,
+        hm_t,
+    )
+
+
+def compute_redq_td_lambda_targets(
+    rew: torch.Tensor,        # (B, T)
+    done: torch.Tensor,       # (B, T)
+    v_next: torch.Tensor,     # (B, T) bootstrapped V(s_{t+1}) = min_M Q_targ(s_{t+1}, a') - alpha * log_pi
+    *,
+    gamma: float,
+    td_lambda: float,
+) -> torch.Tensor:
+    """Compute exact backward REDQ TD(lambda) targets over padded episode sequences `(B, T)`."""
+    b, t_len = rew.shape
+    targets = torch.zeros_like(rew)
+    g_next = torch.zeros(b, device=rew.device, dtype=rew.dtype)
+    for t in range(t_len - 1, -1, -1):
+        not_done = 1.0 - done[:, t]
+        v_t1 = v_next[:, t]
+        g_cur = rew[:, t] + gamma * not_done * ((1.0 - td_lambda) * v_t1 + td_lambda * g_next)
+        targets[:, t] = g_cur
+        g_next = g_cur
+    return targets
+
+
+_CANONICAL_LOCKED_STYLE_PRESETS = (
+    BrewStylePrior.soup(),
+    BrewStylePrior.modern_turbo(),
+    BrewStylePrior.classic_9bar(),
+    BrewStylePrior.ristretto(),
+)
+
+
+def sample_training_style_prior(
+    ctx: PolicyShotContext,
+    rng: np.random.Generator,
+    *,
+    cold_randomization_prob: float = 0.50,
+    warm_randomization_prob: float = 0.20,
+    continuous_corridor_prob: float = 0.50,
+) -> tuple[BrewStylePrior | None, bool]:
+    """Sample a physically consistent Starting Profile corridor for Dual-Limit training rollouts.
+
+    Returns `(style_prior_or_None, override_yield_hint)`:
+      - Cold Beans (`hist == 0`): randomly sample canonical presets or continuous corridors across the
+        full feasible espresso space (`[0.5..10.5 bar] x [0.4..8.0 mL/s] x [1.3x..4.5x]`).
+      - Warm Beans (`hist >= 1`): mostly preserve `Open Adaptive`, and when sampling a restricted
+        corridor ONLY select presets or continuous envelopes containing the bean's winning pressures.
+    """
+    is_warm = bool(ctx.history.comparisons)
+    if not is_warm:
+        if rng.random() >= cold_randomization_prob:
+            return None, False
+        if rng.random() >= continuous_corridor_prob:
+            sp = _CANONICAL_LOCKED_STYLE_PRESETS[int(rng.integers(0, len(_CANONICAL_LOCKED_STYLE_PRESETS)))]
+            return sp, True
+        min_p = float(rng.uniform(0.5, 2.5))
+        max_p = float(rng.uniform(max(min_p + 1.5, 2.0), 10.5))
+        min_q = float(rng.uniform(0.4, 2.0))
+        max_q = float(rng.uniform(max(min_q + 1.0, 2.0), 8.0))
+        ratio = float(rng.uniform(1.3, 4.5))
+        mode = int(rng.choice((STYLE_MODE_ADAPTIVE, STYLE_MODE_PRESSURE, STYLE_MODE_FLOW)))
+        return (
+            BrewStylePrior(
+                "rand_cold",
+                min_pressure_bar=min_p,
+                max_pressure_bar=max_p,
+                min_flow_ml_s=min_q,
+                max_flow_ml_s=max_q,
+                default_brew_ratio=ratio,
+                primary_pump_mode=mode,
+            ),
+            True,
+        )
+
+    if rng.random() >= warm_randomization_prob:
+        return None, False
+    win_peaks = [float(obs.winner_features.values[9]) for obs in ctx.history.comparisons]
+    win_ratios = [float(obs.winner_features.values[0]) for obs in ctx.history.comparisons]
+    med_p = float(np.clip(np.median(win_peaks), 0.5, 10.5))
+    med_r = float(np.clip(np.median(win_ratios), 1.2, 4.5))
+    consistent: list[BrewStylePrior] = []
+    for sp in _CANONICAL_LOCKED_STYLE_PRESETS:
+        if sp.style_id == "soup_low_pressure" and med_p <= 3.5:
+            consistent.append(sp)
+        elif sp.style_id == "modern_turbo" and 3.5 < med_p <= 6.5:
+            consistent.append(sp)
+        elif sp.style_id == "classic_9bar" and med_p >= 6.5:
+            consistent.append(sp)
+        elif sp.style_id == "ristretto" and med_p >= 6.0 and med_r <= 2.0:
+            consistent.append(sp)
+    if consistent and rng.random() >= continuous_corridor_prob:
+        return consistent[int(rng.integers(0, len(consistent)))], False
+    min_p_hi = min(2.5, max(0.5, med_p - 0.5))
+    min_p = float(rng.uniform(0.5, min_p_hi)) if min_p_hi > 0.5 + 1e-6 else 0.5
+    max_p_lo = min(10.5, max(min_p + 1.5, med_p + 0.5))
+    max_p = float(rng.uniform(max_p_lo, 10.5)) if max_p_lo < 10.5 - 1e-6 else 10.5
+    min_q = float(rng.uniform(0.4, 2.0))
+    max_q = float(rng.uniform(max(min_q + 1.0, 2.5), 8.0))
+    ratio = float(np.clip(med_r * float(rng.uniform(0.85, 1.15)), 1.2, 4.5))
+    return (
+        BrewStylePrior(
+            "rand_warm",
+            min_pressure_bar=min_p,
+            max_pressure_bar=max_p,
+            min_flow_ml_s=min_q,
+            max_flow_ml_s=max_q,
+            default_brew_ratio=ratio,
+            primary_pump_mode=STYLE_MODE_ADAPTIVE,
+        ),
+        False,
+    )
+
+
+def build_training_style_pools(
+    train_contexts: Sequence[PolicyShotContext],
+) -> dict[str, list[tuple[PolicyShotContext, RewardShotFeatures]]]:
+    """Partition strictly-training contexts into physical espresso style pools for bracketed rollout synthesis."""
+    pools: dict[str, list[tuple[PolicyShotContext, RewardShotFeatures]]] = {
+        "soup": [],
+        "turbo": [],
+        "mid": [],
+        "classic": [],
+        "ristretto": [],
+        "all": [],
+    }
+    for c in train_contexts:
+        ep = c.episode
+        seq = ep.sequence
+        n = ep.step_count
+        if n < 8:
+            continue
+        dt_s = float(ep.dt_s)
+        elapsed = np.arange(n, dtype=np.float64) * dt_s
+        w_end = float(ep.terminal_yield_g) if ep.terminal_yield_g is not None else float(np.max(seq.weight_g))
+        dose = float(ep.dose_in_g or 18.0)
+        try:
+            f22 = extract_reward_features_22d(
+                elapsed_s=elapsed,
+                pressure_bar=seq.pressure_bar,
+                pressure_target_bar=seq.pressure_target_bar,
+                beverage_flow_gs=seq.beverage_flow_g_s,
+                weight_g=seq.weight_g,
+                temperature_c=seq.temperature_c,
+                valve_open=seq.valve_open,
+                dose_g=dose,
+                beverage_out_g=w_end,
+                shot_time_s=float(elapsed[-1]),
+                roast_level_code=c.roast_level_code,
+            )
+        except ValueError:
+            continue
+        item = (c, f22)
+        pools["all"].append(item)
+        ratio = float(f22.values[0])
+        peak_p = float(f22.values[9])
+        if peak_p <= 3.5 and ratio >= 2.4:
+            pools["soup"].append(item)
+        elif 3.8 <= peak_p <= 6.7 and 2.0 <= ratio <= 3.3:
+            pools["turbo"].append(item)
+        elif 6.7 < peak_p <= 8.3:
+            pools["mid"].append(item)
+        elif peak_p >= 8.5 and 1.65 <= ratio <= 2.4:
+            pools["classic"].append(item)
+        if peak_p >= 6.0 and ratio <= 1.65:
+            pools["ristretto"].append(item)
+    return pools
+
+
+_BRACKET_TARGET_WEIGHTS: tuple[tuple[str, float], ...] = (
+    ("turbo", 0.30),
+    ("mid", 0.20),
+    ("soup", 0.20),
+    ("classic", 0.15),
+    ("ristretto", 0.15),
+)
+
+
+def sample_bracketed_training_context(
+    style_pools: dict[str, list[tuple[PolicyShotContext, RewardShotFeatures]]],
+    *,
+    reward_artifact: PreferenceRewardArtifact,
+    safety: PolicySafetyConfig,
+    rng: np.random.Generator,
+    dual_limit: bool,
+    history_encoding_mode: str,
+) -> PolicyShotContext | None:
+    """Synthesize one leak-free train-only bracketed/cross-style context in Open Adaptive mode.
+
+    Draws winners and both-sided contrasting losers strictly from `train_contexts` style pools so
+    the Actor experiences peaked interior optima (e.g. Modern Turbo preferred over BOTH Classic and SOUP)
+    as well as 1-pair soft-seed histories, scored purely by the frozen H3 reward model.
+    """
+    avail = [(name, w) for name, w in _BRACKET_TARGET_WEIGHTS if len(style_pools.get(name, ())) >= 2]
+    if len(avail) < 2:
+        return None
+    names = [n for n, _ in avail]
+    weights = np.asarray([w for _, w in avail], dtype=np.float64)
+    weights = weights / np.sum(weights)
+    target = str(rng.choice(names, p=weights))
+    win_pool = style_pools[target]
+
+    # Pick contrasting loser pools (both higher & lower pressure for interior styles!).
+    if target == "turbo":
+        hi_losers = style_pools["classic"] or style_pools["mid"]
+        lo_losers = style_pools["soup"]
+    elif target == "mid":
+        hi_losers = style_pools["classic"]
+        lo_losers = style_pools["soup"] or style_pools["turbo"]
+    elif target == "soup":
+        hi_losers = style_pools["classic"] or style_pools["mid"]
+        lo_losers = style_pools["turbo"] or hi_losers
+    elif target == "classic":
+        hi_losers = style_pools["soup"] or style_pools["turbo"]
+        lo_losers = style_pools["turbo"] or hi_losers
+    else:  # ristretto
+        hi_losers = style_pools["soup"] or style_pools["turbo"]
+        lo_losers = style_pools["turbo"] or style_pools["classic"] or hi_losers
+
+    if not hi_losers and not lo_losers:
+        return None
+    if not hi_losers:
+        hi_losers = lo_losers
+    if not lo_losers:
+        lo_losers = hi_losers
+
+    # 70% multi-pair two-sided bracket (n=2..6), 30% single-sided / soft-seed (n=1..4).
+    two_sided = bool(rng.random() < 0.70)
+    n_pairs = int(rng.integers(2, 7)) if two_sided else int(rng.integers(1, 5))
+    one_side_pool = hi_losers if rng.random() < 0.65 else lo_losers
+
+    obs_list: list[HistoricalPreferenceObservation] = []
+    prior_feats: list[RewardShotFeatures] = []
+    for k in range(n_pairs):
+        w_feat = win_pool[int(rng.integers(0, len(win_pool)))][1]
+        if two_sided:
+            l_pool = hi_losers if (k % 2 == 0) else lo_losers
+        else:
+            l_pool = one_side_pool
+        l_feat = l_pool[int(rng.integers(0, len(l_pool)))][1]
+        conf = float(rng.uniform(0.4, 1.3))
+        obs_list.append(HistoricalPreferenceObservation(w_feat, l_feat, confidence=conf))
+        prior_feats.append(w_feat)
+        prior_feats.append(l_feat)
+
+    synth_hist = BeanPreferenceHistory(comparisons=tuple(obs_list), prior_shot_features=tuple(prior_feats))
+
+    # 75% matching-style training puck (physically compatible grind), 25% any random training puck.
+    all_pool = style_pools["all"]
+    if rng.random() < 0.75:
+        base_ctx = win_pool[int(rng.integers(0, len(win_pool)))][0]
+    else:
+        base_ctx = all_pool[int(rng.integers(0, len(all_pool)))][0]
+
+    dose_g = float(base_ctx.episode.dose_in_g or 18.0)
+    y_hint = nominal_yield_for_dose(
+        dose_g,
+        min_yield_g=safety.min_yield_stop_g,
+        max_yield_g=safety.max_yield_stop_g,
+    )
+    sp = BrewStylePrior.open_adaptive() if dual_limit else None
+    b_ctx = build_bean_taste_context(
+        reward_artifact,
+        synth_hist,
+        dose_in_g=dose_g,
+        target_yield_hint_g=y_hint,
+        roast_level_code=base_ctx.roast_level_code,
+        style_prior=sp,
+        history_encoding_mode=history_encoding_mode,
+    )
+    hf = hlc = hm = None
+    if uses_history_set_encoder(history_encoding_mode):
+        hf, hlc, hm = extract_history_pair_tensors(
+            reward_artifact,
+            synth_hist,
+            history_encoding_mode=history_encoding_mode,
+        )
+    return PolicyShotContext(
+        episode_id=f"bracket_{target}_{base_ctx.episode_id}",
+        user_id=base_ctx.user_id,
+        episode=base_ctx.episode,
+        history=synth_hist,
+        roast_level_code=base_ctx.roast_level_code,
+        target_yield_hint_g=y_hint,
+        bean_context=b_ctx,
+        human_h3_reward=base_ctx.human_h3_reward,
+        style_prior=sp,
+        hist_pair_feats=hf,
+        hist_pair_log_conf=hlc,
+        hist_pair_mask=hm,
+    )
+
+
+class NeubayActorCriticTrainer:
+    """Recurrent REDQ NEUBAY Actor-Critic trainer across all K=100 world models + frozen H3 reward."""
+
+    def __init__(self, config: NeubayTrainingConfig | None = None) -> None:
+        self.config = config or NeubayTrainingConfig()
+        self.eval_history: list[tuple[int, int, NeubayPolicyEvalMetrics]] = []
+
+    def train_and_evaluate(
+        self,
+        *,
+        world_model: VectorizedHydraulicGRUEnsemble,
+        reward_artifact: PreferenceRewardArtifact,
+        train_contexts: Sequence[PolicyShotContext],
+        eval_contexts: Sequence[PolicyShotContext],
+        progress_callback: Callable[[str], None] | None = None,
+    ) -> tuple[NeubayActorArtifact, NeubayPolicyEvalMetrics]:
+        if not train_contexts or not eval_contexts:
+            raise ValueError("train_contexts and eval_contexts must both be non-empty")
+
+        self.eval_history = []
+        cfg = self.config
+        device = resolve_torch_device(cfg.device)
+        torch.manual_seed(cfg.seed)
+        if device.type == "cuda":
+            torch.cuda.manual_seed_all(cfg.seed)
+        rng = np.random.default_rng(cfg.seed)
+
+        obs_dim = policy_obs_dim(
+            reward_artifact.emb_dim,
+            dual_limit=cfg.dual_limit,
+            history_encoding_mode=cfg.history_encoding_mode,
+            history_set_out_dim=cfg.history_set_out_dim,
+        )
+        act_dim = DUAL_POLICY_ACTION_DIM if cfg.dual_limit else POLICY_ACTION_DIM
+        live_dim = DUAL_POLICY_LIVE_OBS_DIM if cfg.dual_limit else POLICY_LIVE_OBS_DIM
+        actor = RecurrentTanhGaussianActor(
+            obs_dim=obs_dim,
+            rnn_hidden_dim=cfg.rnn_hidden_dim,
+            mlp_hidden_dim=cfg.mlp_hidden_dim,
+            skip_bean_context=cfg.skip_bean_context,
+            dual_limit=cfg.dual_limit,
+            h3_emb_dim=reward_artifact.emb_dim,
+            history_encoding_mode=cfg.history_encoding_mode,
+            history_set_hidden_dim=cfg.history_set_hidden_dim,
+            history_set_out_dim=cfg.history_set_out_dim,
+        ).to(device)
+        critic = VectorizedRedqCriticEnsemble(
+            obs_dim=obs_dim,
+            rnn_hidden_dim=cfg.rnn_hidden_dim,
+            mlp_hidden_dim=cfg.mlp_hidden_dim,
+            ensemble_size=cfg.critic_ensemble_size,
+            skip_bean_context=cfg.skip_bean_context,
+            dual_limit=cfg.dual_limit,
+            h3_emb_dim=reward_artifact.emb_dim,
+            history_encoding_mode=cfg.history_encoding_mode,
+            history_set_hidden_dim=cfg.history_set_hidden_dim,
+            history_set_out_dim=cfg.history_set_out_dim,
+        ).to(device)
+        target_critic = copy.deepcopy(critic).to(device)
+        for p in target_critic.parameters():
+            p.requires_grad_(False)
+
+        actor_opt = torch.optim.AdamW(
+            [
+                {"params": actor.encoder.parameters(), "lr": cfg.rnn_lr},
+                {"params": actor.head_parameters(), "lr": cfg.actor_lr},
+            ],
+            weight_decay=1e-4,
+        )
+        total_grad_steps = cfg.total_iterations * cfg.updates_per_iteration
+        actor_sched = torch.optim.lr_scheduler.CosineAnnealingLR(actor_opt, T_max=max(1, total_grad_steps), eta_min=0.0)
+
+        critic_opt = torch.optim.AdamW(
+            [
+                {"params": critic.encoder.parameters(), "lr": cfg.rnn_lr},
+                {"params": critic.head_parameters(), "lr": cfg.critic_lr},
+            ],
+            weight_decay=1e-4,
+        )
+
+        target_entropy = -float(act_dim)
+        log_alpha = torch.tensor(math.log(cfg.initial_alpha), dtype=torch.float32, device=device, requires_grad=True)
+        alpha_opt = torch.optim.Adam([log_alpha], lr=cfg.alpha_lr)
+
+        simulator = NeubayClosedLoopSimulator(
+            world_model=world_model,
+            reward_artifact=reward_artifact,
+            safety_config=cfg.safety,
+            device=device,
+        )
+
+        # Populate real logged episode replay buffer (ratio kappa in NEUBAY).
+        real_buffer: list[ReplayEpisode] = [
+            build_real_replay_episode(
+                c,
+                cfg.safety,
+                dual_limit=cfg.dual_limit,
+                reward_artifact=reward_artifact,
+            )
+            for c in train_contexts
+        ]
+        style_pools = (
+            build_training_style_pools(train_contexts)
+            if float(cfg.bracketed_history_prob) > 0.0
+            else None
+        )
+        warm_train_indices = np.asarray(
+            [i for i, c in enumerate(train_contexts) if c.bean_context.history_pair_count > 0],
+            dtype=np.int64,
+        )
+        cold_train_indices = np.asarray(
+            [i for i, c in enumerate(train_contexts) if c.bean_context.history_pair_count == 0],
+            dtype=np.int64,
+        )
+        soup_train_indices = np.asarray(
+            [i for i, c in enumerate(train_contexts) if float(np.max(c.episode.sequence.pressure_bar)) <= 3.8],
+            dtype=np.int64,
+        )
+        use_balanced_hist = (
+            cfg.history_sample_prob is not None
+            and len(warm_train_indices) > 0
+            and len(cold_train_indices) > 0
+        )
+        use_soup_boost = (
+            cfg.soup_sample_prob is not None
+            and float(cfg.soup_sample_prob) > 0.0
+            and len(soup_train_indices) > 0
+        )
+        model_buffer: list[ReplayEpisode] = []
+
+        def _sample_train_indices(n: int) -> np.ndarray:
+            n_soup = int(round(n * float(cfg.soup_sample_prob))) if use_soup_boost else 0
+            n_soup = min(max(0, n_soup), n)
+            n_rem = n - n_soup
+            parts: list[np.ndarray] = []
+            if n_soup > 0:
+                parts.append(soup_train_indices[rng.integers(0, len(soup_train_indices), size=n_soup)])
+            if n_rem > 0:
+                if not use_balanced_hist:
+                    parts.append(rng.integers(0, len(train_contexts), size=n_rem))
+                else:
+                    n_warm = min(max(0, int(round(n_rem * float(cfg.history_sample_prob)))), n_rem)
+                    n_cold = n_rem - n_warm
+                    if n_warm > 0:
+                        parts.append(warm_train_indices[rng.integers(0, len(warm_train_indices), size=n_warm)])
+                    if n_cold > 0:
+                        parts.append(cold_train_indices[rng.integers(0, len(cold_train_indices), size=n_cold)])
+            out = np.concatenate(parts, axis=0)
+            rng.shuffle(out)
+            return out
+
+        def _sample_contexts(n: int) -> list[PolicyShotContext]:
+            idxs = _sample_train_indices(n)
+            sampled = [train_contexts[int(i)] for i in idxs]
+            if not cfg.dual_limit and float(cfg.bracketed_history_prob) <= 0.0:
+                return sampled
+            # Condition imagined rollouts across canonical presets + continuous valid corridors
+            # (+ optional leak-free train-only bracketed interior-style histories):
+            # Cold Beans explore all styles freely; Warm Beans stay mostly Open Adaptive and only
+            # receive corridors physically consistent with their winning shots.
+            out_ctxs: list[PolicyShotContext] = []
+            cold_p = float(cfg.style_randomization_prob) if cfg.dual_limit else 0.0
+            warm_p = 0.4 * cold_p
+            brack_p = float(cfg.bracketed_history_prob)
+            for c in sampled:
+                if style_pools is not None and brack_p > 0.0 and rng.random() < brack_p:
+                    synth = sample_bracketed_training_context(
+                        style_pools,
+                        reward_artifact=reward_artifact,
+                        safety=cfg.safety,
+                        rng=rng,
+                        dual_limit=cfg.dual_limit,
+                        history_encoding_mode=cfg.history_encoding_mode,
+                    )
+                    if synth is not None:
+                        out_ctxs.append(synth)
+                        continue
+                if not cfg.dual_limit or cold_p <= 0.0:
+                    out_ctxs.append(c)
+                    continue
+                sp, override_y = sample_training_style_prior(
+                    c,
+                    rng,
+                    cold_randomization_prob=cold_p,
+                    warm_randomization_prob=warm_p,
+                    continuous_corridor_prob=0.50,
+                )
+                if sp is not None:
+                    dose_g = float(c.episode.dose_in_g or 18.0)
+                    y_hint = (
+                        sp.suggested_yield_g(
+                            dose_g,
+                            min_yield_g=cfg.safety.min_yield_stop_g,
+                            max_yield_g=cfg.safety.max_yield_stop_g,
+                        )
+                        if override_y
+                        else float(c.target_yield_hint_g)
+                    )
+                    b_ctx = build_bean_taste_context(
+                        reward_artifact,
+                        c.history,
+                        dose_in_g=dose_g,
+                        target_yield_hint_g=y_hint,
+                        roast_level_code=c.roast_level_code,
+                        style_prior=sp,
+                        history_encoding_mode=cfg.history_encoding_mode,
+                    )
+                    out_ctxs.append(
+                        PolicyShotContext(
+                            episode_id=c.episode_id,
+                            user_id=c.user_id,
+                            episode=c.episode,
+                            history=c.history,
+                            roast_level_code=c.roast_level_code,
+                            target_yield_hint_g=y_hint,
+                            bean_context=b_ctx,
+                            human_h3_reward=c.human_h3_reward,
+                            style_prior=sp,
+                            hist_pair_feats=c.hist_pair_feats,
+                            hist_pair_log_conf=c.hist_pair_log_conf,
+                            hist_pair_mask=c.hist_pair_mask,
+                        )
+                    )
+                else:
+                    out_ctxs.append(c)
+            return out_ctxs
+
+        # Precompute fixed unseen-user evaluation subset & human baseline audit once.
+        eval_sub = list(eval_contexts)
+        if len(eval_sub) > cfg.eval_episode_count:
+            eval_idxs = np.linspace(0, len(eval_sub) - 1, num=cfg.eval_episode_count, dtype=np.int64)
+            eval_sub = [eval_sub[int(i)] for i in eval_idxs]
+        human_audit = compute_human_audit(eval_sub, reward_artifact)
+
+        # Warm-up model replay buffer with initial K=100 rollouts.
+        for _ in range(cfg.warmup_rollout_batches):
+            rb = simulator.rollout_batch(
+                actor,
+                _sample_contexts(cfg.rollout_batch_size),
+                rng=rng,
+                deterministic=False,
+                seed_prefix_prob=cfg.seed_prefix_prob,
+                max_seed_prefix_steps=cfg.max_seed_prefix_steps,
+                ou_rho_pressure=cfg.ou_rho_pressure,
+                ou_rho_flow=cfg.ou_rho_flow,
+                ou_rho_yield=cfg.ou_rho_yield,
+                ou_rho_mode=cfg.ou_rho_mode,
+            )
+            model_buffer.extend(rb.episodes)
+        if len(model_buffer) > cfg.max_model_buffer_episodes:
+            model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
+
+        grad_steps = 0
+        for it in range(1, cfg.total_iterations + 1):
+            # 1. Collect one fresh batch of closed-loop single-member K=100 simulated episodes.
+            roll_batch = simulator.rollout_batch(
+                actor,
+                _sample_contexts(cfg.rollout_batch_size),
+                rng=rng,
+                deterministic=False,
+                seed_prefix_prob=cfg.seed_prefix_prob,
+                max_seed_prefix_steps=cfg.max_seed_prefix_steps,
+                ou_rho_pressure=cfg.ou_rho_pressure,
+                ou_rho_flow=cfg.ou_rho_flow,
+                ou_rho_yield=cfg.ou_rho_yield,
+                ou_rho_mode=cfg.ou_rho_mode,
+            )
+            model_buffer.extend(roll_batch.episodes)
+            if len(model_buffer) > cfg.max_model_buffer_episodes:
+                model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
+
+            c_loss_acc = 0.0
+            a_loss_acc = 0.0
+
+            # 2. Run REDQ + TD(lambda) off-policy recurrent updates over mixed real/model batches.
+            actor.train()
+            critic.train()
+            for _ in range(cfg.updates_per_iteration):
+                n_real = int(round(cfg.train_batch_size * cfg.real_data_ratio))
+                n_real = min(max(0, n_real), cfg.train_batch_size)
+                n_model = cfg.train_batch_size - n_real
+
+                batch_eps: list[ReplayEpisode] = []
+                if n_real > 0 and real_buffer:
+                    r_idxs = _sample_train_indices(n_real)
+                    batch_eps.extend(real_buffer[int(i)] for i in r_idxs)
+                if n_model > 0 and model_buffer:
+                    m_idxs = rng.integers(0, len(model_buffer), size=n_model)
+                    batch_eps.extend(model_buffer[int(i)] for i in m_idxs)
+                if not batch_eps:
+                    continue
+
+                obs_b, act_b, rew_b, done_b, mask_b, hf_b, hlc_b, hm_b = _collate_replay_episodes(batch_eps, device)
+                denom = mask_b.sum().clamp_min(1.0)
+                alpha_val = torch.exp(log_alpha).detach()
+
+                # Single actor sequence forward pass per update: detached for REDQ TD targets, kept live for actor loss.
+                pi_act, pi_lp, _ = actor.sample_sequence(obs_b, hf_b, hlc_b, hm_b)
+
+                # Compute REDQ in-target min across M=2 random target critics + TD(lambda) targets.
+                with torch.no_grad():
+                    q_targ_all, _ = target_critic.forward_sequence(obs_b, pi_act.detach(), hf_b, hlc_b, hm_b)  # (E_Q, B, T)
+                    sub_idx = torch.randperm(cfg.critic_ensemble_size, device=device)[: cfg.redq_subset_size]
+                    q_sub_min = q_targ_all.index_select(0, sub_idx).min(dim=0).values  # (B, T)
+                    v_all = q_sub_min - alpha_val * pi_lp.detach()  # (B, T)
+                    v_next = torch.zeros_like(v_all)
+                    v_next[:, :-1] = v_all[:, 1:]
+                    td_targets = compute_redq_td_lambda_targets(
+                        rew_b * float(cfg.reward_scale),
+                        done_b,
+                        v_next,
+                        gamma=cfg.gamma,
+                        td_lambda=cfg.td_lambda,
+                    )
+
+                # Critic update across all E_Q=10 heads (independent critic history encoder).
+                critic_opt.zero_grad(set_to_none=True)
+                critic_full_obs = critic.full_obs_sequence(obs_b, hf_b, hlc_b, hm_b)
+                q_pred_all, z_critic = critic.forward_sequence(critic_full_obs, act_b)  # (E_Q, B, T)
+                td_exp = td_targets.unsqueeze(0).expand_as(q_pred_all)
+                m_exp = mask_b.unsqueeze(0).expand_as(q_pred_all)
+                critic_loss = (F.mse_loss(q_pred_all, td_exp, reduction="none") * m_exp).sum() / (
+                    denom * float(cfg.critic_ensemble_size)
+                )
+                if not torch.isfinite(critic_loss):
+                    raise RuntimeError("non-finite REDQ critic loss encountered")
+                critic_loss.backward()
+                torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.grad_clip_norm)
+                critic_opt.step()
+
+                # Actor update: maximize mean Q across ALL E_Q=10 critics - alpha * log_pi (critic encoders detached).
+                actor_opt.zero_grad(set_to_none=True)
+                for p in critic.parameters():
+                    p.requires_grad_(False)
+                bean_ctx_b = critic_full_obs[..., live_dim:].detach() if cfg.skip_bean_context else None
+                q_pi_mean = critic.q_from_latent(z_critic.detach(), pi_act, bean_ctx_b).mean(dim=0)  # (B, T)
+                actor_loss = ((alpha_val * pi_lp - q_pi_mean) * mask_b).sum() / denom
+                if not torch.isfinite(actor_loss):
+                    raise RuntimeError("non-finite REDQ actor loss encountered")
+                actor_loss.backward()
+                torch.nn.utils.clip_grad_norm_(actor.parameters(), cfg.grad_clip_norm)
+                actor_opt.step()
+                actor_sched.step()
+                for p in critic.parameters():
+                    p.requires_grad_(True)
+
+                # Auto-tuned SAC entropy coefficient alpha update.
+                alpha_opt.zero_grad(set_to_none=True)
+                alpha_loss = -(log_alpha * ((pi_lp.detach() + target_entropy) * mask_b)).sum() / denom
+                alpha_loss.backward()
+                alpha_opt.step()
+                with torch.no_grad():
+                    log_alpha.clamp_(math.log(cfg.min_alpha), math.log(cfg.max_alpha))
+
+                # Soft Polyak target critic update.
+                with torch.no_grad():
+                    for p_src, p_dst in zip(critic.parameters(), target_critic.parameters()):
+                        p_dst.data.mul_(1.0 - cfg.tau).add_(p_src.data, alpha=cfg.tau)
+
+                c_loss_acc += float(critic_loss.item())
+                a_loss_acc += float(actor_loss.item())
+                grad_steps += 1
+
+            if progress_callback is not None and (it == 1 or it == cfg.total_iterations or it % max(1, cfg.total_iterations // 10) == 0):
+                progress_callback(
+                    f"[iter {it:3d}/{cfg.total_iterations}] steps={grad_steps:4d} "
+                    f"sim_h3={float(np.mean(roll_batch.h3_rewards)):+.3f} "
+                    f"c_loss={c_loss_acc / cfg.updates_per_iteration:.4f} "
+                    f"a_loss={a_loss_acc / cfg.updates_per_iteration:+.4f} "
+                    f"alpha={float(torch.exp(log_alpha).item()):.3f} "
+                    f"t={float(np.mean(roll_batch.shot_times_s)):.1f}s "
+                    f"P={float(np.mean(roll_batch.mean_pressures_bar)):.2f}b "
+                    f"W={float(np.mean(roll_batch.final_yields_g)):.1f}g"
+                )
+
+            if cfg.eval_every_iterations > 0 and it < cfg.total_iterations and (it % cfg.eval_every_iterations == 0):
+                snap = self._evaluate_actor(
+                    actor=actor,
+                    simulator=simulator,
+                    eval_sub=eval_sub,
+                    human_audit=human_audit,
+                    world_model_ensemble_size=world_model.ensemble_size,
+                    device=device,
+                    eval_seed=cfg.seed + 777,
+                )
+                self.eval_history.append((it, grad_steps, snap))
+                if progress_callback is not None:
+                    aa = snap.actor_audit
+                    progress_callback(
+                        f"  [EVAL iter={it:3d} steps={grad_steps:5d}] "
+                        f"H3={snap.mean_h3_reward_actor:+.4f} (gain={snap.mean_h3_reward_gain:+.4f}, win={100*snap.actor_win_rate_vs_human:.1f}%) | "
+                        f"cold={snap.cold_h3_reward_gain:+.4f}/{100*snap.cold_win_rate_vs_human:.1f}% "
+                        f"warm={snap.warm_h3_reward_gain:+.4f}/{100*snap.warm_win_rate_vs_human:.1f}% | "
+                        f"pers_step={snap.history_personalization_action_l1:.4f} pers_roll={snap.rollout_personalization_action_l1:.4f} | "
+                        f"t={aa.shot_time_s.mean:.1f}s pkP={aa.peak_pressure_bar.mean:.2f}b "
+                        f"slew={aa.mean_slew_bar_s.mean:.2f} maxZ={aa.max_abs_z_feat.mean:.2f} viol={aa.safety_violations}"
+                    )
+
+        # 3. Deterministic offline evaluation on unseen users from t_0 = 0 + Anti-Hack Audit!
+        metrics = self._evaluate_actor(
+            actor=actor,
+            simulator=simulator,
+            eval_sub=eval_sub,
+            human_audit=human_audit,
+            world_model_ensemble_size=world_model.ensemble_size,
+            device=device,
+            eval_seed=cfg.seed + 777,
+        )
+        self.eval_history.append((cfg.total_iterations, grad_steps, metrics))
+        artifact = actor.to_artifact(
+            h3_emb_dim=reward_artifact.emb_dim,
+            safety_config=cfg.safety,
+            world_model_ensemble_size=world_model.ensemble_size,
+            training_steps=grad_steps,
+        )
+        return artifact, metrics
+
+    def _evaluate_actor(
+        self,
+        *,
+        actor: RecurrentTanhGaussianActor,
+        simulator: NeubayClosedLoopSimulator,
+        eval_sub: Sequence[PolicyShotContext],
+        human_audit: AntiHackAuditMetrics,
+        world_model_ensemble_size: int,
+        device: torch.device,
+        eval_seed: int,
+    ) -> NeubayPolicyEvalMetrics:
+        eval_roll = simulator.rollout_batch(
+            actor,
+            eval_sub,
+            rng=np.random.default_rng(eval_seed),
+            deterministic=True,
+            seed_prefix_prob=0.0,
+            max_seed_prefix_steps=0,
+        )
+        human_rewards = np.asarray([c.human_h3_reward for c in eval_sub], dtype=np.float64)
+        actor_rewards = eval_roll.h3_rewards.astype(np.float64)
+        cvar_k = max(1, int(math.ceil(0.10 * len(actor_rewards))))
+        actor_cvar10 = float(np.mean(np.sort(actor_rewards)[:cvar_k]))
+
+        hist_counts = np.asarray([c.bean_context.history_pair_count for c in eval_sub], dtype=np.int64)
+        cold_mask = hist_counts == 0
+        warm_mask = hist_counts > 0
+        cold_n = int(np.sum(cold_mask))
+        warm_n = int(np.sum(warm_mask))
+        cold_gain = float(np.mean(actor_rewards[cold_mask] - human_rewards[cold_mask])) if cold_n > 0 else 0.0
+        cold_win = float(np.mean(actor_rewards[cold_mask] > human_rewards[cold_mask])) if cold_n > 0 else 0.0
+        warm_gain = float(np.mean(actor_rewards[warm_mask] - human_rewards[warm_mask])) if warm_n > 0 else 0.0
+        warm_win = float(np.mean(actor_rewards[warm_mask] > human_rewards[warm_mask])) if warm_n > 0 else 0.0
+
+        actor_audit = AntiHackAuditMetrics(
+            shot_time_s=DistributionSummary.from_values(eval_roll.shot_times_s),
+            peak_pressure_bar=DistributionSummary.from_values(eval_roll.peak_pressures_bar),
+            mean_pressure_bar=DistributionSummary.from_values(eval_roll.mean_pressures_bar),
+            final_yield_g=DistributionSummary.from_values(eval_roll.final_yields_g),
+            brew_ratio=DistributionSummary.from_values(eval_roll.brew_ratios),
+            mean_slew_bar_s=DistributionSummary.from_values(eval_roll.mean_slews_bar_s),
+            max_abs_z_feat=DistributionSummary.from_values(eval_roll.max_abs_z_feats),
+            safety_violations=eval_roll.safety_violations,
+        )
+
+        # History-personalization checks: single-step + full closed-loop trajectory L1 when H_bean flips sign!
+        pers_l1 = self._measure_history_personalization(
+            actor,
+            eval_sub[: min(32, len(eval_sub))],
+            device,
+            reward_artifact=simulator.reward_artifact,
+        )
+        roll_pers_l1 = self._measure_rollout_personalization(actor, simulator, eval_sub, eval_seed + 222)
+
+        return NeubayPolicyEvalMetrics(
+            eval_episodes=len(eval_sub),
+            unseen_user_count=len({c.user_id for c in eval_sub}),
+            world_model_ensemble_size=world_model_ensemble_size,
+            mean_h3_reward_human=float(np.mean(human_rewards)),
+            mean_h3_reward_actor=float(np.mean(actor_rewards)),
+            mean_h3_reward_gain=float(np.mean(actor_rewards - human_rewards)),
+            actor_win_rate_vs_human=float(np.mean(actor_rewards > human_rewards)),
+            actor_cvar10_reward=actor_cvar10,
+            history_personalization_action_l1=pers_l1,
+            rollout_personalization_action_l1=roll_pers_l1,
+            cold_eval_episodes=cold_n,
+            cold_h3_reward_gain=cold_gain,
+            cold_win_rate_vs_human=cold_win,
+            warm_eval_episodes=warm_n,
+            warm_h3_reward_gain=warm_gain,
+            warm_win_rate_vs_human=warm_win,
+            human_audit=human_audit,
+            actor_audit=actor_audit,
+        )
+
+    @torch.no_grad()
+    def _measure_rollout_personalization(
+        self,
+        actor: RecurrentTanhGaussianActor,
+        simulator: NeubayClosedLoopSimulator,
+        contexts: Sequence[PolicyShotContext],
+        seed: int,
+    ) -> float:
+        """Compare full closed-loop Actor action trajectories under +H_bean vs flipped -H_bean on identical world models."""
+        warm_ctxs = [c for c in contexts if c.bean_context.history_pair_count > 0][:32]
+        if not warm_ctxs:
+            return 0.0
+        flipped_ctxs: list[PolicyShotContext] = []
+        for c in warm_ctxs:
+            mode = c.bean_context.history_encoding_mode
+            if mode == HISTORY_ENCODING_LEGACY:
+                vec_neg = c.bean_context.as_array().copy()
+                emb_d = c.bean_context.emb_dim
+                meta_d = c.bean_context.meta_dim
+                vec_neg[meta_d + emb_d :] = -vec_neg[meta_d + emb_d :]
+                flipped_ctxs.append(
+                    PolicyShotContext(
+                        episode_id=c.episode_id,
+                        user_id=c.user_id,
+                        episode=c.episode,
+                        history=c.history,
+                        roast_level_code=c.roast_level_code,
+                        target_yield_hint_g=c.target_yield_hint_g,
+                        bean_context=BeanTasteContext(
+                            vector=tuple(float(v) for v in vec_neg),
+                            emb_dim=emb_d,
+                            history_pair_count=c.bean_context.history_pair_count,
+                            has_style_prior=c.bean_context.has_style_prior,
+                        ),
+                        human_h3_reward=c.human_h3_reward,
+                        style_prior=c.style_prior,
+                    )
+                )
+            else:
+                inv_h = invert_preference_history(c.history)
+                dose_g = float(c.episode.dose_in_g or 18.0)
+                b_neg = build_bean_taste_context(
+                    simulator.reward_artifact,
+                    inv_h,
+                    dose_in_g=dose_g,
+                    target_yield_hint_g=c.target_yield_hint_g,
+                    roast_level_code=c.roast_level_code,
+                    style_prior=c.style_prior,
+                    history_encoding_mode=mode,
+                )
+                hf = hlc = hm = None
+                if uses_history_set_encoder(mode):
+                    hf, hlc, hm = extract_history_pair_tensors(
+                        simulator.reward_artifact,
+                        inv_h,
+                        history_encoding_mode=mode,
+                    )
+                flipped_ctxs.append(
+                    PolicyShotContext(
+                        episode_id=c.episode_id,
+                        user_id=c.user_id,
+                        episode=c.episode,
+                        history=c.history,
+                        roast_level_code=c.roast_level_code,
+                        target_yield_hint_g=c.target_yield_hint_g,
+                        bean_context=b_neg,
+                        human_h3_reward=c.human_h3_reward,
+                        style_prior=c.style_prior,
+                        hist_pair_feats=hf,
+                        hist_pair_log_conf=hlc,
+                        hist_pair_mask=hm,
+                    )
+                )
+        r_pos = simulator.rollout_batch(
+            actor,
+            warm_ctxs,
+            rng=np.random.default_rng(seed),
+            deterministic=True,
+            seed_prefix_prob=0.0,
+            max_seed_prefix_steps=0,
+        )
+        r_neg = simulator.rollout_batch(
+            actor,
+            flipped_ctxs,
+            rng=np.random.default_rng(seed),
+            deterministic=True,
+            seed_prefix_prob=0.0,
+            max_seed_prefix_steps=0,
+        )
+        diffs: list[float] = []
+        for ep_p, ep_n in zip(r_pos.episodes, r_neg.episodes):
+            t_min = min(ep_p.act.shape[0], ep_n.act.shape[0])
+            if t_min > 0:
+                diffs.append(float(np.mean(np.abs(ep_p.act[:t_min] - ep_n.act[:t_min]))))
+        return float(np.mean(diffs)) if diffs else 0.0
+
+    @torch.no_grad()
+    def _measure_history_personalization(
+        self,
+        actor: RecurrentTanhGaussianActor,
+        contexts: Sequence[PolicyShotContext],
+        device: torch.device,
+        *,
+        reward_artifact: PreferenceRewardArtifact | None = None,
+    ) -> float:
+        """Compare Actor action curves on identical starting telemetry under opposite H_bean taste directions."""
+        if not contexts:
+            return 0.0
+        actor.eval()
+        diffs: list[float] = []
+        for c in contexts:
+            if c.bean_context.history_pair_count == 0:
+                continue
+            mode = c.bean_context.history_encoding_mode
+            vec_pos = c.bean_context.as_array().copy()
+            if mode == HISTORY_ENCODING_LEGACY:
+                vec_neg = vec_pos.copy()
+                emb_d = c.bean_context.emb_dim
+                meta_d = c.bean_context.meta_dim
+                vec_neg[meta_d + emb_d :] = -vec_neg[meta_d + emb_d :]
+            else:
+                assert reward_artifact is not None
+                inv_h = invert_preference_history(c.history)
+                dose_g = float(c.episode.dose_in_g or 18.0)
+                vec_neg = build_bean_taste_context(
+                    reward_artifact,
+                    inv_h,
+                    dose_in_g=dose_g,
+                    target_yield_hint_g=c.target_yield_hint_g,
+                    roast_level_code=c.roast_level_code,
+                    style_prior=c.style_prior,
+                    history_encoding_mode=mode,
+                ).as_array()
+                if actor.history_encoder is not None:
+                    pf_p, plc_p, pm_p = (
+                        (c.hist_pair_feats, c.hist_pair_log_conf, c.hist_pair_mask)
+                        if (c.hist_pair_feats is not None and c.hist_pair_log_conf is not None and c.hist_pair_mask is not None)
+                        else extract_history_pair_tensors(reward_artifact, c.history, history_encoding_mode=mode)
+                    )
+                    pf_n, plc_n, pm_n = extract_history_pair_tensors(reward_artifact, inv_h, history_encoding_mode=mode)
+                    se_p = actor.history_encoder(
+                        torch.from_numpy(pf_p[None, ...]).to(device),
+                        torch.from_numpy(plc_p[None, ...]).to(device),
+                        torch.from_numpy(pm_p[None, ...]).to(device),
+                    ).squeeze(0).cpu().numpy()
+                    se_n = actor.history_encoder(
+                        torch.from_numpy(pf_n[None, ...]).to(device),
+                        torch.from_numpy(plc_n[None, ...]).to(device),
+                        torch.from_numpy(pm_n[None, ...]).to(device),
+                    ).squeeze(0).cpu().numpy()
+                    vec_pos = np.concatenate([vec_pos, se_p], axis=0)
+                    vec_neg = np.concatenate([vec_neg, se_n], axis=0)
+
+            live_list = [0.6, 0.35, 0.45, 0.35, 0.5, 0.3, 0.25, 0.65, 0.72, 0.45]
+            if actor.dual_limit:
+                live_list.append(0.50)  # 3.0 ml/s prev flow cap
+                live_list.append(0.0)   # prev pump mode (pressure)
+            live = np.asarray(live_list, dtype=np.float32)
+            obs_pos = torch.from_numpy(np.concatenate([live, vec_pos])[None, :]).to(device)
+            obs_neg = torch.from_numpy(np.concatenate([live, vec_neg])[None, :]).to(device)
+            a_pos, _ = actor.act_step(obs_pos, None, deterministic=True)
+            a_neg, _ = actor.act_step(obs_neg, None, deterministic=True)
+            diffs.append(float(torch.abs(a_pos - a_neg).mean().item()))
+        return float(np.mean(diffs)) if diffs else 0.0
