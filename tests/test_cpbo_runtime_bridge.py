@@ -847,6 +847,45 @@ class CPBORuntimeBridgeTests(unittest.TestCase):
             bridge.handle_optimizer_control(control, machine)
         self.assertFalse(self.repository.get_state(control.optimization_run_id).stopped_by_user)
 
+    def test_actor_only_taste_learning_records_comparisons_without_recommendations(self) -> None:
+        uploaded_comparisons = []
+        bridge = self.bridge([6.0, 7.0], uploaded_comparisons.append)
+        bridge.set_emit_recommendations(False)
+
+        s1 = _shot("manual_1", grind=5.0)
+        self.shots.rows[s1.shot_id] = s1
+        out1 = bridge.handle_shot(s1)
+        self.assertIsNone(out1.recommendation)
+        self.assertFalse(out1.awaiting_preference)
+        self.assertEqual(out1.skipped_reason, "taste_learning_only_no_recommendation")
+        self.assertEqual(len(self.recommendations), 0)
+
+        s2 = _shot("manual_2", grind=6.0)
+        self.shots.rows[s2.shot_id] = s2
+        out2 = bridge.handle_shot(s2)
+        self.assertIsNone(out2.recommendation)
+        self.assertTrue(out2.awaiting_preference)
+        self.assertIsNotNone(out2.preference_request)
+        assert out2.preference_request is not None
+
+        pref_rec = bridge.handle_preference(
+            PreferenceFeedbackEvent(
+                install_id="install",
+                machine_id="gaggimate:AA_BB",
+                optimization_run_id=out2.preference_request.optimization_run_id,
+                new_shot_id="manual_2",
+                anchor_shot_id="manual_1",
+                label=PreferenceLabel.NEW_BETTER,
+                comparison_mode=ComparisonMode.BEST_INCUMBENT,
+                timestamp=200,
+            )
+        )
+        self.assertIsNone(pref_rec)
+        self.assertEqual(len(self.recommendations), 0)
+        self.assertEqual(len(uploaded_comparisons), 1)
+        self.assertEqual(uploaded_comparisons[0].new_shot_id, "manual_2")
+        self.assertEqual(uploaded_comparisons[0].label, PreferenceLabel.NEW_BETTER.value)
+
 
 def _recipe_space(recipe: Recipe, _recipe_domain: object) -> RecipeSpace:
     return RecipeSpace(

@@ -67,6 +67,7 @@ class CPBORuntimeBridge:
         comparison_sink: ComparisonSink | None = None,
         *,
         comparison_mode: ComparisonMode,
+        emit_recommendations: bool = True,
     ) -> None:
         self._optimizer = optimizer
         self._shots = shots
@@ -74,6 +75,14 @@ class CPBORuntimeBridge:
         self._context_factory = context_factory
         self._comparison_sink = comparison_sink
         self._comparison_mode = ComparisonMode(comparison_mode)
+        self._emit_recommendations = bool(emit_recommendations)
+
+    @property
+    def emit_recommendations(self) -> bool:
+        return self._emit_recommendations
+
+    def set_emit_recommendations(self, enabled: bool) -> None:
+        self._emit_recommendations = bool(enabled)
 
     def configure_recipe_domain(self, recipe_domain: RecipeDomain) -> None:
         self._optimizer.configure_recipe_domain(recipe_domain)
@@ -243,6 +252,9 @@ class CPBORuntimeBridge:
         if status != PhysicalShotStatus.VALID and not has_valid_baseline:
             return CPBOShotOutcome(run_id, None, False, status.value)
 
+        if not self._emit_recommendations:
+            return CPBOShotOutcome(run_id, None, False, "taste_learning_only_no_recommendation")
+
         suggestion = self._optimizer.suggest_next(run_id)
         recommendation = self._machine_recommendation(suggestion, shot, current_recipe)
         self._recommendation_sink(recommendation)
@@ -337,6 +349,8 @@ class CPBORuntimeBridge:
         if updated_state.stopped_by_user or updated_state.trust_region_state.locally_converged:
             return None
         if updated_state.pending_shot_id is not None:
+            return None
+        if not self._emit_recommendations:
             return None
         suggestion = self._optimizer.suggest_next(event.optimization_run_id)
         recommendation = self._machine_recommendation(suggestion, shot, current_recipe)
