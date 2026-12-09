@@ -9,6 +9,7 @@ from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
 
 from espresso_rl.adapters.gaggimate_mqtt import GaggimateMQTTClient
+from espresso_rl.adapters.json_grinder_catalog import JsonGrinderCatalog
 from espresso_rl.adapters.neubay_model_loader import LoadedNeubayModels, load_verified_neubay_models
 from espresso_rl.adapters.delivery_receipts import DatabaseDeliveryReceipts
 from espresso_rl.adapters.postgres_repositories import (
@@ -53,6 +54,7 @@ from espresso_rl.application.community_credentials import CommunityCredentialSer
 from espresso_rl.application.community_mirror import CommunityMirrorService
 from espresso_rl.application.community_validation import CommunityValidationService
 from espresso_rl.application.cpbo_runtime import CPBORuntimeBridge, strict_context_from_shot
+from espresso_rl.application.grinder_warm_start import LocalGrinderWarmStartService
 from espresso_rl.application.local_data import LocalDataService
 from espresso_rl.application.offline_dataset_export import OfflineDatasetExportService
 from espresso_rl.application.preference_optimization import (
@@ -104,6 +106,7 @@ from espresso_rl.optimizers.cpbo_config import (
 )
 from espresso_rl.optimizers.cpbo_trace import TRACE_FEATURE_NAMES, extract_trace_features
 from espresso_rl.ports.community import CommunityCredentialRegistrar, CommunityCredentialStore
+from espresso_rl.ports.grinder_catalog import GrinderCatalogPort
 from espresso_rl.ports.live_telemetry import ActorTasteHistoryRepository, LiveShotSessionRepository
 from espresso_rl.ports.preference_optimization import PreferentialOptimizationRepository
 from espresso_rl.ports.repositories import (
@@ -149,6 +152,11 @@ def run_public(config: Config) -> None:
     loaded_models: LoadedNeubayModels | None = load_verified_neubay_models(
         actor_override_path=config.live_assist_actor_path,
         h3_override_path=config.live_assist_h3_path,
+    )
+    grinder_catalog: GrinderCatalogPort = JsonGrinderCatalog.load()
+    grinder_warm_start = LocalGrinderWarmStartService(
+        shots=shot_repo,
+        grinder_catalog=grinder_catalog,
     )
     cpbo_profiles = {
         CPBOProfile.APPLICATION.value: application_cpbo_config(),
@@ -210,6 +218,7 @@ def run_public(config: Config) -> None:
         comparison_sink=service.enqueue_comparison_upload,
         context_factory=context_factory_with_live_mode,
         comparison_mode=config.cpbo.comparison_mode,
+        grinder_warm_start=grinder_warm_start,
     )
 
     def _cpbo_stage_lookup(install_id: str, machine_id: str, bean_context_id: str | None) -> tuple[bool, bool]:
@@ -276,6 +285,7 @@ def run_public(config: Config) -> None:
         stop_event,
         local_data_service=local_data_service,
         upload_maintenance=upload_maintenance,
+        grinder_catalog=grinder_catalog,
     )
 
     status_context_lock = threading.Lock()
@@ -1190,6 +1200,10 @@ def grinder_catalog_search_url(config: Config) -> str:
         derived = _derive_supabase_function_url(source_url, "espresso-rl-grinder-search")
         if derived:
             return derived
+    if config.local_dashboard_enabled:
+        host = str(config.local_dashboard_host or "").strip()
+        if host and host.lower() not in {"127.0.0.1", "localhost", "0.0.0.0", "::", "::1"}:
+            return f"http://{host}:{int(config.local_dashboard_port)}/api/grinders/search"
     return ""
 
 
@@ -1391,6 +1405,7 @@ def maybe_start_local_dashboard(
     *,
     local_data_service: LocalDataService,
     upload_maintenance: UploadQueueMaintenanceService,
+    grinder_catalog: GrinderCatalogPort | None = None,
 ) -> threading.Thread | None:
     if config.deployment_role != "public" or not config.local_dashboard_enabled:
         return None
@@ -1406,6 +1421,7 @@ def maybe_start_local_dashboard(
         host=config.local_dashboard_host,
         port=config.local_dashboard_port,
         stop_event=stop_event,
+        grinder_catalog=grinder_catalog,
     )
 
 

@@ -25,14 +25,37 @@ from espresso_rl.domain.neubay_policy import (
     BrewStylePrior,
 )
 
+UNIVERSAL_HYDRAULIC_SLOPE_PER_UM = 0.014   # empirical matched-pressure d(log G) / d(um coarser) across 10+ grinders
 DEFAULT_MONOTONIC_GRINDER_SLOPE = 0.08     # conservative prior d(log G) / d(coarser_step)
-DEFAULT_MIN_GRINDER_SLOPE = 0.015          # strict physical monotonicity floor
-DEFAULT_MAX_GRINDER_SLOPE = 0.60           # sanity ceiling against noisy 2-shot outliers
+DEFAULT_MIN_GRINDER_SLOPE = 0.003          # strict physical monotonicity floor (supports 1 um micron dials like Zerno/Ditting)
+DEFAULT_MAX_GRINDER_SLOPE = 4.00           # sanity ceiling (supports 0-10 coarse dials like Lagom P64/P100/01 & EG-1)
 DEFAULT_DOSE_CONDUCTANCE_SLOPE = 0.08      # d(log G) / d(-dose_g): higher dose -> slightly lower G
 DEFAULT_OBS_NOISE_LOG_G = 0.18             # typical shot-to-shot log-conductance prep noise
 DEFAULT_PRIOR_SLOPE_STD = 0.06
 DEFAULT_PRIOR_WEIGHT = 0.85
 DEFAULT_COMPARISON_DECAY_SCALE = 2.0
+
+
+def prior_slope_from_microns(
+    microns_per_step: float | None,
+    *,
+    default_slope: float = DEFAULT_MONOTONIC_GRINDER_SLOPE,
+    min_slope: float = DEFAULT_MIN_GRINDER_SLOPE,
+    max_slope: float = DEFAULT_MAX_GRINDER_SLOPE,
+) -> float:
+    """Convert optional mechanical `microns_per_step` to prior `d(log G) / d(coarser_step)`.
+
+    Gracefully returns `default_slope` when `microns_per_step` is blank/None or invalid.
+    """
+    if microns_per_step is None:
+        return float(np.clip(default_slope, min_slope, max_slope))
+    try:
+        mps = float(microns_per_step)
+    except (TypeError, ValueError):
+        return float(np.clip(default_slope, min_slope, max_slope))
+    if not math.isfinite(mps) or mps <= 0.0:
+        return float(np.clip(default_slope, min_slope, max_slope))
+    return float(np.clip(UNIVERSAL_HYDRAULIC_SLOPE_PER_UM * mps, min_slope, max_slope))
 
 
 def _require_finite(value: float, name: str) -> float:
@@ -266,7 +289,7 @@ class MonotonicConductanceModel:
         if not observations:
             raise ValueError("MonotonicConductanceModel requires at least one valid observation")
         a0 = float(np.clip(_require_finite(prior_slope, "prior_slope"), min_slope, max_slope))
-        sig_a0 = max(1e-4, _require_finite(prior_slope_std, "prior_slope_std"))
+        sig_a0 = max(1e-4, _require_finite(prior_slope_std, "prior_slope_std"), 0.50 * a0)
         sig_y = max(1e-3, _require_finite(obs_noise_std, "obs_noise_std"))
         beta_d = max(0.0, _require_finite(dose_slope_beta, "dose_slope_beta"))
 
@@ -447,6 +470,8 @@ def estimate_local_grinder_warm_start(
     roast_level: str | None = None,
     basket_size_g: float = 18.0,
     dose_margin_g: float = 2.0,
+    prior_slope: float = DEFAULT_MONOTONIC_GRINDER_SLOPE,
+    prior_slope_std: float = 0.50,
 ) -> LocalGrinderWarmStart:
     """Suggest a Shot-1 starting grind & dose strictly from this user's own local grinder history.
 
@@ -501,8 +526,13 @@ def estimate_local_grinder_warm_start(
         and float(obs.observed_conductance) > 0.02
     ]
     est_slope: float | None = None
+    fitted_all: MonotonicConductanceModel | None = None
     if len(cond_obs) >= 2 and len({round(o.coarser_steps, 3) for o in cond_obs}) >= 2:
-        fitted_all = MonotonicConductanceModel.fit(cond_obs)
+        fitted_all = MonotonicConductanceModel.fit(
+            cond_obs,
+            prior_slope=prior_slope,
+            prior_slope_std=prior_slope_std,
+        )
         est_slope = fitted_all.slope_a
 
     # 2. Compute similarity weights for Shot-1 starting grind/dose suggestion.
@@ -539,8 +569,7 @@ def estimate_local_grinder_warm_start(
     # If all past shots are far from this style's conductance island (e.g. first-ever SOUP bag on a
     # Classic-only grinder), do NOT blindly return a Classic dial — project along the local monotonic curve!
     if w_sum <= 1e-6 or (target.is_informative and has_cond_obs and max_cond_sim < 0.20):
-        if est_slope is not None and cond_obs and target.is_informative:
-            fitted_all = MonotonicConductanceModel.fit(cond_obs)
+        if fitted_all is not None and est_slope is not None and cond_obs and target.is_informative:
             delta_lg = target.log_conductance_target - fitted_all.intercept_b
             raw_shift = delta_lg / fitted_all.slope_a
             # Safe projection cap (+/- 25 steps from reference) so extrapolation never suggests absurd settings.

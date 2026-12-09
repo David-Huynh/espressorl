@@ -1,0 +1,1569 @@
+{
+  "schema_version": 1,
+  "universal_hydraulic_slope_per_um": 0.014,
+  "entry_count": 48,
+  "grinders": [
+    {
+      "grinder_id": "1zpresso_jx_pro",
+      "canonical_name": "1Zpresso JX-Pro",
+      "manufacturer": "1Zpresso",
+      "model": "JX-Pro",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 48,
+      "microns_per_step": 12.5,
+      "min_steps": 0,
+      "max_steps": 200,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 1,
+      "empirical_user_count": 1,
+      "physics_verified_direction": false,
+      "aliases": [
+        "1Zpresso JX-Pro",
+        "JX-Pro",
+        "JXPro"
+      ],
+      "source": "project_seed",
+      "confidence": 0.85,
+      "notes": "Official 1Zpresso 12.5 um/click mechanical spec.",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "1zpresso_j_ultra",
+      "canonical_name": "1Zpresso J-Ultra",
+      "manufacturer": "1Zpresso",
+      "model": "J-Ultra",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 48,
+      "microns_per_step": 8.0,
+      "min_steps": 0,
+      "max_steps": 500,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 0,
+      "empirical_user_count": 0,
+      "physics_verified_direction": false,
+      "aliases": [
+        "1Zpresso J-Ultra",
+        "J-Ultra"
+      ],
+      "source": "project_seed",
+      "confidence": 0.85,
+      "notes": "Official 1Zpresso 8.0 um/click mechanical spec.",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "1zpresso_j_max",
+      "canonical_name": "1Zpresso J-Max",
+      "manufacturer": "1Zpresso",
+      "model": "J-Max",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 48,
+      "microns_per_step": 8.8,
+      "min_steps": 0,
+      "max_steps": 450,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 4,
+      "empirical_user_count": 1,
+      "physics_verified_direction": false,
+      "aliases": [
+        "1Zpresso J-Max",
+        "J-Max"
+      ],
+      "source": "project_seed",
+      "confidence": 0.8,
+      "notes": "Official 1Zpresso 8.8 um/click mechanical spec.",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "1zpresso_k_ultra",
+      "canonical_name": "1Zpresso K-Ultra",
+      "manufacturer": "1Zpresso",
+      "model": "K-Ultra",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 48,
+      "microns_per_step": 20.0,
+      "min_steps": 0,
+      "max_steps": 200,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 0,
+      "empirical_user_count": 0,
+      "physics_verified_direction": false,
+      "aliases": [
+        "1Zpresso K-Ultra",
+        "K-Ultra",
+        "K-Plus",
+        "K-Pro",
+        "K-Max"
+      ],
+      "source": "project_seed",
+      "confidence": 0.85,
+      "notes": "Official 1Zpresso 20.0 um/click mechanical spec (K-series).",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "1zpresso_x_ultra",
+      "canonical_name": "1Zpresso X-Ultra",
+      "manufacturer": "1Zpresso",
+      "model": "X-Ultra",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 40,
+      "microns_per_step": 12.5,
+      "min_steps": 0,
+      "max_steps": 270,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 0,
+      "empirical_user_count": 0,
+      "physics_verified_direction": false,
+      "aliases": [
+        "1Zpresso X-Ultra",
+        "X-Ultra",
+        "X-Pro S"
+      ],
+      "source": "project_seed",
+      "confidence": 0.8,
+      "notes": "Official 1Zpresso 12.5 um/click mechanical spec.",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "1zpresso_q2_s",
+      "canonical_name": "1Zpresso Q2 S",
+      "manufacturer": "1Zpresso",
+      "model": "Q2 S",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 38,
+      "microns_per_step": 25.0,
+      "min_steps": 0,
+      "max_steps": 90,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 0,
+      "empirical_user_count": 0,
+      "physics_verified_direction": false,
+      "aliases": [
+        "1Zpresso Q2 S",
+        "Q2 S",
+        "Q Air"
+      ],
+      "source": "project_seed",
+      "confidence": 0.8,
+      "notes": "",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "baratza_encore_esp",
+      "canonical_name": "Baratza Encore ESP",
+      "manufacturer": "Baratza",
+      "model": "Encore ESP",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 40,
+      "microns_per_step": 20.0,
+      "min_steps": 1,
+      "max_steps": 40,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 0,
+      "empirical_user_count": 0,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Baratza Encore ESP",
+        "Encore ESP",
+        "Encore ESP 1-20"
+      ],
+      "source": "project_seed",
+      "confidence": 0.75,
+      "notes": "Linear ~20 um/click in espresso steps 1-20; coarser steps 21-40 are piecewise.",
+      "metadata": {
+        "adjustment_model": "piecewise_single_axis",
+        "espresso_range": [
+          1,
+          20
+        ]
+      }
+    },
+    {
+      "grinder_id": "baratza_sette_270",
+      "canonical_name": "Baratza Sette 270",
+      "manufacturer": "Baratza",
+      "model": "Sette 270",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 40,
+      "microns_per_step": null,
+      "min_steps": 1,
+      "max_steps": 270,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 0,
+      "empirical_user_count": 0,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Baratza Sette 270",
+        "Sette 270",
+        "Sette 270Wi"
+      ],
+      "source": "project_seed",
+      "confidence": 0.45,
+      "notes": "Macro/micro dual-ring index; microns/step intentionally left optional.",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "fellow_opus",
+      "canonical_name": "Fellow Opus",
+      "manufacturer": "Fellow",
+      "model": "Opus",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 40,
+      "microns_per_step": 16.7,
+      "min_steps": null,
+      "max_steps": null,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 0,
+      "empirical_user_count": 0,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Fellow Opus",
+        "Opus"
+      ],
+      "source": "project_seed",
+      "confidence": 0.5,
+      "notes": "Compound outer macro + inner micro ring (~16.7 um per micro notch).",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "niche_duo",
+      "canonical_name": "Niche Duo",
+      "manufacturer": "Niche",
+      "model": "Duo",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 83,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 50,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 2,
+      "empirical_user_count": 1,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Niche Duo"
+      ],
+      "source": "project_seed",
+      "confidence": 0.6,
+      "notes": "",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "niche_zero",
+      "canonical_name": "Niche Zero",
+      "manufacturer": "Niche",
+      "model": "Zero",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 63,
+      "microns_per_step": 10.5,
+      "min_steps": 0,
+      "max_steps": 50,
+      "empirical_hydraulic_slope_per_step": 0.1271,
+      "empirical_slope_iqr": [
+        0.0053,
+        0.2981
+      ],
+      "empirical_pair_count": 745,
+      "empirical_user_count": 81,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Niche Zero",
+        "Niche",
+        "NZ"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "Stepless 63 mm Mazzer Kony conical; empirical Visualizer slope confirms ~10.5 um/marker.",
+      "metadata": {
+        "implied_effective_microns_per_step": 9.1
+      }
+    },
+    {
+      "grinder_id": "option_o_lagom_p64",
+      "canonical_name": "Option-O Lagom P64",
+      "manufacturer": "Option-O",
+      "model": "Lagom P64",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "Mizen ES",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 64,
+      "microns_per_step": 100.0,
+      "min_steps": 0,
+      "max_steps": 10,
+      "empirical_hydraulic_slope_per_step": 1.3053,
+      "empirical_slope_iqr": [
+        -0.0311,
+        3.2386
+      ],
+      "empirical_pair_count": 233,
+      "empirical_user_count": 20,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Option-O Lagom P64",
+        "Lagom P64",
+        "P64",
+        "Lagom P64 HU"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "1.0 major dial number ~= 100 um (0.1 tick ~= 10 um).",
+      "metadata": {
+        "observed_burr_variants": [
+          "Mizen ES",
+          "Mizen OM",
+          "SSP HU",
+          "SSP MP"
+        ],
+        "implied_effective_microns_per_step": 93.2
+      }
+    },
+    {
+      "grinder_id": "option_o_lagom_p80",
+      "canonical_name": "Option-O Lagom P80",
+      "manufacturer": "Option-O",
+      "model": "Lagom P80",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 80,
+      "microns_per_step": 100.0,
+      "min_steps": 0,
+      "max_steps": 10,
+      "empirical_hydraulic_slope_per_step": 2.3401,
+      "empirical_slope_iqr": [
+        0.8708,
+        3.8973
+      ],
+      "empirical_pair_count": 49,
+      "empirical_user_count": 5,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Option-O Lagom P80",
+        "Lagom P80",
+        "P80"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.924,
+      "notes": "1.0 major dial number ~= 100 um.",
+      "metadata": {
+        "implied_effective_microns_per_step": 167.2
+      }
+    },
+    {
+      "grinder_id": "option_o_lagom_p100",
+      "canonical_name": "Option-O Lagom P100",
+      "manufacturer": "Option-O",
+      "model": "Lagom P100",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP HU",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 98,
+      "microns_per_step": 80.0,
+      "min_steps": 0,
+      "max_steps": 10,
+      "empirical_hydraulic_slope_per_step": 1.1293,
+      "empirical_slope_iqr": [
+        -0.211,
+        2.6148
+      ],
+      "empirical_pair_count": 376,
+      "empirical_user_count": 13,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Option-O Lagom P100",
+        "Lagom P100",
+        "P100",
+        "Lagom P100 - HU"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "1.0 major dial number ~= 80-100 um (0.1 tick ~= 8-10 um).",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP HU",
+          "Weber Ultra"
+        ],
+        "implied_effective_microns_per_step": 80.7
+      }
+    },
+    {
+      "grinder_id": "option_o_lagom_01",
+      "canonical_name": "Option-O Lagom 01",
+      "manufacturer": "Option-O",
+      "model": "Lagom 01",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "Mizen OM",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 102,
+      "microns_per_step": 80.0,
+      "min_steps": 0,
+      "max_steps": 10,
+      "empirical_hydraulic_slope_per_step": 1.161,
+      "empirical_slope_iqr": [
+        0.324,
+        2.2224
+      ],
+      "empirical_pair_count": 152,
+      "empirical_user_count": 11,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Option-O Lagom 01",
+        "Lagom 01",
+        "Option-O P01"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "102 mm flat burr platform; 1.0 major dial number ~= 80-100 um.",
+      "metadata": {
+        "observed_burr_variants": [
+          "Mizen OM",
+          "SSP HU"
+        ],
+        "implied_effective_microns_per_step": 82.9
+      }
+    },
+    {
+      "grinder_id": "zerno_z1",
+      "canonical_name": "Zerno Z1",
+      "manufacturer": "Zerno",
+      "model": "Z1",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP MP",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 64,
+      "microns_per_step": 1.0,
+      "min_steps": 0,
+      "max_steps": 500,
+      "empirical_hydraulic_slope_per_step": 0.0138,
+      "empirical_slope_iqr": [
+        -0.001,
+        0.0338
+      ],
+      "empirical_pair_count": 402,
+      "empirical_user_count": 20,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Zerno Z1",
+        "Z1"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "Micron-calibrated dial (~1 um per dial unit; 5 um per tick mark).",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP MP",
+          "SSP HU",
+          "SSP Lab Sweet / Cast"
+        ],
+        "implied_effective_microns_per_step": 1.0
+      }
+    },
+    {
+      "grinder_id": "weber_eg1",
+      "canonical_name": "Weber Workshops EG-1",
+      "manufacturer": "Weber Workshops",
+      "model": "EG-1",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": "Weber Ultra",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 80,
+      "microns_per_step": 50.0,
+      "min_steps": 0,
+      "max_steps": 11,
+      "empirical_hydraulic_slope_per_step": 0.676,
+      "empirical_slope_iqr": [
+        -0.2416,
+        1.8066
+      ],
+      "empirical_pair_count": 854,
+      "empirical_user_count": 11,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Weber Workshops EG-1",
+        "Weber EG-1",
+        "EG-1",
+        "EG1"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "Official Weber spec: 5 um per 0.1 tick = 50 um per 1.0 whole number.",
+      "metadata": {
+        "observed_burr_variants": [
+          "Weber Ultra",
+          "Weber Core"
+        ],
+        "implied_effective_microns_per_step": 48.3
+      }
+    },
+    {
+      "grinder_id": "weber_key",
+      "canonical_name": "Weber Workshops Key",
+      "manufacturer": "Weber Workshops",
+      "model": "Key",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 83,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 15,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 14,
+      "empirical_user_count": 1,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Weber Workshops Key",
+        "Weber Key",
+        "WW Key"
+      ],
+      "source": "project_seed",
+      "confidence": 0.6,
+      "notes": "",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "kafatek_monolith_max",
+      "canonical_name": "Kafatek Monolith Flat MAX",
+      "manufacturer": "Kafatek",
+      "model": "Monolith Flat MAX",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP HU",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 98,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 12,
+      "empirical_hydraulic_slope_per_step": 0.72,
+      "empirical_slope_iqr": [
+        -0.1569,
+        1.9941
+      ],
+      "empirical_pair_count": 438,
+      "empirical_user_count": 12,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Kafatek Monolith Flat MAX",
+        "Kafatek Flat MAX2",
+        "Kafatek Monolith Max",
+        "Monolith Max"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP HU",
+          "Shuriken LM",
+          "Shuriken SW"
+        ],
+        "implied_effective_microns_per_step": 51.4
+      }
+    },
+    {
+      "grinder_id": "kafatek_monolith_flat",
+      "canonical_name": "Kafatek Monolith Flat",
+      "manufacturer": "Kafatek",
+      "model": "Monolith Flat",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "Shuriken SW",
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 75,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 12,
+      "empirical_hydraulic_slope_per_step": 0.3452,
+      "empirical_slope_iqr": [
+        0.0847,
+        1.0242
+      ],
+      "empirical_pair_count": 98,
+      "empirical_user_count": 7,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Kafatek Monolith Flat",
+        "Kafatek Monolith SW"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.949,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "Shuriken SW",
+          "Shuriken LM"
+        ],
+        "implied_effective_microns_per_step": 24.7
+      }
+    },
+    {
+      "grinder_id": "kafatek_monolith_conical",
+      "canonical_name": "Kafatek Monolith Conical (MC5/MC6)",
+      "manufacturer": "Kafatek",
+      "model": "Monolith Conical",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "Kafatek Kones",
+      "burr_geometry": "conical",
+      "burr_size_mm": 71,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 500,
+      "empirical_hydraulic_slope_per_step": 0.1316,
+      "empirical_slope_iqr": [
+        -0.0181,
+        0.2965
+      ],
+      "empirical_pair_count": 55,
+      "empirical_user_count": 6,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Kafatek Monolith Conical",
+        "Kafatek MC6",
+        "Kafatek MC5",
+        "MC6",
+        "MC5"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.927,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "Kafatek Kones"
+        ],
+        "implied_effective_microns_per_step": 9.4
+      }
+    },
+    {
+      "grinder_id": "kafatek_sdrm",
+      "canonical_name": "Kafatek SDRM",
+      "manufacturer": "Kafatek",
+      "model": "SDRM",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "Shuriken LM",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 75,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 200,
+      "empirical_hydraulic_slope_per_step": 0.0167,
+      "empirical_slope_iqr": [
+        0.0111,
+        0.0256
+      ],
+      "empirical_pair_count": 33,
+      "empirical_user_count": 2,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Kafatek SDRM",
+        "SDRM"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.816,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "Shuriken LM"
+        ],
+        "implied_effective_microns_per_step": 1.2
+      }
+    },
+    {
+      "grinder_id": "df64v",
+      "canonical_name": "DF64V",
+      "manufacturer": "Turin / DF",
+      "model": "DF64V",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP MP",
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 64,
+      "microns_per_step": 10.0,
+      "min_steps": 0,
+      "max_steps": 90,
+      "empirical_hydraulic_slope_per_step": 0.0871,
+      "empirical_slope_iqr": [
+        -0.0394,
+        0.2161
+      ],
+      "empirical_pair_count": 177,
+      "empirical_user_count": 8,
+      "physics_verified_direction": true,
+      "aliases": [
+        "DF64V",
+        "Turin DF64V",
+        "DF64V Gen 2"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP MP",
+          "SSP HU",
+          "SSP Lab Sweet / Cast"
+        ],
+        "implied_effective_microns_per_step": 6.2
+      }
+    },
+    {
+      "grinder_id": "df64_gen_2",
+      "canonical_name": "DF64 / DF64 Gen 2",
+      "manufacturer": "Turin / DF",
+      "model": "DF64 Gen 2",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP MP",
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 64,
+      "microns_per_step": 10.8,
+      "min_steps": 0,
+      "max_steps": 90,
+      "empirical_hydraulic_slope_per_step": 0.2631,
+      "empirical_slope_iqr": [
+        0.0316,
+        0.4491
+      ],
+      "empirical_pair_count": 159,
+      "empirical_user_count": 22,
+      "physics_verified_direction": true,
+      "aliases": [
+        "DF64 Gen 2",
+        "DF64",
+        "DF64 v2",
+        "G-IOTA",
+        "DF64 SSP MP"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "1 dial marker ~= 10-10.8 um; verified across 12+ Visualizer users.",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP MP",
+          "SSP HU",
+          "SSP Lab Sweet / Cast"
+        ],
+        "implied_effective_microns_per_step": 18.8
+      }
+    },
+    {
+      "grinder_id": "df54",
+      "canonical_name": "DF54",
+      "manufacturer": "Turin / DF",
+      "model": "DF54",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 54,
+      "microns_per_step": 10.0,
+      "min_steps": 0,
+      "max_steps": 90,
+      "empirical_hydraulic_slope_per_step": 0.2664,
+      "empirical_slope_iqr": [
+        -0.0144,
+        0.7624
+      ],
+      "empirical_pair_count": 80,
+      "empirical_user_count": 6,
+      "physics_verified_direction": true,
+      "aliases": [
+        "DF54",
+        "Turin DF54"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.94,
+      "notes": "",
+      "metadata": {
+        "implied_effective_microns_per_step": 19.0
+      }
+    },
+    {
+      "grinder_id": "df83v",
+      "canonical_name": "DF83V",
+      "manufacturer": "Turin / DF",
+      "model": "DF83V",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP Lab Sweet / Cast",
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 83,
+      "microns_per_step": 10.0,
+      "min_steps": 0,
+      "max_steps": 90,
+      "empirical_hydraulic_slope_per_step": 0.0833,
+      "empirical_slope_iqr": [
+        0.0049,
+        0.2437
+      ],
+      "empirical_pair_count": 157,
+      "empirical_user_count": 5,
+      "physics_verified_direction": true,
+      "aliases": [
+        "DF83V",
+        "Turin DF83V"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP Lab Sweet / Cast",
+          "SSP HU",
+          "SSP MP"
+        ],
+        "implied_effective_microns_per_step": 6.0
+      }
+    },
+    {
+      "grinder_id": "df83",
+      "canonical_name": "DF83",
+      "manufacturer": "Turin / DF",
+      "model": "DF83",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP HU",
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 83,
+      "microns_per_step": 10.0,
+      "min_steps": 0,
+      "max_steps": 90,
+      "empirical_hydraulic_slope_per_step": 0.1494,
+      "empirical_slope_iqr": [
+        0.031,
+        0.3195
+      ],
+      "empirical_pair_count": 105,
+      "empirical_user_count": 5,
+      "physics_verified_direction": true,
+      "aliases": [
+        "DF83",
+        "Turin DF83"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP HU"
+        ],
+        "implied_effective_microns_per_step": 10.7
+      }
+    },
+    {
+      "grinder_id": "mazzer_philos",
+      "canonical_name": "Mazzer Philos",
+      "manufacturer": "Mazzer",
+      "model": "Philos",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": "Mazzer I200D",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 64,
+      "microns_per_step": 6.0,
+      "min_steps": 0,
+      "max_steps": 140,
+      "empirical_hydraulic_slope_per_step": 0.127,
+      "empirical_slope_iqr": [
+        0.0196,
+        0.3041
+      ],
+      "empirical_pair_count": 114,
+      "empirical_user_count": 10,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Mazzer Philos",
+        "Philos",
+        "Mazzer Philos I200D",
+        "Mazzer Philos I189D"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "Official Mazzer spec: 6.0 um/click.",
+      "metadata": {
+        "observed_burr_variants": [
+          "Mazzer I200D"
+        ],
+        "implied_effective_microns_per_step": 9.1
+      }
+    },
+    {
+      "grinder_id": "timemore_sculptor_078s",
+      "canonical_name": "Timemore Sculptor 078S",
+      "manufacturer": "Timemore",
+      "model": "Sculptor 078S",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 78,
+      "microns_per_step": 50.0,
+      "min_steps": 0,
+      "max_steps": 18,
+      "empirical_hydraulic_slope_per_step": 1.0174,
+      "empirical_slope_iqr": [
+        0.1012,
+        3.3765
+      ],
+      "empirical_pair_count": 54,
+      "empirical_user_count": 6,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Timemore Sculptor 078S",
+        "Sculptor 078S",
+        "078S",
+        "Timemore 78s"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.927,
+      "notes": "0-18 dial scale (~50 um per 1.0 whole number; 10 um per 0.2 sub-division).",
+      "metadata": {
+        "implied_effective_microns_per_step": 72.7
+      }
+    },
+    {
+      "grinder_id": "timemore_sculptor_064s",
+      "canonical_name": "Timemore Sculptor 064S",
+      "manufacturer": "Timemore",
+      "model": "Sculptor 064S",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP MP",
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 64,
+      "microns_per_step": 50.0,
+      "min_steps": 0,
+      "max_steps": 16,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 12,
+      "empirical_user_count": 4,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Timemore Sculptor 064S",
+        "Sculptor 064S",
+        "064S",
+        "Timemore 064s"
+      ],
+      "source": "project_seed",
+      "confidence": 0.75,
+      "notes": "0-16 dial scale (~50 um per 1.0 whole number; 10 um per 0.2 sub-division).",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP MP"
+        ]
+      }
+    },
+    {
+      "grinder_id": "eureka_atom",
+      "canonical_name": "Eureka Atom",
+      "manufacturer": "Eureka",
+      "model": "Atom",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 65,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": null,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 6,
+      "empirical_user_count": 3,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Eureka Atom",
+        "Eureka Atom 65",
+        "Eureka Atom 75",
+        "Eureka Atom W 65"
+      ],
+      "source": "project_seed",
+      "confidence": 0.6,
+      "notes": "Stepless micrometric flat burr commercial/prosumer family.",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "eureka_mignon",
+      "canonical_name": "Eureka Mignon",
+      "manufacturer": "Eureka",
+      "model": "Mignon",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 65,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": null,
+      "empirical_hydraulic_slope_per_step": 0.1594,
+      "empirical_slope_iqr": [
+        0.0104,
+        0.5608
+      ],
+      "empirical_pair_count": 71,
+      "empirical_user_count": 8,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Eureka Mignon",
+        "Eureka Mignon Single Dose",
+        "Eureka Mignon Specialita",
+        "Eureka Mignon Libra",
+        "Eureka Mignon XL",
+        "Eureka Oro"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.935,
+      "notes": "Stepless micrometric dial; empirical Visualizer slope refines per-mark sensitivity.",
+      "metadata": {
+        "implied_effective_microns_per_step": 11.4
+      }
+    },
+    {
+      "grinder_id": "acaia_orbit",
+      "canonical_name": "Acaia Orbit",
+      "manufacturer": "Acaia",
+      "model": "Orbit",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP HU",
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 64,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 12,
+      "empirical_hydraulic_slope_per_step": 1.4213,
+      "empirical_slope_iqr": [
+        0.149,
+        2.9547
+      ],
+      "empirical_pair_count": 23,
+      "empirical_user_count": 4,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Acaia Orbit",
+        "Orbit"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.911,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP HU",
+          "SSP MP"
+        ],
+        "implied_effective_microns_per_step": 101.5
+      }
+    },
+    {
+      "grinder_id": "varia_vs6",
+      "canonical_name": "Varia VS6",
+      "manufacturer": "Varia",
+      "model": "VS6",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 58,
+      "microns_per_step": 50.0,
+      "min_steps": 0,
+      "max_steps": 20,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 2,
+      "empirical_user_count": 1,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Varia VS6",
+        "VS6"
+      ],
+      "source": "project_seed",
+      "confidence": 0.7,
+      "notes": "5 um per 0.1 mark = 50 um per whole number.",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "varia_vs3",
+      "canonical_name": "Varia VS3",
+      "manufacturer": "Varia",
+      "model": "VS3",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 38,
+      "microns_per_step": 100.0,
+      "min_steps": 0,
+      "max_steps": 20,
+      "empirical_hydraulic_slope_per_step": 1.3396,
+      "empirical_slope_iqr": [
+        0.6318,
+        2.2682
+      ],
+      "empirical_pair_count": 68,
+      "empirical_user_count": 3,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Varia VS3",
+        "VS3"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.884,
+      "notes": "Official Varia spec: 10 um per 0.1 sub-increment = 100 um per 1.0 whole number.",
+      "metadata": {
+        "implied_effective_microns_per_step": 95.7
+      }
+    },
+    {
+      "grinder_id": "mahlkonig_ek43",
+      "canonical_name": "Mahlkonig EK43 / EK43S",
+      "manufacturer": "Mahlkonig",
+      "model": "EK43",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP HU",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 98,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 16,
+      "empirical_hydraulic_slope_per_step": 1.4222,
+      "empirical_slope_iqr": [
+        0.1637,
+        2.9374
+      ],
+      "empirical_pair_count": 248,
+      "empirical_user_count": 6,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Mahlkonig EK43",
+        "Mahlkonig EK43S",
+        "EK43",
+        "EK43S"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.95,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP HU"
+        ],
+        "implied_effective_microns_per_step": 101.6
+      }
+    },
+    {
+      "grinder_id": "versalab_m4",
+      "canonical_name": "Versalab M4",
+      "manufacturer": "Versalab",
+      "model": "M4",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "hybrid",
+      "burr_size_mm": 68,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 10,
+      "empirical_hydraulic_slope_per_step": 1.3911,
+      "empirical_slope_iqr": [
+        -0.1837,
+        2.9368
+      ],
+      "empirical_pair_count": 12,
+      "empirical_user_count": 2,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Versalab M4"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.806,
+      "notes": "",
+      "metadata": {
+        "implied_effective_microns_per_step": 99.4
+      }
+    },
+    {
+      "grinder_id": "levercraft_ultra",
+      "canonical_name": "Levercraft Ultra",
+      "manufacturer": "Levercraft",
+      "model": "Ultra",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP HU",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 98,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 10,
+      "empirical_hydraulic_slope_per_step": 0.8095,
+      "empirical_slope_iqr": [
+        0.3963,
+        2.1193
+      ],
+      "empirical_pair_count": 15,
+      "empirical_user_count": 2,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Levercraft Ultra",
+        "Levercraft Ultra Grinder"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.807,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP HU"
+        ],
+        "implied_effective_microns_per_step": 57.8
+      }
+    },
+    {
+      "grinder_id": "kingrinder_k6",
+      "canonical_name": "KINGrinder K6",
+      "manufacturer": "KINGrinder",
+      "model": "K6",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 48,
+      "microns_per_step": 16.0,
+      "min_steps": 0,
+      "max_steps": 240,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 0,
+      "empirical_user_count": 0,
+      "physics_verified_direction": false,
+      "aliases": [
+        "KINGrinder K6",
+        "Kingrinder k6",
+        "K6"
+      ],
+      "source": "project_seed",
+      "confidence": 0.85,
+      "notes": "Official KINGrinder spec: 16.0 um/click.",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "comandante_c40",
+      "canonical_name": "Comandante C40",
+      "manufacturer": "Comandante",
+      "model": "C40",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 39,
+      "microns_per_step": 30.0,
+      "min_steps": 0,
+      "max_steps": 60,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 2,
+      "empirical_user_count": 1,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Comandante C40",
+        "C40"
+      ],
+      "source": "project_seed",
+      "confidence": 0.8,
+      "notes": "Official Comandante spec: 30 um/click (15 um/click with Red Clix).",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "bentwood_vertical_63",
+      "canonical_name": "Bentwood Vertical 63",
+      "manufacturer": "Bentwood",
+      "model": "Vertical 63",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 63,
+      "microns_per_step": 1.0,
+      "min_steps": 0,
+      "max_steps": 1000,
+      "empirical_hydraulic_slope_per_step": 0.0227,
+      "empirical_slope_iqr": [
+        0.0068,
+        0.0356
+      ],
+      "empirical_pair_count": 27,
+      "empirical_user_count": 3,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Bentwood Vertical 63",
+        "Bentwood V63"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.863,
+      "notes": "Micron-calibrated dial (~1 um/unit).",
+      "metadata": {
+        "implied_effective_microns_per_step": 1.6
+      }
+    },
+    {
+      "grinder_id": "titus_nautilus",
+      "canonical_name": "Titus Nautilus",
+      "manufacturer": "Titus",
+      "model": "Nautilus",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": "SSP HU",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 98,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 500,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 6,
+      "empirical_user_count": 2,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Titus Nautilus",
+        "Nautilus"
+      ],
+      "source": "project_seed",
+      "confidence": 0.6,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "SSP HU",
+          "SSP MP"
+        ]
+      }
+    },
+    {
+      "grinder_id": "pietro_pro",
+      "canonical_name": "Pietro Flat Burr Hand Grinder",
+      "manufacturer": "Fiorenzato",
+      "model": "Pietro",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 58,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 100,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 3,
+      "empirical_user_count": 1,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Pietro",
+        "Pietro Pro",
+        "Pietro M-Modal"
+      ],
+      "source": "project_seed",
+      "confidence": 0.6,
+      "notes": "",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "ditting_emh_64",
+      "canonical_name": "Ditting EMH 64",
+      "manufacturer": "Ditting",
+      "model": "EMH 64",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 64,
+      "microns_per_step": 1.0,
+      "min_steps": 0,
+      "max_steps": 500,
+      "empirical_hydraulic_slope_per_step": 0.0141,
+      "empirical_slope_iqr": [
+        0.0084,
+        0.0279
+      ],
+      "empirical_pair_count": 30,
+      "empirical_user_count": 1,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Ditting EMH 64",
+        "Ditting 64"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.765,
+      "notes": "Micron-calibrated dial (~1 um/unit; verified by Visualizer slope).",
+      "metadata": {
+        "implied_effective_microns_per_step": 1.0
+      }
+    },
+    {
+      "grinder_id": "rancilio_rocky",
+      "canonical_name": "Rancilio Rocky",
+      "manufacturer": "Rancilio",
+      "model": "Rocky",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 50,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 55,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 1,
+      "empirical_user_count": 1,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Rancilio Rocky",
+        "Rocky"
+      ],
+      "source": "project_seed",
+      "confidence": 0.55,
+      "notes": "",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "femobook_a68",
+      "canonical_name": "Femobook A68",
+      "manufacturer": "Femobook",
+      "model": "A68",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": null,
+      "burr_geometry": "conical",
+      "burr_size_mm": 68,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": 300,
+      "empirical_hydraulic_slope_per_step": 0.7585,
+      "empirical_slope_iqr": [
+        0.4744,
+        1.6275
+      ],
+      "empirical_pair_count": 10,
+      "empirical_user_count": 1,
+      "physics_verified_direction": true,
+      "aliases": [
+        "Femobook A68",
+        "A68"
+      ],
+      "source": "visualizer_physics_verified",
+      "confidence": 0.755,
+      "notes": "68 mm conical grinder (~8 um/micro click, ~80 um/major number; left optional across scales).",
+      "metadata": {
+        "implied_effective_microns_per_step": 54.2
+      }
+    },
+    {
+      "grinder_id": "rocket_faustino",
+      "canonical_name": "Rocket Faustino / Fausto",
+      "manufacturer": "Rocket",
+      "model": "Faustino",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepless",
+      "burr_name": null,
+      "burr_geometry": "flat_classic",
+      "burr_size_mm": 50,
+      "microns_per_step": null,
+      "min_steps": 0,
+      "max_steps": null,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 2,
+      "empirical_user_count": 1,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Rocket Faustino",
+        "Rocket Fausto",
+        "Faustino"
+      ],
+      "source": "project_seed",
+      "confidence": 0.55,
+      "notes": "",
+      "metadata": {}
+    },
+    {
+      "grinder_id": "fellow_ode_gen_2",
+      "canonical_name": "Fellow Ode Gen 2",
+      "manufacturer": "Fellow",
+      "model": "Ode Gen 2",
+      "step_direction": "higher_is_coarser",
+      "adjustment_mode": "stepped",
+      "burr_name": "Mizen OM",
+      "burr_geometry": "flat_unimodal",
+      "burr_size_mm": 64,
+      "microns_per_step": null,
+      "min_steps": 1,
+      "max_steps": 11,
+      "empirical_hydraulic_slope_per_step": null,
+      "empirical_slope_iqr": null,
+      "empirical_pair_count": 3,
+      "empirical_user_count": 1,
+      "physics_verified_direction": false,
+      "aliases": [
+        "Fellow Ode Gen 2",
+        "Fellow Ode",
+        "Ode Gen 2"
+      ],
+      "source": "project_seed",
+      "confidence": 0.6,
+      "notes": "",
+      "metadata": {
+        "observed_burr_variants": [
+          "Mizen OM"
+        ]
+      }
+    }
+  ]
+}

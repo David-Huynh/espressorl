@@ -6,9 +6,15 @@ from typing import Any
 
 from espresso_rl.application.local_data import LocalDataService
 from espresso_rl.application.upload_maintenance import UploadQueueMaintenanceService
+from espresso_rl.ports.grinder_catalog import GrinderCatalogPort
 
 
 DASHBOARD_MAX_BODY_BYTES = 64_000
+GRINDER_SEARCH_CORS_HEADERS = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+}
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
@@ -23,9 +29,11 @@ def create_local_dashboard_app(
     service: LocalDataService,
     upload_maintenance: UploadQueueMaintenanceService,
     local_token: str,
+    *,
+    grinder_catalog: GrinderCatalogPort | None = None,
 ):
     from fastapi import Depends, FastAPI, Header, HTTPException
-    from fastapi.responses import HTMLResponse, PlainTextResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 
     app = FastAPI(title="EspressoRL Local", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -46,6 +54,19 @@ def create_local_dashboard_app(
     @app.get("/", response_class=HTMLResponse)
     def index() -> str:
         return _DASHBOARD_HTML
+
+    @app.options("/api/grinders/search")
+    def grinder_search_preflight() -> Response:
+        return Response(status_code=204, headers=GRINDER_SEARCH_CORS_HEADERS)
+
+    @app.get("/api/grinders/search")
+    def grinder_search(q: str = "", limit: int = 8) -> JSONResponse:
+        query = str(q or "").strip()
+        if len(query) < 2 or len(query) > 80 or grinder_catalog is None:
+            return JSONResponse({"suggestions": []}, headers=GRINDER_SEARCH_CORS_HEADERS)
+        clamped_limit = max(1, min(10, int(limit)))
+        suggestions = grinder_catalog.search(query, limit=clamped_limit)
+        return JSONResponse({"suggestions": suggestions}, headers=GRINDER_SEARCH_CORS_HEADERS)
 
     @app.get("/api/status", dependencies=[Depends(require_local)])
     def status(limit: int = 500) -> dict:
@@ -117,10 +138,16 @@ def start_local_dashboard(
     host: str,
     port: int,
     stop_event: threading.Event,
+    grinder_catalog: GrinderCatalogPort | None = None,
 ) -> threading.Thread:
     import uvicorn
 
-    app = create_local_dashboard_app(service, upload_maintenance, local_token)
+    app = create_local_dashboard_app(
+        service,
+        upload_maintenance,
+        local_token,
+        grinder_catalog=grinder_catalog,
+    )
     config = uvicorn.Config(app, host=host, port=port, log_level="info")
     server = uvicorn.Server(config)
 

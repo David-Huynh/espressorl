@@ -13,17 +13,24 @@ import numpy as np
 
 from espresso_rl.domain.cpbo import RecipeDomain
 from espresso_rl.domain.cpbo_hydraulic_prior import (
-    DEFAULT_MAX_GRINDER_SLOPE,
-    DEFAULT_MIN_GRINDER_SLOPE,
-    DEFAULT_MONOTONIC_GRINDER_SLOPE,
     LocalGrinderObservation,
     LocalGrinderWarmStart,
     compute_shot_conductance,
     estimate_local_grinder_warm_start,
 )
-from espresso_rl.domain.models import GrinderStepDirection, ShotRecord, ShotType
+from espresso_rl.domain.grinder_catalog import (
+    ResolvedHydraulicSlope,
+    resolve_grinder_hydraulic_slope,
+)
+from espresso_rl.domain.models import (
+    GrinderCalibrationMode,
+    GrinderStepDirection,
+    ShotRecord,
+    ShotType,
+)
 from espresso_rl.domain.neubay_policy import BrewStylePrior
 from espresso_rl.optimizers.cpbo_config import HydraulicPriorConfig, TrustRegionConfig
+from espresso_rl.ports.grinder_catalog import GrinderCatalogPort
 from espresso_rl.ports.repositories import ShotRepository
 
 
@@ -35,6 +42,7 @@ class NewBagCPBOPlan:
     recipe_domain: RecipeDomain
     trust_region_config: TrustRegionConfig
     hydraulic_prior_config: HydraulicPriorConfig
+    resolved_slope: ResolvedHydraulicSlope | None = None
 
 
 def _shot_conductance_from_record(shot: ShotRecord) -> float | None:
@@ -71,30 +79,25 @@ def _absolute_grind_from_record(shot: ShotRecord) -> float | None:
 class LocalGrinderWarmStartService:
     """Computes local per-grinder Shot-1 warm-starts and safe basket-tight CPBO search configs."""
 
-    def __init__(self, shots: ShotRepository) -> None:
+    def __init__(
+        self,
+        shots: ShotRepository,
+        grinder_catalog: GrinderCatalogPort | None = None,
+    ) -> None:
         self._shots = shots
+        self._grinder_catalog = grinder_catalog
 
-    def prepare_new_bag(
+    def _collect_local_observations(
         self,
         *,
         install_id: str,
         machine_id: str,
         grinder_context_id: str,
-        grinder_step_direction: GrinderStepDirection,
-        style_prior: BrewStylePrior | None = None,
-        profile_id: str | None = None,
-        roast_level: str | None = None,
-        basket_size_g: float = 18.0,
-        dose_margin_g: float = 2.0,
-        grind_radius_steps: float = 25.0,
-        max_grind_step_per_shot: float = 4.0,
-        max_dose_step_per_shot_g: float = 1.0,
         winner_shot_ids: Sequence[str] = (),
         shot_roast_levels: Mapping[str, str] | None = None,
         shot_style_ids: Mapping[str, str] | None = None,
         history_limit: int = 500,
-    ) -> NewBagCPBOPlan:
-        """Build a local Shot-1 warm-start + safe wide CPBO domain strictly from local grinder shots."""
+    ) -> list[LocalGrinderObservation]:
         winner_set = set(winner_shot_ids)
         roast_map = shot_roast_levels or {}
         style_map = shot_style_ids or {}
@@ -123,7 +126,119 @@ class LocalGrinderWarmStartService:
                     excluded=rec.exclude_from_local_optimization,
                 )
             )
+        return observations
 
+    def resolve_hydraulic_prior_for_shot(
+        self,
+        shot: ShotRecord,
+        *,
+        grinder_name: str | None = None,
+        history_limit: int = 200,
+    ) -> HydraulicPriorConfig:
+        """Resolve per-grinder hydraulic slope for a live CPBO suggestion.
+
+        Priority (zero-trust, local-overrides-prior):
+          1. Local fitted per-grinder slope from this machine's own prior shots on `grinder_context_id`
+          2. Verified catalog empirical slope (matched by `grinder_name` or `grinder_context_id`)
+          3. Explicit calibrated `shot.microns_per_step` (skipped when `UNCALIBRATED` so a nominal
+             placeholder never masks a verified catalog entry or wide uncalibrated prior)
+          4. Catalog mechanical `microns_per_step`
+          5. Conservative wide uncalibrated default (`0.08`, `prior_slope_std=0.25`)
+        """
+        catalog_entry = None
+        if self._grinder_catalog is not None:
+            for candidate_name in (grinder_name, shot.grinder_context_id):
+                if candidate_name:
+                    catalog_entry = self._grinder_catalog.resolve_by_name(candidate_name)
+                    if catalog_entry is not None:
+                        break
+
+        explicit_microns: float | None = (
+            None
+            if shot.grinder_calibration_mode == GrinderCalibrationMode.UNCALIBRATED
+            else float(shot.microns_per_step)
+        )
+        base_prior = resolve_grinder_hydraulic_slope(
+            local_fitted_slope=None,
+            user_microns_per_step=explicit_microns,
+            catalog_entry=catalog_entry,
+        )
+
+        local_slope: float | None = None
+        if shot.grinder_context_id:
+            observations = self._collect_local_observations(
+                install_id=shot.install_id,
+                machine_id=shot.machine_id,
+                grinder_context_id=shot.grinder_context_id,
+                history_limit=history_limit,
+            )
+            if len(observations) >= 2:
+                ws = estimate_local_grinder_warm_start(
+                    observations,
+                    grinder_context_id=shot.grinder_context_id,
+                    grinder_step_direction=shot.grinder_step_direction,
+                    profile_id=shot.profile_id,
+                    prior_slope=base_prior.slope,
+                    prior_slope_std=max(base_prior.prior_slope_std, 0.50),
+                )
+                local_slope = ws.estimated_grinder_slope
+
+        resolved = resolve_grinder_hydraulic_slope(
+            local_fitted_slope=local_slope,
+            user_microns_per_step=explicit_microns,
+            catalog_entry=catalog_entry,
+        )
+        return HydraulicPriorConfig(
+            enabled=True,
+            default_grinder_slope=resolved.slope,
+            prior_slope_std=resolved.prior_slope_std,
+        )
+
+    def prepare_new_bag(
+        self,
+        *,
+        install_id: str,
+        machine_id: str,
+        grinder_context_id: str,
+        grinder_step_direction: GrinderStepDirection,
+        grinder_name: str | None = None,
+        microns_per_step: float | None = None,
+        style_prior: BrewStylePrior | None = None,
+        profile_id: str | None = None,
+        roast_level: str | None = None,
+        basket_size_g: float = 18.0,
+        dose_margin_g: float = 2.0,
+        grind_radius_steps: float = 25.0,
+        max_grind_step_per_shot: float = 4.0,
+        max_dose_step_per_shot_g: float = 1.0,
+        winner_shot_ids: Sequence[str] = (),
+        shot_roast_levels: Mapping[str, str] | None = None,
+        shot_style_ids: Mapping[str, str] | None = None,
+        history_limit: int = 500,
+    ) -> NewBagCPBOPlan:
+        """Build a local Shot-1 warm-start + safe wide CPBO domain strictly from local grinder shots."""
+        observations = self._collect_local_observations(
+            install_id=install_id,
+            machine_id=machine_id,
+            grinder_context_id=grinder_context_id,
+            winner_shot_ids=winner_shot_ids,
+            shot_roast_levels=shot_roast_levels,
+            shot_style_ids=shot_style_ids,
+            history_limit=history_limit,
+        )
+
+        catalog_entry = None
+        if self._grinder_catalog is not None:
+            for candidate_name in (grinder_name, grinder_context_id):
+                if candidate_name:
+                    catalog_entry = self._grinder_catalog.resolve_by_name(candidate_name)
+                    if catalog_entry is not None:
+                        break
+        base_prior = resolve_grinder_hydraulic_slope(
+            local_fitted_slope=None,
+            user_microns_per_step=microns_per_step,
+            catalog_entry=catalog_entry,
+        )
         warm_start = estimate_local_grinder_warm_start(
             observations,
             grinder_context_id=grinder_context_id,
@@ -133,6 +248,8 @@ class LocalGrinderWarmStartService:
             roast_level=roast_level,
             basket_size_g=basket_size_g,
             dose_margin_g=dose_margin_g,
+            prior_slope=base_prior.slope,
+            prior_slope_std=max(base_prior.prior_slope_std, 0.50),
         )
         recipe_domain = RecipeDomain.for_basket(
             basket_size_g=basket_size_g,
@@ -143,24 +260,20 @@ class LocalGrinderWarmStartService:
             max_grind_step_per_shot=max_grind_step_per_shot,
             max_dose_step_per_shot_g=max_dose_step_per_shot_g,
         )
-        slope = (
-            float(
-                np.clip(
-                    warm_start.estimated_grinder_slope,
-                    DEFAULT_MIN_GRINDER_SLOPE,
-                    DEFAULT_MAX_GRINDER_SLOPE,
-                )
-            )
-            if warm_start.estimated_grinder_slope is not None
-            else DEFAULT_MONOTONIC_GRINDER_SLOPE
+        resolved = resolve_grinder_hydraulic_slope(
+            local_fitted_slope=warm_start.estimated_grinder_slope,
+            user_microns_per_step=microns_per_step,
+            catalog_entry=catalog_entry,
         )
         hydraulic_prior_cfg = HydraulicPriorConfig(
             enabled=True,
-            default_grinder_slope=slope,
+            default_grinder_slope=resolved.slope,
+            prior_slope_std=resolved.prior_slope_std,
         )
         return NewBagCPBOPlan(
             warm_start=warm_start,
             recipe_domain=recipe_domain,
             trust_region_config=trust_region_cfg,
             hydraulic_prior_config=hydraulic_prior_cfg,
+            resolved_slope=resolved,
         )

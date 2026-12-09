@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 from typing import Callable
 
+from espresso_rl.application.grinder_warm_start import LocalGrinderWarmStartService
 from espresso_rl.application.preference_optimization import (
     ConsecutivePreferenceOptimizationService,
 )
@@ -68,6 +69,7 @@ class CPBORuntimeBridge:
         *,
         comparison_mode: ComparisonMode,
         emit_recommendations: bool = True,
+        grinder_warm_start: LocalGrinderWarmStartService | None = None,
     ) -> None:
         self._optimizer = optimizer
         self._shots = shots
@@ -76,6 +78,16 @@ class CPBORuntimeBridge:
         self._comparison_sink = comparison_sink
         self._comparison_mode = ComparisonMode(comparison_mode)
         self._emit_recommendations = bool(emit_recommendations)
+        self._grinder_warm_start = grinder_warm_start
+
+    def _suggest_next_for_shot(self, run_id: str, shot: ShotRecord) -> Suggestion:
+        if self._grinder_warm_start is not None:
+            prior_override = self._grinder_warm_start.resolve_hydraulic_prior_for_shot(shot)
+            return self._optimizer.suggest_next(
+                run_id,
+                hydraulic_prior_override=prior_override,
+            )
+        return self._optimizer.suggest_next(run_id)
 
     @property
     def emit_recommendations(self) -> bool:
@@ -146,7 +158,7 @@ class CPBORuntimeBridge:
                     False,
                     "optimization_run_has_no_valid_shot",
                 )
-            suggestion = self._optimizer.suggest_next(run.run_id)
+            suggestion = self._suggest_next_for_shot(run.run_id, shot)
             recommendation = self._machine_recommendation(
                 suggestion,
                 shot,
@@ -222,7 +234,7 @@ class CPBORuntimeBridge:
             # A physical shot may arrive after a process restart or without the
             # displayed proposal. Establish the correct anchor first, then keep
             # the actual observed recipe instead of fabricating follow-through.
-            self._optimizer.suggest_next(run_id)
+            self._suggest_next_for_shot(run_id, shot)
 
         status = _physical_status(shot)
         self._optimizer.record_shot(
@@ -255,7 +267,7 @@ class CPBORuntimeBridge:
         if not self._emit_recommendations:
             return CPBOShotOutcome(run_id, None, False, "taste_learning_only_no_recommendation")
 
-        suggestion = self._optimizer.suggest_next(run_id)
+        suggestion = self._suggest_next_for_shot(run_id, shot)
         recommendation = self._machine_recommendation(suggestion, shot, current_recipe)
         self._recommendation_sink(recommendation)
         return CPBOShotOutcome(run_id, recommendation, False)
@@ -352,7 +364,7 @@ class CPBORuntimeBridge:
             return None
         if not self._emit_recommendations:
             return None
-        suggestion = self._optimizer.suggest_next(event.optimization_run_id)
+        suggestion = self._suggest_next_for_shot(event.optimization_run_id, shot)
         recommendation = self._machine_recommendation(suggestion, shot, current_recipe)
         self._recommendation_sink(recommendation)
         return recommendation
@@ -396,8 +408,9 @@ class CPBORuntimeBridge:
                     False,
                     "optimization_stopped_by_user" if state.stopped_by_user else "local_optimization_converged",
                 )
-            suggestion = self._optimizer.suggest_next(
-                preference_shot.optimization_run_id
+            suggestion = self._suggest_next_for_shot(
+                preference_shot.optimization_run_id,
+                current_shot,
             )
             recommendation = self._machine_recommendation(
                 suggestion,
@@ -453,7 +466,10 @@ class CPBORuntimeBridge:
                 False,
                 "optimization_stopped_by_user" if state.stopped_by_user else "local_optimization_converged",
             )
-        suggestion = self._optimizer.suggest_next(preference_shot.optimization_run_id)
+        suggestion = self._suggest_next_for_shot(
+            preference_shot.optimization_run_id,
+            current_shot,
+        )
         recommendation = self._machine_recommendation(
             suggestion,
             current_shot,
@@ -510,7 +526,7 @@ class CPBORuntimeBridge:
             raise ValueError("resumed CPBO shot no longer has complete recipe controls")
         suggestion = (
             self._optimizer.get_pending_suggestion(run.run_id)
-            or self._optimizer.suggest_next(run.run_id)
+            or self._suggest_next_for_shot(run.run_id, shot)
         )
         recommendation = self._machine_recommendation(
             suggestion,
@@ -542,7 +558,7 @@ class CPBORuntimeBridge:
         if current.state.value not in {"idle", "standby", "wake"}:
             raise ValueError("finish the active process before restoring best shot")
         recipe = _known_recipe(shot)
-        active = current.current_recipe()
+        active = current.current_recipe(fallback_microns_per_step=shot.microns_per_step)
         if recipe is None or active is None:
             raise ValueError("best or current recipe controls are incomplete")
         if (shot.install_id != event.install_id or not _same_machine_id(shot.machine_id, event.machine_id)
@@ -633,7 +649,9 @@ class CPBORuntimeBridge:
         current_absolute_step = shot.current_absolute_step
         absolute_reference_step = shot.absolute_reference_step
         if current_machine_state is not None and _machine_state_matches_shot(current_machine_state, shot):
-            active_recipe = current_machine_state.current_recipe()
+            active_recipe = current_machine_state.current_recipe(
+                fallback_microns_per_step=shot.microns_per_step,
+            )
             if active_recipe is not None:
                 projection_recipe = active_recipe
                 grinder_calibration_mode = current_machine_state.grinder_calibration_mode

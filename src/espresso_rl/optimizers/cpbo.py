@@ -71,6 +71,7 @@ class ConsecutivePreferentialBayesianOptimizer:
         comparisons: Sequence[PreferenceComparison],
         state: OptimizerState,
         now: int,
+        hydraulic_prior_override: HydraulicPriorConfig | None = None,
     ) -> SuggestionComputation:
         self._validate_configuration_version(run, state)
         if (
@@ -185,7 +186,12 @@ class ConsecutivePreferentialBayesianOptimizer:
         )
         prior_log_weights: Tensor | None = None
         hydraulic_prior_warnings: tuple[str, ...] = ()
-        if run.context.style_prior is not None and self.config.hydraulic_prior.enabled:
+        effective_hydraulic_prior = (
+            hydraulic_prior_override
+            if hydraulic_prior_override is not None
+            else self.config.hydraulic_prior
+        )
+        if run.context.style_prior is not None and effective_hydraulic_prior.enabled:
             prior_mean_np, hydraulic_prior_warnings = _evaluate_hydraulic_prior_mean(
                 valid_shots=valid_shots,
                 recipe_by_id=recipe_by_id,
@@ -194,7 +200,7 @@ class ConsecutivePreferentialBayesianOptimizer:
                 style_prior=run.context.style_prior,
                 anchor_dose_g=anchor_recipe.dose_g,
                 comparison_count=len(comparisons),
-                config=self.config.hydraulic_prior,
+                config=effective_hydraulic_prior,
             )
             if prior_mean_np is not None:
                 prior_log_weights = torch.as_tensor(

@@ -171,7 +171,12 @@ class ConsecutivePreferenceOptimizationService:
             is_baseline=True,
         )
 
-    def suggest_next(self, run_id: str) -> Suggestion:
+    def suggest_next(
+        self,
+        run_id: str,
+        *,
+        hydraulic_prior_override: Any = None,
+    ) -> Suggestion:
         run = self._require_run(run_id)
         state = self._require_state(run_id)
         if state.stopped_by_user:
@@ -193,14 +198,17 @@ class ConsecutivePreferenceOptimizationService:
         recipes = self._repository.list_recipes(run_id)
         shots = self._repository.list_shots(run_id)
         comparisons = self._repository.list_comparisons(run_id)
-        computation = self._optimizer.suggest(
-            run=run,
-            recipes=recipes,
-            shots=shots,
-            comparisons=comparisons,
-            state=state,
-            now=self._clock(),
-        )
+        suggest_kwargs: dict[str, Any] = {
+            "run": run,
+            "recipes": recipes,
+            "shots": shots,
+            "comparisons": comparisons,
+            "state": state,
+            "now": self._clock(),
+        }
+        if hydraulic_prior_override is not None:
+            suggest_kwargs["hydraulic_prior_override"] = hydraulic_prior_override
+        computation = self._optimizer.suggest(**suggest_kwargs)
         suggestion = computation.suggestion
         updated_state = replace(
             state,

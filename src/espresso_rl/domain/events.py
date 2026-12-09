@@ -747,17 +747,24 @@ class MachineStateEvent:
         object.__setattr__(self, "profile_label", _optional_string(self.profile_label, "profile_label", 160))
         object.__setattr__(self, "raw_profile_hash", _optional_sha256(self.raw_profile_hash, "raw_profile_hash"))
 
-    def current_recipe(self) -> Recipe | None:
+    def current_recipe(self, *, fallback_microns_per_step: float | None = None) -> Recipe | None:
+        effective_microns = (
+            self.microns_per_step
+            if self.microns_per_step is not None
+            else fallback_microns_per_step
+        )
         if (
             self.relative_grind_steps_from_reference is None
-            or self.microns_per_step is None
+            or effective_microns is None
+            or not math.isfinite(float(effective_microns))
+            or float(effective_microns) <= 0.0
             or self.dose_in_g is None
             or self.target_yield_g is None
         ):
             return None
         return Recipe(
             relative_grind_steps_from_reference=self.relative_grind_steps_from_reference,
-            microns_per_step=self.microns_per_step,
+            microns_per_step=float(effective_microns),
             dose_g=self.dose_in_g,
             target_yield_g=self.target_yield_g,
             grinder_step_direction=self.grinder_step_direction,

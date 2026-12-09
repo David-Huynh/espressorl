@@ -579,6 +579,14 @@ class GaggimateMQTTClient:
         beverage_out_g = _positive_optional_float(beverage_out_g)
         if time_ms and (shot_time_s is None or trimmed_to_shot_time):
             shot_time_s = float(time_ms[-1]) / 1000.0
+        raw_microns = payload.get("microns_per_step")
+        if raw_microns is None or (isinstance(raw_microns, str) and not raw_microns.strip()):
+            microns_per_step = float(self._config.microns_per_step)
+        else:
+            parsed_microns = _positive_control_float(raw_microns, "microns_per_step")
+            if parsed_microns is None:
+                raise ValueError("microns_per_step must be finite and positive when present")
+            microns_per_step = parsed_microns
         return ShotProfileEvent(
             shot_id=str(payload.get("shot_id") or payload.get("id") or new_id("shot")),
             install_id=install_id,
@@ -596,7 +604,7 @@ class GaggimateMQTTClient:
             pump_target_mode=pump_target_mode,
             valve_open=valve_open,
             weight=weight,
-            microns_per_step=float(payload.get("microns_per_step", self._config.microns_per_step)),
+            microns_per_step=microns_per_step,
             relative_grind_steps_from_reference=relative_grind_steps,
             grind_observed=grind_observed,
             dose_in_g=dose_in_g,
