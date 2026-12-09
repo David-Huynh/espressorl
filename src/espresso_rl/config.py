@@ -67,6 +67,9 @@ class Config:
     local_dashboard_host: str = "0.0.0.0"
     local_dashboard_port: int = 8081
     local_dashboard_token: str = ""
+    live_assist_actor_path: str = ""
+    live_assist_h3_path: str = ""
+    live_assist_lease_duration_ms: int = 750
     data_dir: Path = field(default_factory=lambda: _DATA_DIR)
 
     def __post_init__(self) -> None:
@@ -273,6 +276,22 @@ class Config:
                 opts,
                 "local_dashboard_token",
                 "ESPRESSORL_LOCAL_DASHBOARD_TOKEN",
+            ),
+            live_assist_actor_path=_option_string_or_env(
+                opts,
+                "live_assist_actor_path",
+                "ESPRESSORL_ACTOR_MODEL_PATH",
+            ),
+            live_assist_h3_path=_option_string_or_env(
+                opts,
+                "live_assist_h3_path",
+                "ESPRESSORL_H3_MODEL_PATH",
+            ),
+            live_assist_lease_duration_ms=int(
+                opts.get(
+                    "live_assist_lease_duration_ms",
+                    os.getenv("ESPRESSORL_LIVE_ASSIST_LEASE_MS", 750),
+                )
             ),
             data_dir=data_dir,
         )

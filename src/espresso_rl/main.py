@@ -9,8 +9,10 @@ from typing import Callable
 from urllib.parse import urlsplit, urlunsplit
 
 from espresso_rl.adapters.gaggimate_mqtt import GaggimateMQTTClient
+from espresso_rl.adapters.neubay_model_loader import LoadedNeubayModels, load_verified_neubay_models
 from espresso_rl.adapters.delivery_receipts import DatabaseDeliveryReceipts
 from espresso_rl.adapters.postgres_repositories import (
+    PostgresActorTasteHistoryRepository,
     PostgresCommunityWarehouse,
     PostgresLocalDataRepository,
     PostgresLiveShotSessionRepository,
@@ -21,6 +23,7 @@ from espresso_rl.adapters.postgres_repositories import (
     PostgresUploadQueueRepository,
 )
 from espresso_rl.adapters.sqlite_repositories import (
+    SQLiteActorTasteHistoryRepository,
     SQLiteLocalDataRepository,
     SQLiteLiveShotSessionRepository,
     SQLitePreferentialOptimizationRepository,
@@ -44,6 +47,7 @@ from espresso_rl.adapters.supabase_upload import (
     UploadQueueWorker,
 )
 from espresso_rl.application.admin_pipeline import AdminPipelineService
+from espresso_rl.application.live_assist import LiveAssistPolicyService, is_stage2_taste_run_id
 from espresso_rl.application.live_telemetry import LiveShotTelemetryService
 from espresso_rl.application.community_credentials import CommunityCredentialService
 from espresso_rl.application.community_mirror import CommunityMirrorService
@@ -65,9 +69,12 @@ from espresso_rl.domain.community import CommunityUploadCredentials
 from espresso_rl.domain.cpbo import (
     CPBOProfile,
     ComparisonMode,
+    ControllerMode,
+    OptimizerControlAction,
     RecipeDomain,
     RecipeParameter,
     RecipeSpace,
+    derive_cpbo_controller_mode,
 )
 from espresso_rl.domain.events import (
     LocalResetEvent,
@@ -97,7 +104,7 @@ from espresso_rl.optimizers.cpbo_config import (
 )
 from espresso_rl.optimizers.cpbo_trace import TRACE_FEATURE_NAMES, extract_trace_features
 from espresso_rl.ports.community import CommunityCredentialRegistrar, CommunityCredentialStore
-from espresso_rl.ports.live_telemetry import LiveShotSessionRepository
+from espresso_rl.ports.live_telemetry import ActorTasteHistoryRepository, LiveShotSessionRepository
 from espresso_rl.ports.preference_optimization import PreferentialOptimizationRepository
 from espresso_rl.ports.repositories import (
     LocalDataRepository,
@@ -134,6 +141,15 @@ def run_public(config: Config) -> None:
         preference_optimization_repo,
         live_shot_repo,
     ) = open_repositories(config)
+    actor_taste_repo: ActorTasteHistoryRepository = (
+        PostgresActorTasteHistoryRepository(shot_repo._store)
+        if config.storage_backend == "postgres"
+        else SQLiteActorTasteHistoryRepository(shot_repo._store)
+    )
+    loaded_models: LoadedNeubayModels | None = load_verified_neubay_models(
+        actor_override_path=config.live_assist_actor_path,
+        h3_override_path=config.live_assist_h3_path,
+    )
     cpbo_profiles = {
         CPBOProfile.APPLICATION.value: application_cpbo_config(),
         CPBOProfile.PAPER_FIDELITY.value: paper_fidelity_cpbo_config(),
@@ -168,17 +184,73 @@ def run_public(config: Config) -> None:
         clock=config.now,
         community_upload_enabled_default=False,
     )
-    live_telemetry = LiveShotTelemetryService(
-        live_shot_repo,
-        clock_ms=lambda: int(config.now()) * 1000,
-    )
+    live_assist_lock = threading.Lock()
+    live_assist_flags: dict[str, bool] = {
+        "live_assist_enabled": False,
+        "taste_learning_enabled": False,
+        "local_optimization_enabled": True,
+    }
+
+    def effective_controller_mode() -> ControllerMode:
+        with live_assist_lock:
+            la_enabled = live_assist_flags["live_assist_enabled"]
+        return derive_cpbo_controller_mode(
+            models_loaded=(loaded_models is not None),
+            live_assist_enabled=la_enabled,
+        )
+
+    def context_factory_with_live_mode(shot):
+        base = strict_context_from_shot(shot)
+        return replace(base, controller_mode=effective_controller_mode())
+
     cpbo_runtime = CPBORuntimeBridge(
         optimizer=cpbo_service,
         shots=shot_repo,
         recommendation_sink=service.persist_generated_recommendation,
         comparison_sink=service.enqueue_comparison_upload,
-        context_factory=strict_context_from_shot,
+        context_factory=context_factory_with_live_mode,
         comparison_mode=config.cpbo.comparison_mode,
+    )
+
+    def _cpbo_stage_lookup(install_id: str, machine_id: str, bean_context_id: str | None) -> tuple[bool, bool]:
+        with live_assist_lock:
+            dial_in_on = live_assist_flags["local_optimization_enabled"]
+        if not bean_context_id:
+            return (dial_in_on, False)
+        recent = shot_repo.list_recent(
+            install_id=install_id,
+            machine_id=machine_id,
+            bean_context_id=bean_context_id,
+            limit=20,
+        )
+        for s in reversed(recent):
+            st = cpbo_runtime.local_optimization_status_for_shot(s)
+            if st is not None:
+                return (dial_in_on and not st.stopped_by_user, st.locally_converged)
+        return (dial_in_on, False)
+
+    mqtt_client_holder: dict[str, GaggimateMQTTClient | None] = {"client": None}
+
+    class _LateBoundLiveCommandPublisher:
+        def publish_live_control_command(self, command) -> None:
+            client = mqtt_client_holder["client"]
+            if client is not None:
+                client.publish_live_control_command(command)
+
+    live_assist = LiveAssistPolicyService(
+        actor=loaded_models.actor if loaded_models is not None else None,
+        h3=loaded_models.h3 if loaded_models is not None else None,
+        shots=shot_repo,
+        taste_history=actor_taste_repo,
+        publisher=_LateBoundLiveCommandPublisher(),
+        cpbo_stage_lookup=_cpbo_stage_lookup,
+        lease_duration_ms=config.live_assist_lease_duration_ms,
+        clock_ms=lambda: int(config.now()) * 1000,
+    )
+    live_telemetry = LiveShotTelemetryService(
+        live_shot_repo,
+        clock_ms=lambda: int(config.now()) * 1000,
+        consumer=live_assist,
     )
     upload_maintenance = UploadQueueMaintenanceService(upload_queue_repo, clock=config.now)
     local_data_service = LocalDataService(
@@ -238,6 +310,10 @@ def run_public(config: Config) -> None:
             active_taste_goal = status_context["taste_goal"]
         if not isinstance(active_taste_goal, TasteGoal):
             active_taste_goal = TasteGoal.balanced()
+        with live_assist_lock:
+            la_enabled = live_assist_flags["live_assist_enabled"]
+            tl_enabled = live_assist_flags["taste_learning_enabled"]
+            dial_in_enabled = live_assist_flags["local_optimization_enabled"]
         mqtt_client.publish_status(
             machine_id,
             build_status_payload(
@@ -258,6 +334,11 @@ def run_public(config: Config) -> None:
                 last_recommendation_at=last_recommendation_at,
                 mode=mode,
                 taste_goal=active_taste_goal,
+                live_assist=live_assist,
+                loaded_models=loaded_models,
+                live_assist_enabled=la_enabled,
+                taste_learning_enabled=tl_enabled,
+                local_optimization_enabled=dial_in_enabled,
             ),
         )
 
@@ -285,6 +366,19 @@ def run_public(config: Config) -> None:
             publish_status(machine_id, bean_context_id, grinder_context_id, **kwargs)
 
     def cpbo_recommendation_after_shot(shot) -> PostShotOptimizationResult:
+        with live_assist_lock:
+            dial_in_enabled = live_assist_flags["local_optimization_enabled"]
+            la_enabled = live_assist_flags["live_assist_enabled"]
+            tl_enabled = live_assist_flags["taste_learning_enabled"]
+        if not dial_in_enabled:
+            # Stage 2 or manual Live Assist: never mutate CPBO trust region or emit grind/dose recommendations.
+            if la_enabled and tl_enabled and live_assist.ready:
+                pref_req = live_assist.build_stage2_preference_request(
+                    shot,
+                    comparison_mode=config.cpbo.comparison_mode,
+                )
+                return PostShotOptimizationResult(recommendation=None, preference_request=pref_req)
+            return PostShotOptimizationResult(recommendation=None, preference_request=None)
         outcome = cpbo_runtime.handle_shot(shot)
         if outcome.skipped_reason == "shot_already_processed":
             logger.info("CPBO ignored idempotent replay of shot %s", shot.shot_id)
@@ -309,6 +403,26 @@ def run_public(config: Config) -> None:
     )
 
     def on_preference(event: PreferenceFeedbackEvent) -> None:
+        if is_stage2_taste_run_id(event.optimization_run_id):
+            recorded = live_assist.handle_stage2_preference(event)
+            logger.info(
+                "Stage-2 actor taste preference run=%s new=%s anchor=%s recorded=%s",
+                event.optimization_run_id,
+                event.new_shot_id,
+                event.anchor_shot_id,
+                recorded,
+            )
+            shot = shot_repo.get(event.new_shot_id)
+            publish_status(
+                event.machine_id,
+                shot.bean_context_id if shot is not None else None,
+                shot.grinder_context_id if shot is not None else None,
+                profile_id=shot.profile_id if shot is not None else None,
+                profile_label=shot.profile_label if shot is not None else None,
+                last_shot_id=event.new_shot_id,
+                taste_goal=event.taste_goal,
+            )
+            return
         recommendation = cpbo_runtime.handle_preference(event)
         if recommendation is None:
             logger.info(
@@ -447,6 +561,14 @@ def run_public(config: Config) -> None:
             return
         if event.optimizer_mode != OPTIMIZER_MODE_CPBO:
             raise ValueError("only CPBO is available")
+        with live_assist_lock:
+            if event.live_assist_enabled is not None:
+                live_assist_flags["live_assist_enabled"] = event.live_assist_enabled
+            if event.taste_learning_enabled is not None:
+                live_assist_flags["taste_learning_enabled"] = event.taste_learning_enabled
+            if event.local_optimization_enabled is not None:
+                live_assist_flags["local_optimization_enabled"] = event.local_optimization_enabled
+            cpbo_runtime.set_emit_recommendations(live_assist_flags["local_optimization_enabled"])
         recipe_domain = event.recipe_domain or config.cpbo.recipe_domain
         base_profile = cpbo_profiles[event.cpbo_profile_name.value]
         next_cpbo = replace(
@@ -531,6 +653,7 @@ def run_public(config: Config) -> None:
         logger.warning("Local reset machine=%s dry_run=%s counts=%s", event.machine_id, event.dry_run, result.counts)
         if not event.dry_run:
             logger.warning("CPBO reset counts=%s", cpbo_runtime.reset_owner(event.install_id, event.machine_id))
+            live_assist.clear_owner_taste_history(event.install_id, event.machine_id)
             mqtt_client.clear_recommendation(event.machine_id)
         publish_status(event.machine_id, None, None, taste_goal=TasteGoal.balanced())
 
@@ -540,6 +663,21 @@ def run_public(config: Config) -> None:
             config.machine_id,
         ):
             logger.warning("Ignoring optimizer control for unexpected owner")
+            return
+        if event.action == OptimizerControlAction.CLEAR_TASTE_HISTORY:
+            cleared = live_assist.clear_bean_taste_history(
+                event.install_id,
+                event.machine_id,
+                event.bean_context_id,
+            )
+            logger.info(
+                "Cleared %d Stage-2 actor taste comparisons for bean=%s",
+                cleared,
+                event.bean_context_id,
+            )
+            with status_context_lock:
+                grinder_id = status_context["grinder_context_id"]
+            publish_status(event.machine_id, event.bean_context_id, grinder_id)
             return
         outcome = cpbo_runtime.handle_optimizer_control(
             event, runtime_coordinator.latest_machine_state(event.install_id, event.machine_id),
@@ -583,6 +721,7 @@ def run_public(config: Config) -> None:
         on_local_reset=on_local_reset,
         on_live_shot=live_telemetry.handle,
     )
+    mqtt_client_holder["client"] = mqtt_client
 
     def shutdown(sig: int, frame: object) -> None:
         logger.info("Shutting down (signal %d)", sig)
@@ -610,6 +749,8 @@ def run_public(config: Config) -> None:
         shot_repo=shot_repo,
         upload_queue_repo=upload_queue_repo,
         cpbo_runtime=cpbo_runtime,
+        live_assist=live_assist,
+        loaded_models=loaded_models,
     )
     logger.info("Listening for canonical CPBO events via Gaggimate MQTT adapter")
     signal.pause()
@@ -653,6 +794,8 @@ def maybe_publish_startup_recommendation(
     shot_repo: ShotRepository | None = None,
     upload_queue_repo: UploadQueueRepository | None = None,
     cpbo_runtime: CPBORuntimeBridge | None = None,
+    live_assist: LiveAssistPolicyService | None = None,
+    loaded_models: LoadedNeubayModels | None = None,
     **_ignored: object,
 ) -> None:
     if config.machine_id == "gaggimate:local":
@@ -685,6 +828,8 @@ def maybe_publish_startup_recommendation(
             last_recommendation_at=current.updated_at if current else None,
             mode=current.mode.value if current else None,
             taste_goal=startup_taste_goal,
+            live_assist=live_assist,
+            loaded_models=loaded_models,
         ),
     )
 
@@ -708,6 +853,11 @@ def build_status_payload(
     last_recommendation_at: int | None = None,
     mode: str | None = None,
     taste_goal: TasteGoal | None = None,
+    live_assist: LiveAssistPolicyService | None = None,
+    loaded_models: LoadedNeubayModels | None = None,
+    live_assist_enabled: bool = False,
+    taste_learning_enabled: bool = False,
+    local_optimization_enabled: bool = True,
     **_ignored: object,
 ) -> dict:
     now = config.now()
@@ -880,6 +1030,21 @@ def build_status_payload(
         "upload_queue_last_rejected_at": latest_rejected.updated_at if latest_rejected else None,
         "community_upload_enabled": community_upload_enabled,
         "grinder_catalog_search_url": grinder_catalog_search_url(config),
+        "live_assist_ready": bool(live_assist is not None and live_assist.ready),
+        "live_assist_models_loaded": bool(loaded_models is not None),
+        "live_assist_actor_bytes": int(loaded_models.actor_bytes) if loaded_models is not None else 0,
+        "live_assist_h3_bytes": int(loaded_models.h3_bytes) if loaded_models is not None else 0,
+        "live_assist_control_mode": (
+            "neubay_rl_2d"
+            if (loaded_models is not None and live_assist_enabled)
+            else "static_profile_3d"
+        ),
+        "live_assist_actor_history_pairs": (
+            live_assist.count_bean_taste_comparisons(config.install_id, machine_id, bean_context_id)
+            if live_assist is not None
+            else 0
+        ),
+        "live_assist_last_tick_us": int(live_assist.last_inference_us) if live_assist is not None else 0,
     }
 
 

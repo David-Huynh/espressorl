@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from espresso_rl.domain.live_telemetry import (
+    ActorTasteComparison,
     LiveShotSampleEvent,
     LiveShotSession,
     LiveShotSessionStatus,
@@ -261,6 +262,18 @@ class SQLiteStore:
                 valve_open INTEGER NOT NULL,
                 PRIMARY KEY (shot_id, sequence)
             );
+            CREATE TABLE IF NOT EXISTS actor_taste_comparisons (
+                comparison_id TEXT PRIMARY KEY,
+                install_id TEXT NOT NULL,
+                machine_id TEXT NOT NULL,
+                bean_context_id TEXT NOT NULL,
+                winner_shot_id TEXT NOT NULL,
+                loser_shot_id TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 1.0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_actor_taste_comparisons_bean
+                ON actor_taste_comparisons (install_id, machine_id, bean_context_id, created_at);
             """
         )
         self.conn.execute(
@@ -1380,6 +1393,117 @@ class SQLiteLiveShotSessionRepository:
             """,
             _live_session_row(session),
         )
+
+
+class SQLiteActorTasteHistoryRepository:
+    def __init__(self, store: SQLiteStore) -> None:
+        self._store = store
+        self._lock = threading.RLock()
+
+    def record_comparison(self, comparison: ActorTasteComparison) -> None:
+        with self._lock, self._store.conn:
+            self._store.conn.execute(
+                """
+                INSERT INTO actor_taste_comparisons (
+                    comparison_id, install_id, machine_id, bean_context_id,
+                    winner_shot_id, loser_shot_id, confidence, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(comparison_id) DO UPDATE SET
+                    winner_shot_id=excluded.winner_shot_id,
+                    loser_shot_id=excluded.loser_shot_id,
+                    confidence=excluded.confidence,
+                    created_at=excluded.created_at
+                """,
+                (
+                    comparison.comparison_id,
+                    comparison.install_id,
+                    comparison.machine_id,
+                    comparison.bean_context_id,
+                    comparison.winner_shot_id,
+                    comparison.loser_shot_id,
+                    comparison.confidence,
+                    comparison.created_at,
+                ),
+            )
+
+    def list_comparisons(
+        self,
+        install_id: str,
+        machine_id: str,
+        bean_context_id: str,
+        *,
+        limit: int = 16,
+    ) -> list[ActorTasteComparison]:
+        with self._lock:
+            rows = self._store.conn.execute(
+                """
+                SELECT * FROM actor_taste_comparisons
+                WHERE install_id=? AND lower(machine_id)=lower(?) AND bean_context_id=?
+                ORDER BY created_at DESC, comparison_id DESC
+                LIMIT ?
+                """,
+                (install_id, machine_id, bean_context_id, max(1, int(limit))),
+            ).fetchall()
+        return [
+            ActorTasteComparison(
+                comparison_id=str(row["comparison_id"]),
+                install_id=str(row["install_id"]),
+                machine_id=str(row["machine_id"]),
+                bean_context_id=str(row["bean_context_id"]),
+                winner_shot_id=str(row["winner_shot_id"]),
+                loser_shot_id=str(row["loser_shot_id"]),
+                confidence=float(row["confidence"]),
+                created_at=int(row["created_at"]),
+            )
+            for row in reversed(rows)
+        ]
+
+    def count_comparisons(
+        self,
+        install_id: str,
+        machine_id: str,
+        bean_context_id: str,
+    ) -> int:
+        with self._lock:
+            row = self._store.conn.execute(
+                """
+                SELECT COUNT(*) AS count FROM actor_taste_comparisons
+                WHERE install_id=? AND lower(machine_id)=lower(?) AND bean_context_id=?
+                """,
+                (install_id, machine_id, bean_context_id),
+            ).fetchone()
+        return int(row["count"]) if row else 0
+
+    def clear_bean_history(
+        self,
+        install_id: str,
+        machine_id: str,
+        bean_context_id: str,
+    ) -> int:
+        with self._lock, self._store.conn:
+            cursor = self._store.conn.execute(
+                """
+                DELETE FROM actor_taste_comparisons
+                WHERE install_id=? AND lower(machine_id)=lower(?) AND bean_context_id=?
+                """,
+                (install_id, machine_id, bean_context_id),
+            )
+        return int(cursor.rowcount)
+
+    def clear_owner_history(
+        self,
+        install_id: str,
+        machine_id: str,
+    ) -> int:
+        with self._lock, self._store.conn:
+            cursor = self._store.conn.execute(
+                """
+                DELETE FROM actor_taste_comparisons
+                WHERE install_id=? AND lower(machine_id)=lower(?)
+                """,
+                (install_id, machine_id),
+            )
+        return int(cursor.rowcount)
 
 
 class SQLiteLocalDataRepository:

@@ -780,6 +780,9 @@ class OptimizerSettingsEvent:
     profile_label: str | None = None
     taste_goal: TasteGoal = field(default_factory=TasteGoal.balanced)
     recipe_domain: RecipeDomain | None = None
+    live_assist_enabled: bool | None = None
+    taste_learning_enabled: bool | None = None
+    local_optimization_enabled: bool | None = None
     source: str = "unknown"
 
     event_type: str = field(default="optimizer_settings", init=False)
@@ -798,6 +801,10 @@ class OptimizerSettingsEvent:
             object.__setattr__(self, "taste_goal", TasteGoal.from_dict(self.taste_goal))
         if self.recipe_domain is not None and not isinstance(self.recipe_domain, RecipeDomain):
             object.__setattr__(self, "recipe_domain", RecipeDomain.from_dict(self.recipe_domain))
+        for flag_name in ("live_assist_enabled", "taste_learning_enabled", "local_optimization_enabled"):
+            val = getattr(self, flag_name)
+            if val is not None and not isinstance(val, bool):
+                raise ValueError(f"{flag_name} must be boolean when provided")
         object.__setattr__(self, "source", _optional_string(self.source, "source", 80) or "unknown")
 
 
@@ -809,6 +816,7 @@ class OptimizerControlEvent:
     install_id: str
     machine_id: str
     timestamp: int
+    bean_context_id: str | None = None
     source: str = "unknown"
     schema_version: int = 1
 
@@ -833,6 +841,11 @@ class OptimizerControlEvent:
         ):
             raise ValueError("optimizer control timestamp must be a nonnegative integer")
         object.__setattr__(self, "action", OptimizerControlAction(self.action))
+        object.__setattr__(
+            self,
+            "bean_context_id",
+            _optional_string(self.bean_context_id, "bean_context_id", 160),
+        )
         object.__setattr__(
             self,
             "source",

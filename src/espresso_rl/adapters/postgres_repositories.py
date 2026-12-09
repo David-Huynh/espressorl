@@ -17,7 +17,7 @@ from espresso_rl.adapters.sqlite_repositories import (
     _shot_to_row,
     _upload_item_to_row,
 )
-from espresso_rl.domain.live_telemetry import LiveShotSampleEvent, LiveShotSession
+from espresso_rl.domain.live_telemetry import ActorTasteComparison, LiveShotSampleEvent, LiveShotSession
 from espresso_rl.domain.community import (
     AdminActionLogEntry,
     CommunityAbuseEvent,
@@ -1077,6 +1077,117 @@ class PostgresLiveShotSessionRepository:
                 self._store.conn.rollback()
                 raise
         return len(rows)
+
+
+class PostgresActorTasteHistoryRepository:
+    def __init__(self, store: PostgresStore) -> None:
+        self._store = store
+        self._lock = threading.RLock()
+
+    def record_comparison(self, comparison: ActorTasteComparison) -> None:
+        with self._lock, self._store.conn.transaction():
+            self._store.conn.execute(
+                """
+                INSERT INTO actor_taste_comparisons (
+                    comparison_id, install_id, machine_id, bean_context_id,
+                    winner_shot_id, loser_shot_id, confidence, created_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(comparison_id) DO UPDATE SET
+                    winner_shot_id=EXCLUDED.winner_shot_id,
+                    loser_shot_id=EXCLUDED.loser_shot_id,
+                    confidence=EXCLUDED.confidence,
+                    created_at=EXCLUDED.created_at
+                """,
+                (
+                    comparison.comparison_id,
+                    comparison.install_id,
+                    comparison.machine_id,
+                    comparison.bean_context_id,
+                    comparison.winner_shot_id,
+                    comparison.loser_shot_id,
+                    comparison.confidence,
+                    comparison.created_at,
+                ),
+            )
+
+    def list_comparisons(
+        self,
+        install_id: str,
+        machine_id: str,
+        bean_context_id: str,
+        *,
+        limit: int = 16,
+    ) -> list[ActorTasteComparison]:
+        with self._lock:
+            rows = self._store.conn.execute(
+                """
+                SELECT * FROM actor_taste_comparisons
+                WHERE install_id=%s AND lower(machine_id)=lower(%s) AND bean_context_id=%s
+                ORDER BY created_at DESC, comparison_id DESC
+                LIMIT %s
+                """,
+                (install_id, machine_id, bean_context_id, max(1, int(limit))),
+            ).fetchall()
+        return [
+            ActorTasteComparison(
+                comparison_id=str(row["comparison_id"]),
+                install_id=str(row["install_id"]),
+                machine_id=str(row["machine_id"]),
+                bean_context_id=str(row["bean_context_id"]),
+                winner_shot_id=str(row["winner_shot_id"]),
+                loser_shot_id=str(row["loser_shot_id"]),
+                confidence=float(row["confidence"]),
+                created_at=int(row["created_at"]),
+            )
+            for row in reversed(rows)
+        ]
+
+    def count_comparisons(
+        self,
+        install_id: str,
+        machine_id: str,
+        bean_context_id: str,
+    ) -> int:
+        with self._lock:
+            row = self._store.conn.execute(
+                """
+                SELECT COUNT(*) AS count FROM actor_taste_comparisons
+                WHERE install_id=%s AND lower(machine_id)=lower(%s) AND bean_context_id=%s
+                """,
+                (install_id, machine_id, bean_context_id),
+            ).fetchone()
+        return int(row["count"]) if row else 0
+
+    def clear_bean_history(
+        self,
+        install_id: str,
+        machine_id: str,
+        bean_context_id: str,
+    ) -> int:
+        with self._lock, self._store.conn.transaction():
+            cursor = self._store.conn.execute(
+                """
+                DELETE FROM actor_taste_comparisons
+                WHERE install_id=%s AND lower(machine_id)=lower(%s) AND bean_context_id=%s
+                """,
+                (install_id, machine_id, bean_context_id),
+            )
+        return int(cursor.rowcount)
+
+    def clear_owner_history(
+        self,
+        install_id: str,
+        machine_id: str,
+    ) -> int:
+        with self._lock, self._store.conn.transaction():
+            cursor = self._store.conn.execute(
+                """
+                DELETE FROM actor_taste_comparisons
+                WHERE install_id=%s AND lower(machine_id)=lower(%s)
+                """,
+                (install_id, machine_id),
+            )
+        return int(cursor.rowcount)
 
 
 class PostgresLocalDataRepository:

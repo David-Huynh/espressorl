@@ -26,11 +26,13 @@ from espresso_rl.domain.events import (
     UploadQueueMaintenanceEvent,
 )
 from espresso_rl.domain.live_telemetry import (
+    LiveControlCommandEvent,
     LiveShotEndedEvent,
     LiveShotEvent,
     LiveShotSampleEvent,
     LiveShotStartedEvent,
 )
+from espresso_rl.domain.neubay_policy import BrewStylePrior
 from espresso_rl.domain.cpbo import PendingPreferenceRequest, RecipeDomain
 from espresso_rl.domain.models import Recommendation
 from espresso_rl.domain.models import new_id
@@ -49,6 +51,7 @@ OPTIMIZER_SETTINGS_TOPIC = "gaggimate/+/rl/settings"
 OPTIMIZER_CONTROL_TOPIC = "gaggimate/+/rl/control"
 LOCAL_RESET_TOPIC = "gaggimate/+/rl/local/reset"
 LIVE_SHOT_TOPIC = "gaggimate/+/rl/shot/live"
+LIVE_CONTROL_TOPIC_SUFFIX = "rl/live/command"
 SHOT_ACK_EVENT_TYPE = "shot_delivery_ack"
 SHOT_ACK_TOPIC_SUFFIX = "rl/shot/ack"
 
@@ -117,6 +120,7 @@ _OPTIMIZER_CONTROL_FIELDS = frozenset(
         "machine_id",
         "timestamp",
         "source",
+        "bean_context_id",
     }
 )
 
@@ -268,6 +272,27 @@ class GaggimateMQTTClient:
         }
         self._client.publish(topic, json.dumps(payload), qos=1, retain=True)
         logger.info("Published recommendation %s to %s", recommendation.recommendation_id, topic)
+
+    def publish_live_control_command(self, command: LiveControlCommandEvent) -> None:
+        machine_topic_id = _machine_topic_id(command.machine_id)
+        topic = f"gaggimate/{machine_topic_id}/{LIVE_CONTROL_TOPIC_SUFFIX}"
+        payload = {
+            "event_type": "live_control_command",
+            "schema_version": 1,
+            "shot_id": command.shot_id,
+            "machine_id": command.machine_id,
+            "sequence": command.sequence,
+            "timestamp_ms": command.timestamp_ms,
+            "pump_mode": command.pump_mode,
+            "pressure_target_bar": round(command.pressure_target_bar, 3),
+            "flow_target_ml_s": round(command.flow_target_ml_s, 3),
+            "yield_stop_g": round(command.yield_stop_g, 2),
+            "full_envelope_mode": command.full_envelope_mode,
+            "shadow_mode": command.shadow_mode,
+            "lease_duration_ms": command.lease_duration_ms,
+            "actor_inference_us": command.actor_inference_us,
+        }
+        self._client.publish(topic, json.dumps(payload, separators=(",", ":")), qos=0, retain=False)
 
     def clear_recommendation(self, machine_id: str) -> None:
         for machine_topic_id in _machine_topic_id_variants(machine_id):
@@ -657,11 +682,21 @@ class GaggimateMQTTClient:
         }
         event_type = payload.get("event_type")
         if event_type == "live_shot_started":
+            style_prior = _optional_style_prior(payload)
             return LiveShotStartedEvent(
                 **common,
                 sample_interval_ms=_required_field(payload, "sample_interval_ms"),
                 weight_source=_required_field(payload, "weight_source"),
                 flow_source=_required_field(payload, "flow_source"),
+                bean_context_id=_optional_string(payload.get("bean_context_id")),
+                profile_id=_optional_string(payload.get("profile_id")),
+                dose_g=_optional_float(payload.get("dose_g")),
+                target_yield_g=_optional_float(payload.get("target_yield_g")),
+                is_adaptive_profile=_optional_bool(payload.get("is_adaptive_profile")) or False,
+                style_prior=style_prior,
+                live_assist_enabled=_optional_bool(payload.get("live_assist_enabled")) or False,
+                dial_in_active=_optional_bool(payload.get("dial_in_active")) or False,
+                taste_learning_enabled=_optional_bool(payload.get("taste_learning_enabled")) or False,
             )
         if event_type == "live_shot_sample":
             sample = _required_field(payload, "sample")
@@ -681,6 +716,7 @@ class GaggimateMQTTClient:
                 temperature_target_c=_required_field(sample, "temperature_target_c"),
                 pump_target_mode=_required_field(sample, "pump_target_mode"),
                 valve_open=_required_field(sample, "valve_open"),
+                water_pumped_ml=_optional_float(sample.get("water_pumped_ml")),
             )
         if event_type == "live_shot_ended":
             return LiveShotEndedEvent(
@@ -867,6 +903,9 @@ class GaggimateMQTTClient:
             profile_label=_optional_string(payload.get("profile_label")),
             taste_goal=TasteGoal.from_dict(payload.get("taste_goal")),
             recipe_domain=(RecipeDomain.from_dict(recipe_domain) if recipe_domain is not None else None),
+            live_assist_enabled=_optional_bool(payload.get("live_assist_enabled")),
+            taste_learning_enabled=_optional_bool(payload.get("taste_learning_enabled")),
+            local_optimization_enabled=_optional_bool(payload.get("local_optimization_enabled")),
             source=payload.get("source", "gaggimate_mqtt"),
         )
 
@@ -905,6 +944,7 @@ class GaggimateMQTTClient:
             install_id=str(payload.get("install_id") or self._config.install_id),
             machine_id=machine_id,
             timestamp=int(payload["timestamp"]),
+            bean_context_id=_optional_string(payload.get("bean_context_id")),
             schema_version=int(payload["schema_version"]),
             source=str(payload["source"]),
         )
@@ -926,6 +966,35 @@ def _optional_float(value: Any) -> float | None:
     if isinstance(value, bool):
         raise ValueError("optional numeric fields cannot be boolean")
     return float(value)
+
+
+def _optional_style_prior(payload: dict[str, Any]) -> BrewStylePrior | None:
+    raw_prior = payload.get("style_prior")
+    if isinstance(raw_prior, dict):
+        return BrewStylePrior.from_dict(raw_prior)
+    max_p = _optional_float(payload.get("style_max_pressure_bar"))
+    min_p = _optional_float(payload.get("style_min_pressure_bar"))
+    max_q = _optional_float(payload.get("style_max_flow_ml_s"))
+    if max_p is None and min_p is None and max_q is None:
+        return None
+    default = BrewStylePrior.open_adaptive()
+    mode_raw = payload.get("style_primary_mode")
+    if isinstance(mode_raw, bool):
+        raise ValueError("style_primary_mode cannot be boolean")
+    primary_mode = int(mode_raw) if mode_raw is not None else default.primary_pump_mode
+    min_q = _optional_float(payload.get("style_min_flow_ml_s"))
+    ratio = _optional_float(payload.get("style_default_brew_ratio"))
+    temp_c = _optional_float(payload.get("style_default_temperature_c"))
+    return BrewStylePrior(
+        style_id=_optional_string(payload.get("profile_id")) or "machine_profile",
+        min_pressure_bar=min_p if min_p is not None else default.min_pressure_bar,
+        max_pressure_bar=max_p if max_p is not None else default.max_pressure_bar,
+        min_flow_ml_s=min_q if min_q is not None else default.min_flow_ml_s,
+        max_flow_ml_s=max_q if max_q is not None else default.max_flow_ml_s,
+        default_brew_ratio=ratio if ratio is not None else default.default_brew_ratio,
+        primary_pump_mode=primary_mode,
+        default_temperature_c=temp_c if temp_c is not None else default.default_temperature_c,
+    )
 
 
 def _trim_profile_payload_to_shot_time(

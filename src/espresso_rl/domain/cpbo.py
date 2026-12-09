@@ -57,6 +57,7 @@ class TrustRegionAction(str, Enum):
 class OptimizerControlAction(str, Enum):
     RESUME_LOCAL_EXPLORATION = "resume_local_exploration"
     STOP_AND_RESTORE_BEST = "stop_and_restore_best"
+    CLEAR_TASTE_HISTORY = "clear_taste_history"
 
 
 class CPBOProfile(str, Enum):
@@ -76,6 +77,13 @@ class ControllerMode(str, Enum):
 
     STATIC_PROFILE = "static_profile"
     NEUBAY_RL = "neubay_rl"
+
+
+def derive_cpbo_controller_mode(*, models_loaded: bool, live_assist_enabled: bool) -> ControllerMode:
+    """Automatically derive 2D [grind, dose] vs 3D [grind, dose, yield] BO fallback."""
+    if models_loaded and live_assist_enabled:
+        return ControllerMode.NEUBAY_RL
+    return ControllerMode.STATIC_PROFILE
 
 
 @dataclass(frozen=True)

@@ -151,6 +151,46 @@ def nominal_yield_for_dose(
     return float(np.clip(2.0 * dose, min_yield_g, max_yield_g))
 
 
+def should_use_actor_preference_history(
+    *,
+    has_matching_bean_context: bool,
+    cpbo_dial_in_active: bool,
+    cpbo_locally_converged: bool,
+    taste_learning_enabled: bool,
+) -> bool:
+    """Pure Stage 1 / Stage 2 H_bean gating rule (exact parity with C++ NeubayActorRuntime).
+
+    - Stage 1 (active CPBO Dial-In before convergence): keep H_bean empty so coarse-vs-fine
+      grind exploration never confounds the 4 Hz pressure/flow policy.
+    - Stage 2 (Dial-In converged or off): enable H_bean only when a matching bean context is
+      selected AND per-bean taste learning is explicitly enabled.
+    """
+    if not has_matching_bean_context:
+        return False
+    if cpbo_dial_in_active and not cpbo_locally_converged:
+        return False
+    return bool(taste_learning_enabled)
+
+
+def resolve_target_yield_hint_g(
+    *,
+    is_adaptive_profile: bool,
+    dose_g: float,
+    profile_target_yield_g: float | None,
+    style_prior: "BrewStylePrior",
+) -> float:
+    """Resolve the Actor's target yield hint without feeding back [RL] Adaptive Espresso's fallback stop."""
+    nominal = nominal_yield_for_dose(dose_g)
+    if is_adaptive_profile:
+        ratio_yield = float(dose_g) * float(style_prior.default_brew_ratio)
+        if math.isfinite(ratio_yield) and 15.0 <= ratio_yield <= 75.0:
+            return ratio_yield
+        return nominal
+    if profile_target_yield_g is not None and math.isfinite(profile_target_yield_g) and profile_target_yield_g > 5.0:
+        return float(np.clip(float(profile_target_yield_g), 15.0, 95.0))
+    return nominal
+
+
 @dataclass(frozen=True)
 class BrewStylePrior:
     """User-equipped starting profile / brew style corridor conditioning closed-loop Dual-Limit RL.

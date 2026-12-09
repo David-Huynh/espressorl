@@ -531,3 +531,17 @@ CREATE TABLE IF NOT EXISTS cpbo_suggestions (
 
 CREATE INDEX IF NOT EXISTS idx_cpbo_suggestions_pending
     ON cpbo_suggestions (run_id, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS actor_taste_comparisons (
+    comparison_id TEXT PRIMARY KEY,
+    install_id TEXT NOT NULL,
+    machine_id TEXT NOT NULL,
+    bean_context_id TEXT NOT NULL,
+    winner_shot_id TEXT NOT NULL,
+    loser_shot_id TEXT NOT NULL,
+    confidence DOUBLE PRECISION NOT NULL DEFAULT 1.0,
+    created_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_actor_taste_comparisons_bean
+    ON actor_taste_comparisons (install_id, lower(machine_id), bean_context_id, created_at);
