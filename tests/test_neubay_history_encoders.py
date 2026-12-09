@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 import torch
 
-from espresso_rl.application.live_brew_controller import LiveBrewController, LiveBrewSessionConfig
+from espresso_rl.application.live_assist import LiveAssistPolicyService
 from espresso_rl.domain.ed25519 import public_key_from_seed
 from espresso_rl.domain.esp32_binary_codec import (
     ACTOR_FLAG_DEEPSETS,
@@ -321,19 +321,67 @@ class TestNeubayHistoryEncoders(unittest.TestCase):
             with self.assertRaises(ValueError):
                 decode_actor_bin(bytes(tampered), public_key=pub, require_signature=True)
 
-            # LiveBrewController runs seamlessly on both v6 modes with strict safety bounds!
-            ctrl = LiveBrewController(actor=art_bin, reward_artifact=h3)
-            ctrl.arm_next_shot(LiveBrewSessionConfig(dose_in_g=18.0, history=hist, style_prior=BrewStylePrior.open_adaptive()))
+            # LiveAssistPolicyService runs seamlessly on both v6 modes with strict safety bounds!
+            emitted = []
+
+            class _Pub:
+                def publish_live_control_command(self, cmd) -> None:
+                    emitted.append(cmd)
+
+            class _NoShots:
+                def get_shot(self, shot_id: str):
+                    return None
+
+                def list_machine_shots(self, install_id: str, machine_id: str, limit: int = 50):
+                    return []
+
+            class _NoHistory:
+                def list_bean_comparisons(self, install_id: str, machine_id: str, bean_context_id: str, *, limit: int = 16):
+                    return []
+
+                def count_bean_comparisons(self, install_id: str, machine_id: str, bean_context_id: str) -> int:
+                    return 0
+
+                def upsert_comparison(self, comparison) -> None:
+                    pass
+
+                def delete_bean_comparisons(self, install_id: str, machine_id: str, bean_context_id: str) -> int:
+                    return 0
+
+                def delete_owner_comparisons(self, install_id: str, machine_id: str) -> int:
+                    return 0
+
+            ctrl = LiveAssistPolicyService(
+                actor=art_bin,
+                h3=h3,
+                shots=_NoShots(),
+                taste_history=_NoHistory(),
+                publisher=_Pub(),
+            )
             t0 = 1_700_000_000_000
-            ctrl.shot_started(LiveShotStartedEvent(f"s_{mode}", "inst1", "gm1", t0, 250, "scale", "pump"))
-            cmd = ctrl.step_sample(
+            ctrl.shot_started(
+                LiveShotStartedEvent(
+                    f"s_{mode}",
+                    "inst1",
+                    "gm1",
+                    t0,
+                    250,
+                    "scale",
+                    "pump",
+                    dose_g=18.0,
+                    is_adaptive_profile=True,
+                    style_prior=BrewStylePrior.open_adaptive(),
+                    live_assist_enabled=True,
+                )
+            )
+            ctrl.shot_sample(
                 LiveShotSampleEvent(
                     f"s_{mode}", "inst1", "gm1", t0 + 250, 0, 250,
                     1.2, 2.0, 2.0, 4.0, 0.0, 0.0, 92.0, 92.0, PUMP_TARGET_MODE_PRESSURE, True,
                 )
             )
-            self.assertIsNotNone(cmd)
-            assert cmd is not None
+            self.assertEqual(len(emitted), 1)
+            cmd = emitted[0]
             self.assertGreaterEqual(cmd.pressure_target_bar, art_bin.safety_config.min_pressure_bar)
             self.assertLessEqual(cmd.pressure_target_bar, art_bin.safety_config.max_pressure_bar)
 

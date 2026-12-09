@@ -11,7 +11,7 @@ from espresso_rl.application.imagined_profile_service import (
     ImaginedProfileService,
     build_cold_fallback_preview,
 )
-from espresso_rl.application.live_brew_controller import LiveBrewController, LiveBrewSessionConfig
+from espresso_rl.application.live_assist import LiveAssistPolicyService
 from espresso_rl.application.live_telemetry import LiveShotTelemetryService
 from espresso_rl.domain.cpbo import (
     ComparisonMode,
@@ -26,8 +26,8 @@ from espresso_rl.domain.cpbo import (
     RecipeSpace,
     TrustRegionState,
 )
-from espresso_rl.domain.hydraulic_control import ControlCommand
 from espresso_rl.domain.live_telemetry import (
+    LiveControlCommandEvent,
     LiveShotEndedEvent,
     LiveShotSampleEvent,
     LiveShotSession,
@@ -72,16 +72,37 @@ class _InMemoryLiveSessionRepo:
         return 0
 
 
-class _RecordingCommandSink:
+class _RecordingCommandPublisher:
     def __init__(self) -> None:
-        self.commands: list[tuple[str, int, ControlCommand, bool]] = []
-        self.fallbacks: list[tuple[str, str]] = []
+        self.commands: list[LiveControlCommandEvent] = []
 
-    def emit_command(self, shot_id: str, sequence: int, command: ControlCommand, *, shadow_only: bool) -> None:
-        self.commands.append((shot_id, sequence, command, shadow_only))
+    def publish_live_control_command(self, command: LiveControlCommandEvent) -> None:
+        self.commands.append(command)
 
-    def notify_fallback(self, shot_id: str, reason: str) -> None:
-        self.fallbacks.append((shot_id, reason))
+
+class _EmptyShotsRepo:
+    def get_shot(self, shot_id: str):
+        return None
+
+    def list_machine_shots(self, install_id: str, machine_id: str, limit: int = 50):
+        return []
+
+
+class _EmptyTasteHistoryRepo:
+    def list_bean_comparisons(self, install_id: str, machine_id: str, bean_context_id: str, *, limit: int = 16):
+        return []
+
+    def count_bean_comparisons(self, install_id: str, machine_id: str, bean_context_id: str) -> int:
+        return 0
+
+    def upsert_comparison(self, comparison) -> None:
+        pass
+
+    def delete_bean_comparisons(self, install_id: str, machine_id: str, bean_context_id: str) -> int:
+        return 0
+
+    def delete_owner_comparisons(self, install_id: str, machine_id: str) -> int:
+        return 0
 
 
 class _RecordingPreviewPublisher:
@@ -93,45 +114,45 @@ class _RecordingPreviewPublisher:
 
 
 class LiveBrewAndImaginedProfileTests(unittest.TestCase):
-    def test_live_brew_controller_enforces_style_corridor_valve_reset_shadow_and_preshot_fallback(self) -> None:
+    def test_live_assist_enforces_style_corridor_valve_reset_shadow_and_missing_model_fallback(self) -> None:
         actor_art, h3_art = _make_artifacts(emb_dim=8)
-        sink = _RecordingCommandSink()
-        controller = LiveBrewController(actor=actor_art, reward_artifact=h3_art, command_sink=sink)
+        pub = _RecordingCommandPublisher()
+        service = LiveAssistPolicyService(
+            actor=actor_art,
+            h3=h3_art,
+            shots=_EmptyShotsRepo(),
+            taste_history=_EmptyTasteHistoryRepo(),
+            publisher=pub,
+        )
         telemetry = LiveShotTelemetryService(
             _InMemoryLiveSessionRepo(),
             clock_ms=lambda: 1_700_000_000_000,
-            consumer=controller,
+            consumer=service,
         )
 
-        # 1. Pre-shot fallback when RL is disabled (emits zero actuation commands).
-        controller.arm_next_shot(LiveBrewSessionConfig(rl_enabled=False))
-        t0 = 1_700_000_000_000
-        telemetry.start(LiveShotStartedEvent("shot_fb", "inst1", "gm1", t0, 250, "scale", "pump"))
-        telemetry.append(
-            LiveShotSampleEvent("shot_fb", "inst1", "gm1", t0 + 250, 0, 250, 2.0, 2.0, 2.0, 2.0, 0.5, 0.5, 92.0, 93.0, 1, True)
-        )
-        telemetry.end(LiveShotEndedEvent("shot_fb", "inst1", "gm1", t0 + 500, 0, 500, "finished"))
-        self.assertEqual(sink.fallbacks, [("shot_fb", "rl_disabled")])
-        self.assertEqual(len(sink.commands), 0)
-
-        # 2. Equipped SOUP Starting Profile in Shadow Mode:
+        # 1. Equipped SOUP Starting Profile in Shadow Mode (live_assist_enabled=False):
         #    idle ticks before valve_open=True produce no command; once valve opens, all commands stay <= 3.5 bar Flow Mode!
-        controller.arm_next_shot(
-            LiveBrewSessionConfig(
-                dose_in_g=17.0,
+        t0 = 1_700_000_000_000
+        telemetry.start(
+            LiveShotStartedEvent(
+                "shot_soup",
+                "inst1",
+                "gm1",
+                t0,
+                250,
+                "scale",
+                "pump",
+                dose_g=17.0,
                 style_prior=BrewStylePrior.soup(),
-                history=BeanPreferenceHistory.empty(),
-                rl_enabled=True,
-                shadow_mode=True,
+                live_assist_enabled=False,
             )
         )
-        telemetry.start(LiveShotStartedEvent("shot_soup", "inst1", "gm1", t0, 250, "scale", "pump"))
         # Two pre-brew idle ticks (valve_open=False).
         for seq in range(2):
             telemetry.append(
                 LiveShotSampleEvent("shot_soup", "inst1", "gm1", t0 + seq * 250, seq, seq * 250, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 88.0, 88.0, 2, False)
             )
-        self.assertEqual(len(sink.commands), 0)
+        self.assertEqual(len(pub.commands), 0)
 
         # Six active brew ticks (valve_open=True).
         for idx in range(6):
@@ -157,25 +178,32 @@ class LiveBrewAndImaginedProfileTests(unittest.TestCase):
                 )
             )
         telemetry.end(LiveShotEndedEvent("shot_soup", "inst1", "gm1", t0 + 2500, 7, 2500, "finished"))
-        self.assertEqual(len(sink.commands), 6)
-        self.assertEqual(controller.active_session_ids(), ())
-        for sid, _seq, cmd, is_shadow in sink.commands:
-            self.assertEqual(sid, "shot_soup")
-            self.assertTrue(is_shadow)
-            self.assertEqual(cmd.pump_target_mode, PUMP_TARGET_MODE_FLOW)
+        self.assertEqual(len(pub.commands), 6)
+        self.assertEqual(service.active_session_ids(), ())
+        for cmd in pub.commands:
+            self.assertEqual(cmd.shot_id, "shot_soup")
+            self.assertTrue(cmd.shadow_mode)
+            self.assertEqual(cmd.pump_mode, PUMP_TARGET_MODE_FLOW)
             self.assertLessEqual(cmd.pressure_target_bar, 3.5 + 1e-5)
             self.assertGreaterEqual(cmd.pressure_target_bar, 0.5 - 1e-5)
             self.assertLessEqual(cmd.flow_target_ml_s, 8.0 + 1e-5)
             self.assertGreaterEqual(cmd.flow_target_ml_s, 1.5 - 1e-5)
 
-        # 3. Missing artifact triggers clean pre-shot fallback.
-        sink_missing = _RecordingCommandSink()
-        no_model_ctrl = LiveBrewController(actor=None, reward_artifact=h3_art, command_sink=sink_missing)
-        no_model_ctrl.shot_started(LiveShotStartedEvent("shot_nomodel", "inst1", "gm1", t0, 250, "scale", "pump"))
-        self.assertEqual(sink_missing.fallbacks, [("shot_nomodel", "model_artifacts_missing")])
-
-        with self.assertRaises(ValueError):
-            LiveBrewSessionConfig(dose_in_g=float("nan"))
+        # 2. Missing artifact cleanly stays idle and emits zero commands.
+        pub_missing = _RecordingCommandPublisher()
+        no_model_svc = LiveAssistPolicyService(
+            actor=None,
+            h3=h3_art,
+            shots=_EmptyShotsRepo(),
+            taste_history=_EmptyTasteHistoryRepo(),
+            publisher=pub_missing,
+        )
+        self.assertFalse(no_model_svc.ready)
+        no_model_svc.shot_started(LiveShotStartedEvent("shot_nomodel", "inst1", "gm1", t0, 250, "scale", "pump"))
+        no_model_svc.shot_sample(
+            LiveShotSampleEvent("shot_nomodel", "inst1", "gm1", t0 + 250, 0, 250, 2.0, 2.0, 2.0, 2.0, 0.5, 0.5, 92.0, 93.0, 1, True)
+        )
+        self.assertEqual(len(pub_missing.commands), 0)
 
     def test_imagined_profile_service_generates_bounded_preview_and_world_model_bands(self) -> None:
         actor_art, h3_art = _make_artifacts(emb_dim=8)

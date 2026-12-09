@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from espresso_rl.domain.hydraulic_control import ControlCommand
 from espresso_rl.domain.neubay_policy import (
     ImaginedBrewPreview,
     NeubayActorArtifact,
@@ -21,23 +20,6 @@ class NeubayPolicyStore(Protocol):
         ...
 
     def load_artifact(self) -> NeubayActorArtifact | None:
-        ...
-
-
-class LiveBrewCommandSink(Protocol):
-    """Port receiving safety-validated 4 Hz live control commands (or shadow logs)."""
-
-    def emit_command(
-        self,
-        shot_id: str,
-        sequence: int,
-        command: ControlCommand,
-        *,
-        shadow_only: bool,
-    ) -> None:
-        ...
-
-    def notify_fallback(self, shot_id: str, reason: str) -> None:
         ...
 
 
