@@ -35,15 +35,19 @@ HISTORY_ENCODING_LEGACY = "legacy_mean_diff"
 HISTORY_ENCODING_WINNER_SUMMARY = "winner_summary"
 HISTORY_ENCODING_DEEPSETS = "deepsets_attention"
 HISTORY_ENCODING_DEEPSETS_H3_ONLY = "deepsets_h3_only"
+HISTORY_ENCODING_DEEPSETS_BAG = "deepsets_bag"
 VALID_HISTORY_ENCODING_MODES = (
     HISTORY_ENCODING_LEGACY,
     HISTORY_ENCODING_WINNER_SUMMARY,
     HISTORY_ENCODING_DEEPSETS,
     HISTORY_ENCODING_DEEPSETS_H3_ONLY,
+    HISTORY_ENCODING_DEEPSETS_BAG,
 )
 HISTORY_PHYS_SUMMARY_DIM = 8   # [ratio, time, mean_flow, peak_p, mean_p, p_decline, mean_g, preinfusion_frac]
 HISTORY_SPLIT_MARGIN_DIM = 4   # [peak_p, mean_p, brew_ratio, total_time] split into repel_low + repel_high
 HISTORY_WINNER_SUMMARY_EXTRA_DIM = HISTORY_PHYS_SUMMARY_DIM + 2 * HISTORY_SPLIT_MARGIN_DIM  # 16
+# Multi-shot bag state summary: [tried_shot_frac, has_uncompared_anchor, last_shot_phys(8), tried_phys_mean(8), tried_phys_std(8)]
+HISTORY_BAG_STATE_EXTRA_DIM = 2 + 3 * HISTORY_PHYS_SUMMARY_DIM  # 26
 DEFAULT_HISTORY_SET_HIDDEN_DIM = 64
 DEFAULT_HISTORY_SET_OUT_DIM = 32
 DEFAULT_MAX_HISTORY_PAIRS = 10
@@ -63,6 +67,7 @@ def uses_history_set_encoder(mode: str) -> bool:
     return validate_history_encoding_mode(mode) in (
         HISTORY_ENCODING_DEEPSETS,
         HISTORY_ENCODING_DEEPSETS_H3_ONLY,
+        HISTORY_ENCODING_DEEPSETS_BAG,
     )
 
 
@@ -107,6 +112,8 @@ def bean_context_dim(
     set_d = int(history_set_out_dim)
     if set_d < 0:
         raise ValueError("history_set_out_dim must be >= 0")
+    if mode == HISTORY_ENCODING_DEEPSETS_BAG:
+        return base_non_cancel + HISTORY_BAG_STATE_EXTRA_DIM + set_d
     return base_non_cancel + set_d
 
 
@@ -871,6 +878,31 @@ def build_bean_taste_context(
     recent = hist.comparisons[-reward_artifact.max_history_pairs :]
     emb_dim = reward_artifact.emb_dim
 
+    def _bag_state_summary_26d() -> np.ndarray:
+        if hist.prior_shot_features:
+            tried_feats = list(hist.prior_shot_features)
+        elif recent:
+            tried_feats = [f for obs in recent for f in (obs.winner_features, obs.loser_features)]
+        else:
+            tried_feats = []
+        if not tried_feats:
+            return np.zeros((HISTORY_BAG_STATE_EXTRA_DIM,), dtype=np.float32)
+        phys_mat = np.stack([extract_shot_physical_summary_8d(f) for f in tried_feats], axis=0).astype(np.float64)
+        tried_shot_frac = float(min(len(tried_feats), 6)) / 6.0
+        has_uncompared_anchor = 1.0 if len(recent) == 0 else 0.0
+        last_phys = phys_mat[-1]
+        mean_phys = np.mean(phys_mat, axis=0)
+        std_phys = np.std(phys_mat, axis=0) if phys_mat.shape[0] > 1 else np.zeros((HISTORY_PHYS_SUMMARY_DIM,), dtype=np.float64)
+        return np.concatenate(
+            [
+                np.asarray([tried_shot_frac, has_uncompared_anchor], dtype=np.float32),
+                np.clip(last_phys, -4.0, 4.0).astype(np.float32),
+                np.clip(mean_phys, -4.0, 4.0).astype(np.float32),
+                np.clip(std_phys, 0.0, 4.0).astype(np.float32),
+            ],
+            axis=0,
+        )
+
     if not recent:
         meta = np.asarray([dose_norm, yield_norm, roast_norm, 0.0, *style_meta], dtype=np.float32)
         hist_len = (
@@ -878,7 +910,10 @@ def build_bean_taste_context(
             if mode in (HISTORY_ENCODING_LEGACY, HISTORY_ENCODING_DEEPSETS_H3_ONLY)
             else 3 * emb_dim + HISTORY_WINNER_SUMMARY_EXTRA_DIM
         )
-        vec = np.concatenate([meta, np.zeros(hist_len, dtype=np.float32)], axis=0)
+        parts = [meta, np.zeros(hist_len, dtype=np.float32)]
+        if mode == HISTORY_ENCODING_DEEPSETS_BAG:
+            parts.append(_bag_state_summary_26d())
+        vec = np.concatenate(parts, axis=0)
         return BeanTasteContext(
             vector=tuple(float(v) for v in vec),
             emb_dim=emb_dim,
@@ -932,18 +967,18 @@ def build_bean_taste_context(
         l_key = l_phys[:, _SPLIT_MARGIN_PHYS_IDX]
         phys_repel_low = np.sum(np.maximum(0.0, w_key - l_key) * conf_w[:, None], axis=0)
         phys_repel_high = np.sum(np.maximum(0.0, l_key - w_key) * conf_w[:, None], axis=0)
-        vec = np.concatenate(
-            [
-                meta,
-                np.clip(mean_win_emb, -6.0, 6.0).astype(np.float32),
-                np.clip(emb_pos, 0.0, 6.0).astype(np.float32),
-                np.clip(emb_neg, 0.0, 6.0).astype(np.float32),
-                np.clip(win_phys_mean, -4.0, 4.0).astype(np.float32),
-                np.clip(phys_repel_low, 0.0, 4.0).astype(np.float32),
-                np.clip(phys_repel_high, 0.0, 4.0).astype(np.float32),
-            ],
-            axis=0,
-        )
+        parts = [
+            meta,
+            np.clip(mean_win_emb, -6.0, 6.0).astype(np.float32),
+            np.clip(emb_pos, 0.0, 6.0).astype(np.float32),
+            np.clip(emb_neg, 0.0, 6.0).astype(np.float32),
+            np.clip(win_phys_mean, -4.0, 4.0).astype(np.float32),
+            np.clip(phys_repel_low, 0.0, 4.0).astype(np.float32),
+            np.clip(phys_repel_high, 0.0, 4.0).astype(np.float32),
+        ]
+        if mode == HISTORY_ENCODING_DEEPSETS_BAG:
+            parts.append(_bag_state_summary_26d())
+        vec = np.concatenate(parts, axis=0)
     return BeanTasteContext(
         vector=tuple(float(v) for v in vec),
         emb_dim=emb_dim,

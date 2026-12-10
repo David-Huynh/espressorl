@@ -262,6 +262,10 @@ def encode_actor_bin(
         flags |= ACTOR_FLAG_DEEPSETS
     elif artifact.history_encoding_mode == HISTORY_ENCODING_DEEPSETS_H3_ONLY:
         flags |= ACTOR_FLAG_DEEPSETS_H3_ONLY
+    elif artifact.history_encoding_mode != HISTORY_ENCODING_LEGACY:
+        raise ValueError(
+            f"history_encoding_mode {artifact.history_encoding_mode!r} is not supported by ACT1 binary codec yet"
+        )
     if use_int8:
         flags |= ACTOR_FLAG_INT8_PER_CHANNEL
     s = artifact.safety_config

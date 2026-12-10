@@ -17,6 +17,7 @@ from espresso_rl.domain.neubay_policy import (
     DUAL_POLICY_ACTION_DIM,
     DUAL_POLICY_LIVE_OBS_DIM,
     HISTORY_ENCODING_DEEPSETS,
+    HISTORY_ENCODING_DEEPSETS_BAG,
     HISTORY_ENCODING_LEGACY,
     HISTORY_ENCODING_WINNER_SUMMARY,
     POLICY_ACTION_DIM,
@@ -104,6 +105,14 @@ class NeubayTrainingConfig:
     history_set_hidden_dim: int = DEFAULT_HISTORY_SET_HIDDEN_DIM
     history_set_out_dim: int = DEFAULT_HISTORY_SET_OUT_DIM
     bracketed_history_prob: float = 0.0
+    bag_horizon: int = 1
+    bag_rollout_ratio: float = 0.0
+    bag_gamma: float = 0.92
+    bag_td_lambda: float = 0.70
+    bag_synth_style_prob: float = 0.30
+    bag_rollout_batch_size: int = 16
+    bag_rollout_every: int = 1
+    max_bag_buffer_bags: int = 512
     safety: PolicySafetyConfig = field(default_factory=PolicySafetyConfig)
     device: str = "auto"
     seed: int = 17
@@ -158,6 +167,18 @@ class NeubayTrainingConfig:
             raise ValueError("history_set_hidden_dim must be >= 8 and history_set_out_dim >= 4")
         if not (0.0 <= float(self.bracketed_history_prob) <= 1.0):
             raise ValueError("bracketed_history_prob must be in [0.0, 1.0]")
+        if int(self.bag_horizon) < 1 or int(self.bag_horizon) > 16:
+            raise ValueError("bag_horizon must be in [1, 16]")
+        if not (0.0 <= float(self.bag_rollout_ratio) <= 1.0):
+            raise ValueError("bag_rollout_ratio must be in [0.0, 1.0]")
+        if not (0.0 <= float(self.bag_gamma) <= 0.999):
+            raise ValueError("bag_gamma must be in [0.0, 0.999]")
+        if not (0.0 <= float(self.bag_td_lambda) <= 1.0):
+            raise ValueError("bag_td_lambda must be in [0.0, 1.0]")
+        if not (0.0 <= float(self.bag_synth_style_prob) <= 1.0):
+            raise ValueError("bag_synth_style_prob must be in [0.0, 1.0]")
+        if int(self.bag_rollout_batch_size) < 1 or int(self.bag_rollout_every) < 1 or int(self.max_bag_buffer_bags) < 1:
+            raise ValueError("bag_rollout_batch_size, bag_rollout_every, and max_bag_buffer_bags must be >= 1")
         dev = (self.device or "").strip().lower()
         if dev not in {"cpu", "cuda", "auto"} and not dev.startswith("cuda:"):
             raise ValueError(f"unsupported device: {self.device!r}")
@@ -192,6 +213,22 @@ class ReplayEpisode:
     hist_pair_feats: np.ndarray | None = None      # (N_max, pair_feat_dim) float32
     hist_pair_log_conf: np.ndarray | None = None   # (N_max,) float32
     hist_pair_mask: np.ndarray | None = None       # (N_max,) float32
+    next_shot_obs0: np.ndarray | None = None       # (base_obs_dim,) float32 for stationary multi-shot bootstrap
+    next_shot_hf: np.ndarray | None = None         # (N_max, pair_feat_dim) float32
+    next_shot_hlc: np.ndarray | None = None        # (N_max,) float32
+    next_shot_hm: np.ndarray | None = None         # (N_max,) float32
+
+
+@dataclass
+class BagRolloutEpisode:
+    """One M-shot sequential closed-loop bag trajectory pinned to (world_model_k, latent_user_H)."""
+
+    shots: tuple[ReplayEpisode, ...]
+    final_next_obs0: np.ndarray                    # (base_obs_dim,) float32 stationary post-bag state
+    final_next_hf: np.ndarray | None = None
+    final_next_hlc: np.ndarray | None = None
+    final_next_hm: np.ndarray | None = None
+    shot_rewards: tuple[float, ...] = ()
 
 
 class HistorySetEncoder(nn.Module):
@@ -657,6 +694,7 @@ class SimulatedRolloutBatch:
     max_abs_z_feats: np.ndarray
     safety_violations: int
     member_indices: np.ndarray
+    extracted_features: list[RewardShotFeatures] | None = None
 
 
 class NeubayClosedLoopSimulator:
@@ -697,6 +735,8 @@ class NeubayClosedLoopSimulator:
         ou_rho_flow: float = 0.0,
         ou_rho_yield: float = 0.0,
         ou_rho_mode: float = 0.0,
+        score_histories: Sequence[BeanPreferenceHistory] | None = None,
+        return_features: bool = False,
     ) -> SimulatedRolloutBatch:
         """Roll out `B` episodes in parallel, each pinned to ONE fixed world-model member k ~ {0..K-1}."""
         b = len(contexts)
@@ -1166,6 +1206,7 @@ class NeubayClosedLoopSimulator:
         ratios = np.zeros(b, dtype=np.float32)
         mean_slews = np.zeros(b, dtype=np.float32)
         max_zs = np.zeros(b, dtype=np.float32)
+        extracted_feats: list[RewardShotFeatures] | None = [] if return_features else None
 
         for i, c in enumerate(contexts):
             t_len = int(max(2, min(end_step[i], max_steps)))
@@ -1192,7 +1233,10 @@ class NeubayClosedLoopSimulator:
                 shot_time_s=float(elapsed[-1]),
                 roast_level_code=c.roast_level_code,
             )
-            r_val = float(self.reward_artifact.score(feat22, c.history))
+            if extracted_feats is not None:
+                extracted_feats.append(feat22)
+            score_h = score_histories[i] if score_histories is not None else c.history
+            r_val = float(self.reward_artifact.score(feat22, score_h))
             z_vec = standardize_reward_features(feat22.as_array()[None, :], self._med, self._sc)[0]
 
             rew_arr = np.zeros(t_len, dtype=np.float32)
@@ -1231,7 +1275,158 @@ class NeubayClosedLoopSimulator:
             max_abs_z_feats=max_zs,
             safety_violations=safety_violations,
             member_indices=k_np,
+            extracted_features=extracted_feats,
         )
+
+    @torch.no_grad()
+    def rollout_bag_batch(
+        self,
+        actor: RecurrentTanhGaussianActor,
+        bag_seeds: Sequence[PolicyShotContext],
+        *,
+        bag_horizon: int,
+        rng: np.random.Generator,
+        deterministic: bool = False,
+        fixed_member_indices: Sequence[int] | None = None,
+        ou_rho_pressure: float = 0.0,
+        ou_rho_flow: float = 0.0,
+        ou_rho_yield: float = 0.0,
+        ou_rho_mode: float = 0.0,
+    ) -> list[BagRolloutEpisode]:
+        """Roll out `B` sequential M-shot bags, each pinned to ONE (world-model k, latent user H_true).
+
+        The actor only ever observes its own growing online history H_m (comparisons + tried shots),
+        while rewards & Bradley-Terry feedback come from the bag's hidden training user H_true.
+        """
+        n_bags = len(bag_seeds)
+        if n_bags == 0:
+            raise ValueError("bag_seeds must be non-empty")
+        if int(bag_horizon) < 2:
+            raise ValueError("bag_horizon must be >= 2 for rollout_bag_batch")
+
+        k_ens = self.wm.ensemble_size
+        if fixed_member_indices is not None:
+            k_bags = np.asarray(fixed_member_indices, dtype=np.int64) % k_ens
+        else:
+            k_bags = rng.integers(0, k_ens, size=n_bags, dtype=np.int64)
+
+        true_hists = [c.history for c in bag_seeds]
+        h_mode = actor.history_encoding_mode
+        is_dual = bool(actor.dual_limit)
+        use_set = uses_history_set_encoder(h_mode)
+        max_hist = self.reward_artifact.max_history_pairs
+        bt_temp = max(float(self.reward_artifact.temperature), 0.25)
+
+        online_pairs: list[list[HistoricalPreferenceObservation]] = [[] for _ in range(n_bags)]
+        online_feats: list[list[RewardShotFeatures]] = [[] for _ in range(n_bags)]
+        inc_f: list[RewardShotFeatures | None] = [None] * n_bags
+        inc_s = np.full(n_bags, -1e9, dtype=np.float64)
+        bag_shots: list[list[ReplayEpisode]] = [[] for _ in range(n_bags)]
+        bag_rews: list[list[float]] = [[] for _ in range(n_bags)]
+
+        for _m in range(int(bag_horizon)):
+            step_ctxs: list[PolicyShotContext] = []
+            for i, seed_c in enumerate(bag_seeds):
+                cur_h = BeanPreferenceHistory(
+                    comparisons=tuple(online_pairs[i][-max_hist:]),
+                    prior_shot_features=tuple(online_feats[i]),
+                )
+                dose_g = float(seed_c.episode.dose_in_g or 18.0)
+                sp = seed_c.style_prior if (not is_dual or seed_c.style_prior is not None) else BrewStylePrior.open_adaptive()
+                b_ctx = build_bean_taste_context(
+                    self.reward_artifact,
+                    cur_h,
+                    dose_in_g=dose_g,
+                    target_yield_hint_g=seed_c.target_yield_hint_g,
+                    roast_level_code=seed_c.roast_level_code,
+                    style_prior=sp if is_dual else None,
+                    history_encoding_mode=h_mode,
+                )
+                hf = hlc = hm = None
+                if use_set:
+                    hf, hlc, hm = extract_history_pair_tensors(
+                        self.reward_artifact,
+                        cur_h,
+                        history_encoding_mode=h_mode,
+                    )
+                step_ctxs.append(
+                    PolicyShotContext(
+                        episode_id=seed_c.episode_id,
+                        user_id=seed_c.user_id,
+                        episode=seed_c.episode,
+                        history=cur_h,
+                        roast_level_code=seed_c.roast_level_code,
+                        target_yield_hint_g=seed_c.target_yield_hint_g,
+                        bean_context=b_ctx,
+                        human_h3_reward=seed_c.human_h3_reward,
+                        style_prior=seed_c.style_prior,
+                        hist_pair_feats=hf,
+                        hist_pair_log_conf=hlc,
+                        hist_pair_mask=hm,
+                    )
+                )
+
+            rb = self.rollout_batch(
+                actor,
+                step_ctxs,
+                rng=rng,
+                deterministic=deterministic,
+                seed_prefix_prob=0.0,
+                max_seed_prefix_steps=0,
+                fixed_member_indices=k_bags.tolist(),
+                ou_rho_pressure=ou_rho_pressure,
+                ou_rho_flow=ou_rho_flow,
+                ou_rho_yield=ou_rho_yield,
+                ou_rho_mode=ou_rho_mode,
+                score_histories=true_hists,
+                return_features=True,
+            )
+            assert rb.extracted_features is not None
+            for i in range(n_bags):
+                r_i = float(rb.h3_rewards[i])
+                feat_i = rb.extracted_features[i]
+                bag_shots[i].append(rb.episodes[i])
+                bag_rews[i].append(r_i)
+                online_feats[i].append(feat_i)
+                if inc_f[i] is None:
+                    inc_f[i] = feat_i
+                    inc_s[i] = r_i
+                else:
+                    delta = r_i - inc_s[i]
+                    prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, delta / bt_temp))))
+                    new_wins = bool(rng.random() < prob)
+                    wf = feat_i if new_wins else inc_f[i]
+                    lf = inc_f[i] if new_wins else feat_i
+                    online_pairs[i].append(HistoricalPreferenceObservation(wf, lf, confidence=1.0))
+                    if new_wins:
+                        inc_f[i] = feat_i
+                        inc_s[i] = r_i
+
+        out_bags: list[BagRolloutEpisode] = []
+        for i, seed_c in enumerate(bag_seeds):
+            final_h = BeanPreferenceHistory(
+                comparisons=tuple(online_pairs[i][-max_hist:]),
+                prior_shot_features=tuple(online_feats[i]),
+            )
+            obs0, hf, hlc, hm = build_initial_shot_state(
+                seed_c,
+                final_h,
+                reward_artifact=self.reward_artifact,
+                safety=self.safety,
+                dual_limit=is_dual,
+                history_encoding_mode=h_mode,
+            )
+            out_bags.append(
+                BagRolloutEpisode(
+                    shots=tuple(bag_shots[i]),
+                    final_next_obs0=obs0,
+                    final_next_hf=hf,
+                    final_next_hlc=hlc,
+                    final_next_hm=hm,
+                    shot_rewards=tuple(bag_rews[i]),
+                )
+            )
+        return out_bags
 
 
 def build_real_replay_episode(
@@ -1449,6 +1644,145 @@ def _collate_replay_episodes(
     )
 
 
+def build_initial_shot_state(
+    ctx: PolicyShotContext,
+    history: BeanPreferenceHistory,
+    *,
+    reward_artifact: PreferenceRewardArtifact,
+    safety: PolicySafetyConfig,
+    dual_limit: bool,
+    history_encoding_mode: str,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Build exact t=0 base observation + optional pair tensors for a fresh shot under `history`."""
+    ep = ctx.episode
+    seq = ep.sequence
+    dose_g = float(ep.dose_in_g or 18.0)
+    y_hint = float(ctx.target_yield_hint_g)
+    sp = (ctx.style_prior if ctx.style_prior is not None else BrewStylePrior.open_adaptive()) if dual_limit else None
+    b_ctx = build_bean_taste_context(
+        reward_artifact,
+        history,
+        dose_in_g=dose_g,
+        target_yield_hint_g=y_hint,
+        roast_level_code=ctx.roast_level_code,
+        style_prior=sp,
+        history_encoding_mode=history_encoding_mode,
+    )
+    p0 = float(seq.pressure_bar[0])
+    qp0 = float(seq.pump_flow_ml_s[0])
+    qb0 = float(seq.beverage_flow_g_s[0])
+    w0 = float(seq.weight_g[0])
+    wp0 = float(np.clip(float(ep.water_pumped_ml[0]), 0.0, 510.0))
+    temp_norm = (float(seq.temperature_c[0]) - 90.0) / 10.0
+
+    if dual_limit:
+        p_lo, p_hi = safety.effective_pressure_corridor(ctx.style_prior)
+        q_lo, q_hi = safety.effective_flow_corridor(ctx.style_prior)
+        prev_p = float(np.clip(p0, p_lo, p_hi))
+        prev_q = 0.5 * (p_lo * 0.0 + q_lo + q_hi)
+        pref_mode = int(ctx.style_prior.primary_pump_mode) if ctx.style_prior is not None else STYLE_MODE_ADAPTIVE
+        if pref_mode == STYLE_MODE_FLOW:
+            prev_mf = 1.0
+        elif pref_mode == STYLE_MODE_PRESSURE:
+            prev_mf = 0.0
+        else:
+            prev_mf = 1.0 if int(seq.pump_target_mode[0]) == PUMP_TARGET_MODE_FLOW else 0.0
+        live_list = [
+            p0 * 0.1,
+            qp0 / 6.0,
+            qb0 * 0.25,
+            w0 * 0.02,
+            min(max(wp0 / 60.0, 0.0), 8.5),
+            temp_norm,
+            0.0,
+            prev_p * 0.1,
+            y_hint * 0.02,
+            w0 / max(y_hint, 1.0),
+            prev_q / 6.0,
+            prev_mf,
+        ]
+    else:
+        live_list = [
+            p0 * 0.1,
+            qp0 / 6.0,
+            qb0 * 0.25,
+            w0 * 0.02,
+            min(max(wp0 / 60.0, 0.0), 8.5),
+            temp_norm,
+            0.0,
+            p0 * 0.1,
+            y_hint * 0.02,
+            w0 / max(y_hint, 1.0),
+        ]
+    obs0 = np.concatenate([np.asarray(live_list, dtype=np.float32), b_ctx.as_array()], axis=0)
+    hf = hlc = hm = None
+    if uses_history_set_encoder(history_encoding_mode):
+        hf, hlc, hm = extract_history_pair_tensors(
+            reward_artifact,
+            history,
+            history_encoding_mode=history_encoding_mode,
+        )
+    return obs0, hf, hlc, hm
+
+
+def advance_stationary_history(
+    history: BeanPreferenceHistory,
+    realized_feat: RewardShotFeatures,
+    *,
+    reward_artifact: PreferenceRewardArtifact,
+    rng: np.random.Generator,
+) -> BeanPreferenceHistory:
+    """Advance an observable bag history by one realized shot for Bellman-consistent stationary bootstrapping."""
+    max_hist = reward_artifact.max_history_pairs
+    prior_list = list(history.prior_shot_features)
+    comp_list = list(history.comparisons)
+    if not comp_list and not prior_list:
+        # Cold Shot 1 -> Uncompared Shot 2 anchor state (exact match to online bag loop).
+        return BeanPreferenceHistory(comparisons=(), prior_shot_features=(realized_feat,))
+
+    if comp_list:
+        inc_feat = comp_list[-1].winner_features
+    else:
+        inc_feat = prior_list[-1]
+    s_new = float(reward_artifact.score(realized_feat, history))
+    s_inc = float(reward_artifact.score(inc_feat, history))
+    bt_temp = max(float(reward_artifact.temperature), 0.25)
+    prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, (s_new - s_inc) / bt_temp))))
+    new_wins = bool(rng.random() < prob)
+    wf = realized_feat if new_wins else inc_feat
+    lf = inc_feat if new_wins else realized_feat
+    comp_list.append(HistoricalPreferenceObservation(wf, lf, confidence=1.0))
+    prior_list.append(realized_feat)
+    return BeanPreferenceHistory(
+        comparisons=tuple(comp_list[-max_hist:]),
+        prior_shot_features=tuple(prior_list[-max(max_hist * 2, 12) :]),
+    )
+
+
+def extract_context_real_features(ctx: PolicyShotContext) -> RewardShotFeatures:
+    """Extract 22D physics+conductance features from a real `PolicyShotContext.episode`."""
+    ep = ctx.episode
+    seq = ep.sequence
+    n = ep.step_count
+    dt_s = float(ep.dt_s)
+    elapsed = np.arange(n, dtype=np.float64) * dt_s
+    w_end = float(ep.terminal_yield_g) if ep.terminal_yield_g is not None else float(np.max(seq.weight_g))
+    dose = float(ep.dose_in_g or 18.0)
+    return extract_reward_features_22d(
+        elapsed_s=elapsed,
+        pressure_bar=seq.pressure_bar,
+        pressure_target_bar=seq.pressure_target_bar,
+        beverage_flow_gs=seq.beverage_flow_g_s,
+        weight_g=seq.weight_g,
+        temperature_c=seq.temperature_c,
+        valve_open=seq.valve_open,
+        dose_g=dose,
+        beverage_out_g=w_end,
+        shot_time_s=float(elapsed[-1]),
+        roast_level_code=ctx.roast_level_code,
+    )
+
+
 def compute_redq_td_lambda_targets(
     rew: torch.Tensor,        # (B, T)
     done: torch.Tensor,       # (B, T)
@@ -1456,6 +1790,7 @@ def compute_redq_td_lambda_targets(
     *,
     gamma: float,
     td_lambda: float,
+    terminal_bootstrap: torch.Tensor | None = None,  # (B, T) cross-shot value added at done==1 tick
 ) -> torch.Tensor:
     """Compute exact backward REDQ TD(lambda) targets over padded episode sequences `(B, T)`."""
     b, t_len = rew.shape
@@ -1464,7 +1799,11 @@ def compute_redq_td_lambda_targets(
     for t in range(t_len - 1, -1, -1):
         not_done = 1.0 - done[:, t]
         v_t1 = v_next[:, t]
-        g_cur = rew[:, t] + gamma * not_done * ((1.0 - td_lambda) * v_t1 + td_lambda * g_next)
+        if terminal_bootstrap is not None:
+            term_v = done[:, t] * terminal_bootstrap[:, t]
+        else:
+            term_v = 0.0
+        g_cur = rew[:, t] + term_v + gamma * not_done * ((1.0 - td_lambda) * v_t1 + td_lambda * g_next)
         targets[:, t] = g_cur
         g_next = g_cur
     return targets
@@ -1839,11 +2178,108 @@ class NeubayActorCriticTrainer:
             )
             for c in train_contexts
         ]
+        use_multi_shot_bags = int(cfg.bag_horizon) > 1 and float(cfg.bag_rollout_ratio) > 0.0
         style_pools = (
             build_training_style_pools(train_contexts)
-            if float(cfg.bracketed_history_prob) > 0.0
+            if (float(cfg.bracketed_history_prob) > 0.0 or (use_multi_shot_bags and float(cfg.bag_synth_style_prob) > 0.0))
             else None
         )
+        bag_seed_pool = [c for c in train_contexts if c.bean_context.history_pair_count >= 2]
+        if not bag_seed_pool:
+            bag_seed_pool = [c for c in train_contexts if c.bean_context.history_pair_count >= 1]
+        if not bag_seed_pool:
+            bag_seed_pool = list(train_contexts)
+        bag_buffer: list[BagRolloutEpisode] = []
+
+        def _ensure_real_next_state(idx: int) -> ReplayEpisode:
+            ep = real_buffer[idx]
+            if ep.next_shot_obs0 is None:
+                c = train_contexts[idx]
+                feat = extract_context_real_features(c)
+                next_h = advance_stationary_history(
+                    c.history,
+                    feat,
+                    reward_artifact=reward_artifact,
+                    rng=rng,
+                )
+                obs0, hf0, hlc0, hm0 = build_initial_shot_state(
+                    c,
+                    next_h,
+                    reward_artifact=reward_artifact,
+                    safety=cfg.safety,
+                    dual_limit=cfg.dual_limit,
+                    history_encoding_mode=cfg.history_encoding_mode,
+                )
+                ep.next_shot_obs0 = obs0
+                ep.next_shot_hf = hf0
+                ep.next_shot_hlc = hlc0
+                ep.next_shot_hm = hm0
+            return ep
+
+        def _attach_single_rollout_next_states(
+            rb: SimulatedRolloutBatch,
+            ctxs: Sequence[PolicyShotContext],
+        ) -> list[ReplayEpisode]:
+            assert rb.extracted_features is not None
+            for ep, c, feat in zip(rb.episodes, ctxs, rb.extracted_features):
+                next_h = advance_stationary_history(
+                    c.history,
+                    feat,
+                    reward_artifact=reward_artifact,
+                    rng=rng,
+                )
+                obs0, hf0, hlc0, hm0 = build_initial_shot_state(
+                    c,
+                    next_h,
+                    reward_artifact=reward_artifact,
+                    safety=cfg.safety,
+                    dual_limit=cfg.dual_limit,
+                    history_encoding_mode=cfg.history_encoding_mode,
+                )
+                ep.next_shot_obs0 = obs0
+                ep.next_shot_hf = hf0
+                ep.next_shot_hlc = hlc0
+                ep.next_shot_hm = hm0
+            return rb.episodes
+
+        def _sample_bag_seeds(n_bags: int) -> list[PolicyShotContext]:
+            seeds: list[PolicyShotContext] = []
+            for _ in range(n_bags):
+                if style_pools is not None and float(cfg.bag_synth_style_prob) > 0.0 and rng.random() < float(cfg.bag_synth_style_prob):
+                    synth = sample_bracketed_training_context(
+                        style_pools,
+                        reward_artifact=reward_artifact,
+                        safety=cfg.safety,
+                        rng=rng,
+                        dual_limit=cfg.dual_limit,
+                        history_encoding_mode=cfg.history_encoding_mode,
+                    )
+                    if synth is not None:
+                        seeds.append(synth)
+                        continue
+                seeds.append(bag_seed_pool[int(rng.integers(0, len(bag_seed_pool)))])
+            return seeds
+
+        @torch.no_grad()
+        def _eval_single_tick_target_v(
+            obs0_list: Sequence[np.ndarray],
+            hf_list: Sequence[np.ndarray | None],
+            hlc_list: Sequence[np.ndarray | None],
+            hm_list: Sequence[np.ndarray | None],
+            sub_idx: torch.Tensor,
+            alpha_val: torch.Tensor,
+        ) -> torch.Tensor:
+            obs0_t = torch.from_numpy(np.stack(obs0_list, axis=0).astype(np.float32)).to(device).unsqueeze(1)
+            if hf_list[0] is not None:
+                hf0_t: torch.Tensor | None = torch.from_numpy(np.stack(hf_list, axis=0).astype(np.float32)).to(device)  # type: ignore[arg-type]
+                hlc0_t: torch.Tensor | None = torch.from_numpy(np.stack(hlc_list, axis=0).astype(np.float32)).to(device)  # type: ignore[arg-type]
+                hm0_t: torch.Tensor | None = torch.from_numpy(np.stack(hm_list, axis=0).astype(np.float32)).to(device)  # type: ignore[arg-type]
+            else:
+                hf0_t = hlc0_t = hm0_t = None
+            pi_a0, pi_lp0, _ = actor.sample_sequence(obs0_t, hf0_t, hlc0_t, hm0_t)
+            q0_all, _ = target_critic.forward_sequence(obs0_t, pi_a0, hf0_t, hlc0_t, hm0_t)
+            q0_min = q0_all.index_select(0, sub_idx).min(dim=0).values[:, 0]
+            return q0_min - alpha_val * pi_lp0[:, 0]
         warm_train_indices = np.asarray(
             [i for i, c in enumerate(train_contexts) if c.bean_context.history_pair_count > 0],
             dtype=np.int64,
@@ -1972,61 +2408,168 @@ class NeubayActorCriticTrainer:
             eval_sub = [eval_sub[int(i)] for i in eval_idxs]
         human_audit = compute_human_audit(eval_sub, reward_artifact)
 
-        # Warm-up model replay buffer with initial K=100 rollouts.
-        for _ in range(cfg.warmup_rollout_batches):
-            rb = simulator.rollout_batch(
-                actor,
-                _sample_contexts(cfg.rollout_batch_size),
-                rng=rng,
-                deterministic=False,
-                seed_prefix_prob=cfg.seed_prefix_prob,
-                max_seed_prefix_steps=cfg.max_seed_prefix_steps,
-                ou_rho_pressure=cfg.ou_rho_pressure,
-                ou_rho_flow=cfg.ou_rho_flow,
-                ou_rho_yield=cfg.ou_rho_yield,
-                ou_rho_mode=cfg.ou_rho_mode,
-            )
-            model_buffer.extend(rb.episodes)
-        if len(model_buffer) > cfg.max_model_buffer_episodes:
-            model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
-
-        grad_steps = 0
-        for it in range(1, cfg.total_iterations + 1):
-            # 1. Collect one fresh batch of closed-loop single-member K=100 simulated episodes.
-            roll_batch = simulator.rollout_batch(
-                actor,
-                _sample_contexts(cfg.rollout_batch_size),
-                rng=rng,
-                deterministic=False,
-                seed_prefix_prob=cfg.seed_prefix_prob,
-                max_seed_prefix_steps=cfg.max_seed_prefix_steps,
-                ou_rho_pressure=cfg.ou_rho_pressure,
-                ou_rho_flow=cfg.ou_rho_flow,
-                ou_rho_yield=cfg.ou_rho_yield,
-                ou_rho_mode=cfg.ou_rho_mode,
-            )
-            model_buffer.extend(roll_batch.episodes)
+        # Warm-up model replay buffer with initial K=100 rollouts (single-shot + optional multi-shot bags).
+        if use_multi_shot_bags:
+            n_warm_bags = max(2, cfg.warmup_rollout_batches // 2)
+            for _ in range(n_warm_bags):
+                fresh_bags = simulator.rollout_bag_batch(
+                    actor,
+                    _sample_bag_seeds(cfg.bag_rollout_batch_size),
+                    bag_horizon=cfg.bag_horizon,
+                    rng=rng,
+                    deterministic=False,
+                    ou_rho_pressure=cfg.ou_rho_pressure,
+                    ou_rho_flow=cfg.ou_rho_flow,
+                    ou_rho_yield=cfg.ou_rho_yield,
+                    ou_rho_mode=cfg.ou_rho_mode,
+                )
+                bag_buffer.extend(fresh_bags)
+            if len(bag_buffer) > cfg.max_bag_buffer_bags:
+                bag_buffer = bag_buffer[-cfg.max_bag_buffer_bags :]
+            n_warm_single = max(1, cfg.warmup_rollout_batches // 2) if cfg.bag_rollout_ratio < 1.0 else 0
+            for _ in range(n_warm_single):
+                s_ctxs = _sample_contexts(max(8, int(round(cfg.rollout_batch_size * (1.0 - cfg.bag_rollout_ratio)))))
+                rb = simulator.rollout_batch(
+                    actor,
+                    s_ctxs,
+                    rng=rng,
+                    deterministic=False,
+                    seed_prefix_prob=cfg.seed_prefix_prob,
+                    max_seed_prefix_steps=cfg.max_seed_prefix_steps,
+                    ou_rho_pressure=cfg.ou_rho_pressure,
+                    ou_rho_flow=cfg.ou_rho_flow,
+                    ou_rho_yield=cfg.ou_rho_yield,
+                    ou_rho_mode=cfg.ou_rho_mode,
+                    return_features=True,
+                )
+                model_buffer.extend(_attach_single_rollout_next_states(rb, s_ctxs))
             if len(model_buffer) > cfg.max_model_buffer_episodes:
                 model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
+        else:
+            for _ in range(cfg.warmup_rollout_batches):
+                rb = simulator.rollout_batch(
+                    actor,
+                    _sample_contexts(cfg.rollout_batch_size),
+                    rng=rng,
+                    deterministic=False,
+                    seed_prefix_prob=cfg.seed_prefix_prob,
+                    max_seed_prefix_steps=cfg.max_seed_prefix_steps,
+                    ou_rho_pressure=cfg.ou_rho_pressure,
+                    ou_rho_flow=cfg.ou_rho_flow,
+                    ou_rho_yield=cfg.ou_rho_yield,
+                    ou_rho_mode=cfg.ou_rho_mode,
+                )
+                model_buffer.extend(rb.episodes)
+            if len(model_buffer) > cfg.max_model_buffer_episodes:
+                model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
+
+        grad_steps = 0
+        last_fresh_bags: list[BagRolloutEpisode] = []
+        last_roll_batch: SimulatedRolloutBatch | None = None
+        for it in range(1, cfg.total_iterations + 1):
+            # 1. Collect fresh closed-loop single-member K=100 simulated episodes (single-shot and/or sequential bags).
+            fresh_bags_iter: list[BagRolloutEpisode] = []
+            roll_batch: SimulatedRolloutBatch | None = None
+            if use_multi_shot_bags:
+                should_roll_bags = (it == 1) or ((it - 1) % int(cfg.bag_rollout_every) == 0)
+                if should_roll_bags:
+                    fresh_bags_iter = simulator.rollout_bag_batch(
+                        actor,
+                        _sample_bag_seeds(cfg.bag_rollout_batch_size),
+                        bag_horizon=cfg.bag_horizon,
+                        rng=rng,
+                        deterministic=False,
+                        ou_rho_pressure=cfg.ou_rho_pressure,
+                        ou_rho_flow=cfg.ou_rho_flow,
+                        ou_rho_yield=cfg.ou_rho_yield,
+                        ou_rho_mode=cfg.ou_rho_mode,
+                    )
+                    last_fresh_bags = fresh_bags_iter
+                    bag_buffer.extend(fresh_bags_iter)
+                    if len(bag_buffer) > cfg.max_bag_buffer_bags:
+                        bag_buffer = bag_buffer[-cfg.max_bag_buffer_bags :]
+                    if cfg.bag_rollout_ratio < 1.0:
+                        s_ctxs = _sample_contexts(
+                            max(8, int(round(cfg.rollout_batch_size * int(cfg.bag_rollout_every) * (1.0 - cfg.bag_rollout_ratio))))
+                        )
+                        roll_batch = simulator.rollout_batch(
+                            actor,
+                            s_ctxs,
+                            rng=rng,
+                            deterministic=False,
+                            seed_prefix_prob=cfg.seed_prefix_prob,
+                            max_seed_prefix_steps=cfg.max_seed_prefix_steps,
+                            ou_rho_pressure=cfg.ou_rho_pressure,
+                            ou_rho_flow=cfg.ou_rho_flow,
+                            ou_rho_yield=cfg.ou_rho_yield,
+                            ou_rho_mode=cfg.ou_rho_mode,
+                            return_features=True,
+                        )
+                        last_roll_batch = roll_batch
+                        model_buffer.extend(_attach_single_rollout_next_states(roll_batch, s_ctxs))
+                        if len(model_buffer) > cfg.max_model_buffer_episodes:
+                            model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
+            else:
+                roll_batch = simulator.rollout_batch(
+                    actor,
+                    _sample_contexts(cfg.rollout_batch_size),
+                    rng=rng,
+                    deterministic=False,
+                    seed_prefix_prob=cfg.seed_prefix_prob,
+                    max_seed_prefix_steps=cfg.max_seed_prefix_steps,
+                    ou_rho_pressure=cfg.ou_rho_pressure,
+                    ou_rho_flow=cfg.ou_rho_flow,
+                    ou_rho_yield=cfg.ou_rho_yield,
+                    ou_rho_mode=cfg.ou_rho_mode,
+                )
+                model_buffer.extend(roll_batch.episodes)
+                if len(model_buffer) > cfg.max_model_buffer_episodes:
+                    model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
 
             c_loss_acc = 0.0
             a_loss_acc = 0.0
 
-            # 2. Run REDQ + TD(lambda) off-policy recurrent updates over mixed real/model batches.
+            # 2. Run REDQ + TD(lambda) off-policy recurrent updates over mixed real/model (+ multi-shot bag) batches.
             actor.train()
             critic.train()
             for _ in range(cfg.updates_per_iteration):
-                n_real = int(round(cfg.train_batch_size * cfg.real_data_ratio))
-                n_real = min(max(0, n_real), cfg.train_batch_size)
-                n_model = cfg.train_batch_size - n_real
-
+                sampled_bags: list[BagRolloutEpisode] = []
+                other_eps: list[ReplayEpisode] = []
                 batch_eps: list[ReplayEpisode] = []
-                if n_real > 0 and real_buffer:
-                    r_idxs = _sample_train_indices(n_real)
-                    batch_eps.extend(real_buffer[int(i)] for i in r_idxs)
-                if n_model > 0 and model_buffer:
-                    m_idxs = rng.integers(0, len(model_buffer), size=n_model)
-                    batch_eps.extend(model_buffer[int(i)] for i in m_idxs)
+
+                if use_multi_shot_bags and bag_buffer:
+                    m_hor = int(cfg.bag_horizon)
+                    n_real = min(max(0, int(round(cfg.train_batch_size * cfg.real_data_ratio))), cfg.train_batch_size)
+                    n_model_budget = max(0, cfg.train_batch_size - n_real)
+                    n_bags_draw = max(1, int(round(n_model_budget * float(cfg.bag_rollout_ratio))) // m_hor)
+                    max_bags_fit = max(1, cfg.train_batch_size // m_hor)
+                    n_bags_draw = min(n_bags_draw, max_bags_fit)
+                    n_bag_eps = n_bags_draw * m_hor
+                    rem = max(0, cfg.train_batch_size - n_bag_eps)
+                    n_real = min(n_real, rem)
+                    n_single = max(0, rem - n_real)
+
+                    b_idxs = rng.integers(0, len(bag_buffer), size=n_bags_draw)
+                    sampled_bags = [bag_buffer[int(i)] for i in b_idxs]
+                    for bg in sampled_bags:
+                        batch_eps.extend(bg.shots)
+                    if n_real > 0 and real_buffer:
+                        r_idxs = _sample_train_indices(n_real)
+                        other_eps.extend(_ensure_real_next_state(int(i)) for i in r_idxs)
+                    if n_single > 0 and model_buffer:
+                        m_idxs = rng.integers(0, len(model_buffer), size=n_single)
+                        other_eps.extend(model_buffer[int(i)] for i in m_idxs)
+                    batch_eps.extend(other_eps)
+                else:
+                    n_real = int(round(cfg.train_batch_size * cfg.real_data_ratio))
+                    n_real = min(max(0, n_real), cfg.train_batch_size)
+                    n_model = cfg.train_batch_size - n_real
+                    if n_real > 0 and real_buffer:
+                        r_idxs = _sample_train_indices(n_real)
+                        batch_eps.extend(real_buffer[int(i)] for i in r_idxs)
+                    if n_model > 0 and model_buffer:
+                        m_idxs = rng.integers(0, len(model_buffer), size=n_model)
+                        batch_eps.extend(model_buffer[int(i)] for i in m_idxs)
                 if not batch_eps:
                     continue
 
@@ -2045,13 +2588,68 @@ class NeubayActorCriticTrainer:
                     v_all = q_sub_min - alpha_val * pi_lp.detach()  # (B, T)
                     v_next = torch.zeros_like(v_all)
                     v_next[:, :-1] = v_all[:, 1:]
-                    td_targets = compute_redq_td_lambda_targets(
-                        rew_b * float(cfg.reward_scale),
-                        done_b,
-                        v_next,
-                        gamma=cfg.gamma,
-                        td_lambda=cfg.td_lambda,
-                    )
+
+                    if sampled_bags:
+                        m_hor = int(cfg.bag_horizon)
+                        n_bags_draw = len(sampled_bags)
+                        n_bag_eps = n_bags_draw * m_hor
+                        # Single batched 1-tick stationary next-state value eval for post-bag + real/single episodes!
+                        obs0_all = [bg.final_next_obs0 for bg in sampled_bags] + [
+                            ep.next_shot_obs0 for ep in other_eps if ep.next_shot_obs0 is not None
+                        ]
+                        hf0_all = [bg.final_next_hf for bg in sampled_bags] + [
+                            ep.next_shot_hf for ep in other_eps if ep.next_shot_obs0 is not None
+                        ]
+                        hlc0_all = [bg.final_next_hlc for bg in sampled_bags] + [
+                            ep.next_shot_hlc for ep in other_eps if ep.next_shot_obs0 is not None
+                        ]
+                        hm0_all = [bg.final_next_hm for bg in sampled_bags] + [
+                            ep.next_shot_hm for ep in other_eps if ep.next_shot_obs0 is not None
+                        ]
+                        v_boot_all = _eval_single_tick_target_v(obs0_all, hf0_all, hlc0_all, hm0_all, sub_idx, alpha_val)
+                        v_post_bag = v_boot_all[:n_bags_draw]
+                        v_other_next = v_boot_all[n_bags_draw:]
+
+                        td_targets = torch.zeros_like(rew_b)
+                        g_bag_next = v_post_bag
+                        for m_step in range(m_hor - 1, -1, -1):
+                            idx_m = [b_i * m_hor + m_step for b_i in range(n_bags_draw)]
+                            if m_step == m_hor - 1:
+                                next_v_m = v_post_bag
+                            else:
+                                idx_next = [b_i * m_hor + (m_step + 1) for b_i in range(n_bags_draw)]
+                                v0_next = v_all[idx_next, 0]
+                                next_v_m = (1.0 - float(cfg.bag_td_lambda)) * v0_next + float(cfg.bag_td_lambda) * g_bag_next
+                            term_boot_m = (float(cfg.bag_gamma) * next_v_m).unsqueeze(1).expand_as(rew_b[idx_m])
+                            td_m = compute_redq_td_lambda_targets(
+                                rew_b[idx_m] * float(cfg.reward_scale),
+                                done_b[idx_m],
+                                v_next[idx_m],
+                                gamma=cfg.gamma,
+                                td_lambda=cfg.td_lambda,
+                                terminal_bootstrap=term_boot_m,
+                            )
+                            td_targets[idx_m] = td_m
+                            g_bag_next = td_m[:, 0] - alpha_val * pi_lp.detach()[idx_m, 0]
+
+                        if other_eps:
+                            term_boot_o = (float(cfg.bag_gamma) * v_other_next).unsqueeze(1).expand_as(rew_b[n_bag_eps:])
+                            td_targets[n_bag_eps:] = compute_redq_td_lambda_targets(
+                                rew_b[n_bag_eps:] * float(cfg.reward_scale),
+                                done_b[n_bag_eps:],
+                                v_next[n_bag_eps:],
+                                gamma=cfg.gamma,
+                                td_lambda=cfg.td_lambda,
+                                terminal_bootstrap=term_boot_o,
+                            )
+                    else:
+                        td_targets = compute_redq_td_lambda_targets(
+                            rew_b * float(cfg.reward_scale),
+                            done_b,
+                            v_next,
+                            gamma=cfg.gamma,
+                            td_lambda=cfg.td_lambda,
+                        )
 
                 # Critic update across all E_Q=10 heads (independent critic history encoder).
                 critic_opt.zero_grad(set_to_none=True)
@@ -2102,15 +2700,30 @@ class NeubayActorCriticTrainer:
                 grad_steps += 1
 
             if progress_callback is not None and (it == 1 or it == cfg.total_iterations or it % max(1, cfg.total_iterations // 10) == 0):
+                disp_bags = fresh_bags_iter or last_fresh_bags
+                disp_roll = roll_batch if roll_batch is not None else last_roll_batch
+                if disp_bags:
+                    s1_mean = float(np.mean([bg.shot_rewards[0] for bg in disp_bags]))
+                    s2_mean = float(np.mean([bg.shot_rewards[min(1, len(bg.shot_rewards) - 1)] for bg in disp_bags]))
+                    late_mean = float(np.mean([np.mean(bg.shot_rewards[len(bg.shot_rewards) // 2 :]) for bg in disp_bags]))
+                    bag_str = f" bag_s1={s1_mean:+.3f} s2={s2_mean:+.3f} late={late_mean:+.3f} (lift={late_mean - s1_mean:+.3f})"
+                else:
+                    bag_str = ""
+                if disp_roll is not None:
+                    sim_str = (
+                        f"sim_h3={float(np.mean(disp_roll.h3_rewards)):+.3f} "
+                        f"t={float(np.mean(disp_roll.shot_times_s)):.1f}s "
+                        f"P={float(np.mean(disp_roll.mean_pressures_bar)):.2f}b "
+                        f"W={float(np.mean(disp_roll.final_yields_g)):.1f}g"
+                    )
+                else:
+                    sim_str = ""
                 progress_callback(
                     f"[iter {it:3d}/{cfg.total_iterations}] steps={grad_steps:4d} "
-                    f"sim_h3={float(np.mean(roll_batch.h3_rewards)):+.3f} "
+                    f"{sim_str}{bag_str} "
                     f"c_loss={c_loss_acc / cfg.updates_per_iteration:.4f} "
                     f"a_loss={a_loss_acc / cfg.updates_per_iteration:+.4f} "
-                    f"alpha={float(torch.exp(log_alpha).item()):.3f} "
-                    f"t={float(np.mean(roll_batch.shot_times_s)):.1f}s "
-                    f"P={float(np.mean(roll_batch.mean_pressures_bar)):.2f}b "
-                    f"W={float(np.mean(roll_batch.final_yields_g)):.1f}g"
+                    f"alpha={float(torch.exp(log_alpha).item()):.3f}"
                 )
 
             if cfg.eval_every_iterations > 0 and it < cfg.total_iterations and (it % cfg.eval_every_iterations == 0):

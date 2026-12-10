@@ -92,6 +92,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--alpha-lr", type=float, default=1e-3)
     parser.add_argument("--initial-alpha", type=float, default=0.01)
     parser.add_argument("--reward-scale", type=float, default=10.0)
+    parser.add_argument("--gamma", type=float, default=0.995)
     parser.add_argument("--real-data-ratio", type=float, default=0.5)
     parser.add_argument("--td-lambda", type=float, default=0.95)
     parser.add_argument("--rollout-batch-size", type=int, default=64)
@@ -111,8 +112,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--history-encoding-mode",
         type=str,
         default="legacy_mean_diff",
-        choices=("legacy_mean_diff", "winner_summary", "deepsets_attention", "deepsets_h3_only"),
-        help="Preference history encoder: legacy_mean_diff (v5), winner_summary (v6a), deepsets_attention (v6b/c), or deepsets_h3_only (v6.1).",
+        choices=("legacy_mean_diff", "winner_summary", "deepsets_attention", "deepsets_h3_only", "deepsets_bag"),
+        help="Preference history encoder: legacy_mean_diff (v5), winner_summary (v6a), deepsets_attention (v6b/c), deepsets_h3_only (v6.1), or deepsets_bag (v7 multi-shot).",
     )
     parser.add_argument(
         "--bracketed-history-prob",
@@ -120,6 +121,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0.0,
         help="Fraction of imagined K=100 rollouts using train-only bracketed interior-style histories.",
     )
+    parser.add_argument("--bag-horizon", type=int, default=1, help="Multi-shot bag horizon M (>1 enables True Multi-Shot Bag NEUBAY).")
+    parser.add_argument("--bag-rollout-ratio", type=float, default=0.0, help="Fraction of model rollouts allocated to sequential multi-shot bags.")
+    parser.add_argument("--bag-gamma", type=float, default=0.92, help="Shot-to-shot discount factor across shots in the same bag.")
+    parser.add_argument("--bag-td-lambda", type=float, default=0.70, help="Cross-shot TD(lambda) trace factor for multi-shot bag credit assignment.")
+    parser.add_argument("--bag-synth-style-prob", type=float, default=0.30, help="Fraction of bag rollouts using train-only synthetic style targets.")
+    parser.add_argument("--bag-rollout-batch-size", type=int, default=16, help="Number of parallel M-shot bags rolled out per rollout cycle.")
+    parser.add_argument("--bag-rollout-every", type=int, default=1, help="Roll out fresh multi-shot bags every N iterations (amortizes GPU launch overhead).")
+    parser.add_argument("--max-bag-buffer-bags", type=int, default=512, help="Rolling capacity of sequential bag replay buffer.")
     parser.add_argument("--actor-owns-yield", action="store_true", help="2D [grind, dose] CPBO mode: Actor owns yield across [1.0x, 4.0x] dose with zero external yield hint.")
     parser.add_argument("--min-yield-mult", type=float, default=None, help="Override PolicySafetyConfig.min_yield_ratio_mult (e.g. 0.65 for -35%%).")
     parser.add_argument("--max-yield-mult", type=float, default=None, help="Override PolicySafetyConfig.max_yield_ratio_mult (e.g. 1.45 for +45%%).")
@@ -157,6 +166,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         alpha_lr=args.alpha_lr,
         initial_alpha=args.initial_alpha,
         reward_scale=args.reward_scale,
+        gamma=args.gamma,
         real_data_ratio=args.real_data_ratio,
         td_lambda=args.td_lambda,
         rollout_batch_size=args.rollout_batch_size,
@@ -177,6 +187,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         style_randomization_prob=args.style_randomization_prob,
         history_encoding_mode=args.history_encoding_mode,
         bracketed_history_prob=args.bracketed_history_prob,
+        bag_horizon=args.bag_horizon,
+        bag_rollout_ratio=args.bag_rollout_ratio,
+        bag_gamma=args.bag_gamma,
+        bag_td_lambda=args.bag_td_lambda,
+        bag_synth_style_prob=args.bag_synth_style_prob,
+        bag_rollout_batch_size=args.bag_rollout_batch_size,
+        bag_rollout_every=args.bag_rollout_every,
+        max_bag_buffer_bags=args.max_bag_buffer_bags,
         safety=safety_cfg,
         device=args.device,
         seed=args.seed,
