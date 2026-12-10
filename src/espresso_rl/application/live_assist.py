@@ -36,6 +36,7 @@ from espresso_rl.domain.neubay_policy import (
     BrewStylePrior,
     NeubayActorArtifact,
     build_live_policy_obs,
+    resolve_initial_live_targets,
     resolve_target_yield_hint_g,
     should_use_actor_preference_history,
 )
@@ -437,6 +438,14 @@ class LiveAssistPolicyService:
             style_prior=style_prior,
         )
 
+        init_p, init_q, init_mode = resolve_initial_live_targets(
+            is_adaptive_profile=True,
+            style_prior=style_prior,
+            safety_config=self._actor.safety_config,
+            base_pump_mode=PUMP_TARGET_MODE_PRESSURE,
+            base_pressure_target_bar=0.0,
+            base_flow_target_ml_s=0.0,
+        )
         state = _ActiveShotPolicyState(
             shot_id=event.shot_id,
             install_id=event.install_id,
@@ -449,7 +458,10 @@ class LiveAssistPolicyService:
             target_yield_hint_g=target_yield_hint_g,
             is_adaptive_profile=event.is_adaptive_profile,
             live_assist_enabled=event.live_assist_enabled,
+            prev_pressure_target_bar=init_p,
+            prev_flow_target_ml_s=init_q,
             prev_yield_stop_g=target_yield_hint_g,
+            prev_pump_mode=init_mode,
         )
         with self._lock:
             if len(self._sessions) >= MAX_ACTIVE_LIVE_SESSIONS:
@@ -481,6 +493,17 @@ class LiveAssistPolicyService:
                     state.last_elapsed_ms = event.elapsed_ms
                     return
                 state.valve_latched = True
+                init_p, init_q, init_mode = resolve_initial_live_targets(
+                    is_adaptive_profile=state.is_adaptive_profile,
+                    style_prior=state.style_prior,
+                    safety_config=self._actor.safety_config,
+                    base_pump_mode=int(event.pump_target_mode),
+                    base_pressure_target_bar=float(event.pressure_target_bar),
+                    base_flow_target_ml_s=float(event.pump_flow_target_ml_s),
+                )
+                state.prev_pressure_target_bar = init_p
+                state.prev_flow_target_ml_s = init_q
+                state.prev_pump_mode = init_mode
 
             dt_s = max(0.05, min(1.0, (event.elapsed_ms - state.last_elapsed_ms) / 1000.0))
             if event.elapsed_ms <= state.last_elapsed_ms:

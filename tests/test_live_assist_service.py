@@ -44,10 +44,13 @@ from espresso_rl.domain.models import (
 )
 from espresso_rl.domain.neubay_policy import (
     BrewStylePrior,
+    PolicySafetyConfig,
+    STYLE_MODE_ADAPTIVE,
+    resolve_initial_live_targets,
     resolve_target_yield_hint_g,
     should_use_actor_preference_history,
 )
-from espresso_rl.domain.profile import PUMP_TARGET_MODE_FLOW, PUMP_TARGET_MODE_PRESSURE
+from espresso_rl.domain.profile import PUMP_TARGET_MODE_FLOW, PUMP_TARGET_MODE_PRESSURE, PUMP_TARGET_MODE_SIMPLE
 from espresso_rl.domain.taste_goal import TasteGoal
 
 
@@ -649,6 +652,209 @@ def test_gaggimate_mqtt_adapter_live_assist_translations_and_publish() -> None:
     assert parsed["event_type"] == "live_control_command"
     assert parsed["sequence"] == 4
     assert parsed["lease_duration_ms"] == 750
+
+
+def test_resolve_initial_live_targets_and_phase0_no_slew_dip() -> None:
+    safety = PolicySafetyConfig()
+
+    # 1. Adaptive profile preserves neutral training initialization even if fallback target is 10 bar.
+    adaptive = BrewStylePrior.open_adaptive()
+    p, q, m = resolve_initial_live_targets(
+        is_adaptive_profile=True,
+        style_prior=adaptive,
+        safety_config=safety,
+        base_pump_mode=PUMP_TARGET_MODE_PRESSURE,
+        base_pressure_target_bar=10.0,
+        base_flow_target_ml_s=1.8,
+    )
+    assert p == pytest.approx(1.0)
+    assert q == pytest.approx(4.8)
+    assert m == PUMP_TARGET_MODE_PRESSURE
+
+    # 2. Standard high-pressure Phase-0 profile (Sir Lancelot's Lever: 10 bar, unconstrained flow=0).
+    lancelot = BrewStylePrior(
+        style_id="sir_lancelot",
+        min_pressure_bar=1.0,
+        max_pressure_bar=10.5,
+        min_flow_ml_s=0.4,
+        max_flow_ml_s=6.5,
+        default_brew_ratio=51.0 / 20.5,
+        primary_pump_mode=STYLE_MODE_ADAPTIVE,
+        default_temperature_c=82.0,
+    )
+    p, q, m = resolve_initial_live_targets(
+        is_adaptive_profile=False,
+        style_prior=lancelot,
+        safety_config=safety,
+        base_pump_mode=PUMP_TARGET_MODE_PRESSURE,
+        base_pressure_target_bar=10.0,
+        base_flow_target_ml_s=0.0,
+    )
+    assert p == pytest.approx(10.0)
+    assert q == pytest.approx(3.9)
+    assert m == PUMP_TARGET_MODE_PRESSURE
+
+    # 3. Standard Flow-mode Phase-0 profile (SOUP: 6.0 mL/s, unconstrained pressure=0).
+    soup = BrewStylePrior.soup()
+    p, q, m = resolve_initial_live_targets(
+        is_adaptive_profile=False,
+        style_prior=soup,
+        safety_config=safety,
+        base_pump_mode=PUMP_TARGET_MODE_FLOW,
+        base_pressure_target_bar=0.0,
+        base_flow_target_ml_s=6.0,
+    )
+    assert p == pytest.approx(1.0)
+    assert q == pytest.approx(6.0)
+    assert m == PUMP_TARGET_MODE_FLOW
+
+    # 4. SIMPLE pump phase, NaN/Inf, negative, and out-of-bounds clamping.
+    p, q, m = resolve_initial_live_targets(
+        is_adaptive_profile=False,
+        style_prior=lancelot,
+        safety_config=safety,
+        base_pump_mode=PUMP_TARGET_MODE_SIMPLE,
+        base_pressure_target_bar=float("nan"),
+        base_flow_target_ml_s=-1.0,
+    )
+    assert p == pytest.approx(1.5)
+    assert q == pytest.approx(3.9)
+    assert m == PUMP_TARGET_MODE_PRESSURE
+
+    p, q, m = resolve_initial_live_targets(
+        is_adaptive_profile=False,
+        style_prior=soup,
+        safety_config=safety,
+        base_pump_mode=PUMP_TARGET_MODE_PRESSURE,
+        base_pressure_target_bar=99.0,
+        base_flow_target_ml_s=0.1,
+    )
+    assert p == pytest.approx(3.5)
+    assert q == pytest.approx(1.5)
+    assert m == PUMP_TARGET_MODE_PRESSURE
+
+    # 5. End-to-end LiveAssistPolicyService tick-0 check on bundled v6_deepsets actor:
+    #    Standard 10 bar Phase-0 profile must NOT slew-dip down from 1.5 bar; Adaptive profile keeps neutral init.
+    loaded = load_verified_neubay_models()
+    assert loaded is not None
+    publisher = _RecordingCommandPublisher()
+    svc = LiveAssistPolicyService(
+        actor=loaded.actor,
+        h3=loaded.h3,
+        shots=_InMemoryShotRepo(),
+        taste_history=_InMemoryTasteHistoryRepo(),
+        publisher=publisher,
+        lease_duration_ms=750,
+        clock_ms=lambda: 1_700_000_000_000,
+    )
+
+    svc.shot_started(
+        LiveShotStartedEvent(
+            shot_id="shot-lancelot",
+            install_id="inst-1",
+            machine_id="gaggimate:AABBCC112233",
+            timestamp_ms=1_700_000_000_000,
+            sample_interval_ms=250,
+            weight_source="hardware_scale",
+            flow_source="hardware_scale",
+            dose_g=20.5,
+            target_yield_g=51.0,
+            profile_id="nkI24hnCTB",
+            is_adaptive_profile=False,
+            style_prior=lancelot,
+            live_assist_enabled=True,
+        )
+    )
+    # Closed-valve sample before shot starts must not latch or emit a command.
+    svc.shot_sample(
+        LiveShotSampleEvent(
+            shot_id="shot-lancelot",
+            install_id="inst-1",
+            machine_id="gaggimate:AABBCC112233",
+            timestamp_ms=1_700_000_000_050,
+            sequence=0,
+            elapsed_ms=50,
+            pressure_bar=0.0,
+            pressure_target_bar=0.0,
+            pump_flow_ml_s=0.0,
+            pump_flow_target_ml_s=0.0,
+            beverage_flow_g_s=0.0,
+            weight_g=0.0,
+            temperature_c=84.3,
+            temperature_target_c=82.0,
+            pump_target_mode=PUMP_TARGET_MODE_SIMPLE,
+            valve_open=False,
+        )
+    )
+    assert len(publisher.commands) == 0
+
+    # First valve-open tick with Phase-0 target = 10.0 bar -> actor stays right near ~9.8 bar (no dip!).
+    svc.shot_sample(
+        LiveShotSampleEvent(
+            shot_id="shot-lancelot",
+            install_id="inst-1",
+            machine_id="gaggimate:AABBCC112233",
+            timestamp_ms=1_700_000_000_276,
+            sequence=1,
+            elapsed_ms=276,
+            pressure_bar=4.1,
+            pressure_target_bar=10.0,
+            pump_flow_ml_s=0.78,
+            pump_flow_target_ml_s=0.0,
+            beverage_flow_g_s=0.0,
+            weight_g=0.0,
+            temperature_c=84.3,
+            temperature_target_c=82.0,
+            pump_target_mode=PUMP_TARGET_MODE_PRESSURE,
+            valve_open=True,
+            water_pumped_ml=0.0,
+        )
+    )
+    assert len(publisher.commands) == 1
+    assert publisher.commands[0].pressure_target_bar >= 9.0
+    assert publisher.commands[0].pressure_target_bar <= 10.5
+
+    # Adaptive profile ignores 10.0 bar fallback and preserves neutral 1.0 bar starting slew anchor.
+    svc.shot_started(
+        LiveShotStartedEvent(
+            shot_id="shot-adaptive",
+            install_id="inst-1",
+            machine_id="gaggimate:AABBCC112233",
+            timestamp_ms=1_700_000_010_000,
+            sample_interval_ms=250,
+            weight_source="hardware_scale",
+            flow_source="hardware_scale",
+            dose_g=18.0,
+            target_yield_g=36.0,
+            profile_id="espressorl_adaptive",
+            is_adaptive_profile=True,
+            style_prior=adaptive,
+            live_assist_enabled=True,
+        )
+    )
+    svc.shot_sample(
+        LiveShotSampleEvent(
+            shot_id="shot-adaptive",
+            install_id="inst-1",
+            machine_id="gaggimate:AABBCC112233",
+            timestamp_ms=1_700_000_010_250,
+            sequence=0,
+            elapsed_ms=250,
+            pressure_bar=1.0,
+            pressure_target_bar=10.0,
+            pump_flow_ml_s=2.0,
+            pump_flow_target_ml_s=0.0,
+            beverage_flow_g_s=0.0,
+            weight_g=0.0,
+            temperature_c=93.0,
+            temperature_target_c=93.0,
+            pump_target_mode=PUMP_TARGET_MODE_PRESSURE,
+            valve_open=True,
+            water_pumped_ml=0.5,
+        )
+    )
+    assert len(publisher.commands) == 2
+    assert publisher.commands[1].pressure_target_bar <= 1.76
 
 
 def test_hexagonal_boundary_live_assist_has_zero_adapter_imports() -> None:

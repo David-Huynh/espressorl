@@ -388,6 +388,43 @@ class BrewStylePrior:
         )
 
 
+def resolve_initial_live_targets(
+    *,
+    is_adaptive_profile: bool,
+    style_prior: BrewStylePrior,
+    safety_config: "PolicySafetyConfig",
+    base_pump_mode: int,
+    base_pressure_target_bar: float,
+    base_flow_target_ml_s: float,
+) -> tuple[float, float, int]:
+    """Resolve initial slew-state targets on the first valve-open tick (`valve_open: False -> True`).
+
+    - On `[RL] Adaptive Espresso` (`is_adaptive_profile=True`), always preserve the neutral
+      training initialization (`min_pressure_bar + 0.5`, `max_flow_ml_s * 0.6`, style primary mode)
+      so deadman fallback preview curves never bias the Actor's starting state.
+    - On standard profiles (`is_adaptive_profile=False`), seed any explicitly positive finite
+      Phase-0 base target clamped to the effective safety corridor and seed `PRESSURE` / `FLOW`
+      mode so high-pressure or low-flow starting phases do not experience an artificial slew dip.
+    """
+    p_lo, p_hi = safety_config.effective_pressure_corridor(style_prior)
+    q_lo, q_hi = safety_config.effective_flow_corridor(style_prior)
+
+    out_p = float(np.clip(float(style_prior.min_pressure_bar) + 0.5, p_lo, p_hi))
+    out_q = float(np.clip(float(style_prior.max_flow_ml_s) * 0.6, q_lo, q_hi))
+    out_mode = PUMP_TARGET_MODE_FLOW if style_prior.primary_pump_mode == STYLE_MODE_FLOW else PUMP_TARGET_MODE_PRESSURE
+
+    if is_adaptive_profile:
+        return out_p, out_q, out_mode
+
+    if math.isfinite(base_pressure_target_bar) and base_pressure_target_bar > 0.0:
+        out_p = float(np.clip(float(base_pressure_target_bar), p_lo, p_hi))
+    if math.isfinite(base_flow_target_ml_s) and base_flow_target_ml_s > 0.0:
+        out_q = float(np.clip(float(base_flow_target_ml_s), q_lo, q_hi))
+    if int(base_pump_mode) in {PUMP_TARGET_MODE_PRESSURE, PUMP_TARGET_MODE_FLOW}:
+        out_mode = int(base_pump_mode)
+    return out_p, out_q, out_mode
+
+
 ADAPTIVE_SYSTEM_PROFILE_ID = "espressorl_adaptive"
 ADAPTIVE_SYSTEM_PROFILE_LABEL = "[RL] Adaptive Espresso"
 
