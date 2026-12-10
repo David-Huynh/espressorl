@@ -27,6 +27,9 @@ WORLD_MODEL_YIELD_MAX_G = 250.0
 WORLD_MODEL_WATER_PUMPED_MAX_ML = 500.0
 WORLD_MODEL_SCALE_MIN_ACTIVE_WEIGHT_G = 0.5
 WORLD_MODEL_WATER_MONOTONIC_TOL_ML = 0.1
+WORLD_MODEL_PUCK_LOG_G0_DEFAULT = -0.25
+WORLD_MODEL_PUCK_LOG_G0_RANGE = (-2.2, 2.6)
+WORLD_MODEL_PUMP_TO_BEV_LOG_OFFSET = 0.11
 
 
 class WeightSource(str, Enum):
@@ -230,6 +233,50 @@ class EpisodeTensors:
     terminal_yield_g: float | None
     terminal_yield_observed: bool
     has_scale_telemetry: bool
+    puck_log_g0: float = WORLD_MODEL_PUCK_LOG_G0_DEFAULT
+    puck_g0_observed: bool = False
+
+
+def estimate_episode_puck_log_conductance(
+    episode: HydraulicTrainingEpisode,
+) -> tuple[float, bool]:
+    """Deterministically estimate static puck log-conductance `log(G_0)` under Darcy-Forchheimer drive.
+
+    Uses `phi(P) = P / sqrt(P + 1.0)` so `G = Q / phi(P)`:
+    1. Primary (scale telemetry): active valve-open scale ticks with `P >= 0.20 bar`,
+       `Q_bev >= 0.15 g/s`, and `W >= 1.0 g`.
+    2. Fallback (no-scale or insufficient scale ticks): saturated valve-open pump ticks with
+       `water_pumped >= 20 ml`, `P >= 0.30 bar`, and `Q_pump >= 0.15 ml/s`, adjusted by the
+       empirical `log(G_pump) - log(G_bev)` retention offset (`-0.11`).
+    3. Default when unobserved (e.g. cold synthetic start): `(WORLD_MODEL_PUCK_LOG_G0_DEFAULT, False)`.
+    """
+    seq = episode.sequence
+    p = np.asarray(seq.pressure_bar, dtype=np.float64)
+    qb = np.asarray(seq.beverage_flow_g_s, dtype=np.float64)
+    qp = np.asarray(seq.pump_flow_ml_s, dtype=np.float64)
+    w = np.asarray(seq.weight_g, dtype=np.float64)
+    wp = np.asarray(episode.water_pumped_ml, dtype=np.float64)
+    valve = np.asarray(seq.valve_open, dtype=np.uint8) == 1
+    sm = np.asarray(episode.scale_observed_mask, dtype=np.uint8) == 1
+
+    phi = p / np.sqrt(np.maximum(p, 0.0) + 1.0)
+    lo_g, hi_g = WORLD_MODEL_PUCK_LOG_G0_RANGE
+
+    if episode.has_scale_telemetry:
+        m_scale = valve & sm & (p >= 0.20) & (qb >= 0.15) & (w >= 1.0) & (phi > 1e-6)
+        if int(np.sum(m_scale)) >= 2:
+            g_med = float(np.median(qb[m_scale] / phi[m_scale]))
+            if math.isfinite(g_med) and g_med > 1e-6:
+                return float(np.clip(math.log(g_med), lo_g, hi_g)), True
+
+    m_pump = valve & (wp >= 20.0) & (p >= 0.30) & (qp >= 0.15) & (phi > 1e-6)
+    if int(np.sum(m_pump)) >= 2:
+        g_med = float(np.median(qp[m_pump] / phi[m_pump]))
+        if math.isfinite(g_med) and g_med > 1e-6:
+            log_g = math.log(g_med) - WORLD_MODEL_PUMP_TO_BEV_LOG_OFFSET
+            return float(np.clip(log_g, lo_g, hi_g)), True
+
+    return float(WORLD_MODEL_PUCK_LOG_G0_DEFAULT), False
 
 
 def build_episode_tensors(
@@ -306,6 +353,8 @@ def build_episode_tensors(
         axis=-1,
     ).astype(PROFILE_DTYPE)
 
+    puck_log_g0, puck_g0_observed = estimate_episode_puck_log_conductance(episode)
+
     return EpisodeTensors(
         inputs=inputs,
         targets=targets,
@@ -315,6 +364,8 @@ def build_episode_tensors(
         terminal_yield_g=episode.terminal_yield_g,
         terminal_yield_observed=episode.terminal_yield_observed,
         has_scale_telemetry=episode.has_scale_telemetry,
+        puck_log_g0=puck_log_g0,
+        puck_g0_observed=puck_g0_observed,
     )
 
 

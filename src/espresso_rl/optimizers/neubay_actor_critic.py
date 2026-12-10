@@ -10,7 +10,10 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
-from espresso_rl.domain.hydraulic_world_model import HydraulicTrainingEpisode
+from espresso_rl.domain.hydraulic_world_model import (
+    HydraulicTrainingEpisode,
+    estimate_episode_puck_log_conductance,
+)
 from espresso_rl.domain.neubay_policy import (
     DEFAULT_HISTORY_SET_HIDDEN_DIM,
     DEFAULT_HISTORY_SET_OUT_DIM,
@@ -767,8 +770,23 @@ class NeubayClosedLoopSimulator:
         b_ih = [wm.gru_b_ih[i].index_select(0, k_idx) for i in range(wm.num_layers)]
         w_hh = [wm.gru_w_hh[i].index_select(0, k_idx) for i in range(wm.num_layers)]
         b_hh = [wm.gru_b_hh[i].index_select(0, k_idx) for i in range(wm.num_layers)]
-        head_w = wm.head_weight.index_select(0, k_idx)    # (B, H_wm, 9)
-        head_b = wm.head_bias.index_select(0, k_idx)      # (B, 9)
+        head_w = wm.head_weight.index_select(0, k_idx)    # (B, H_wm, 9 or 10)
+        head_b = wm.head_bias.index_select(0, k_idx)      # (B, 9 or 10)
+        use_causal_puck = bool(getattr(wm, "causal_puck_permeability", False))
+        if use_causal_puck:
+            puck_w1 = wm.puck_w1_weight.index_select(0, k_idx)  # (B, 4, P_h)
+            puck_b1 = wm.puck_b1.index_select(0, k_idx)         # (B, P_h)
+            puck_w2 = wm.puck_w2_weight.index_select(0, k_idx)  # (B, P_h, 4)
+            puck_b2 = wm.puck_b2.index_select(0, k_idx)         # (B, 4)
+            puck_log_g0_np = np.asarray(
+                [estimate_episode_puck_log_conductance(c.episode)[0] for c in contexts],
+                dtype=np.float32,
+            )
+            puck_log_g0_t = torch.from_numpy(puck_log_g0_np).to(dev)
+            base_g_t = torch.exp(puck_log_g0_t)
+        else:
+            puck_w1 = puck_b1 = puck_w2 = puck_b2 = None
+            puck_log_g0_t = base_g_t = None
 
         # Prepare per-episode static recipe & bean context tensors.
         doses = np.asarray([float(c.episode.dose_in_g or 18.0) for c in contexts], dtype=np.float32)
@@ -1076,25 +1094,27 @@ class NeubayClosedLoopSimulator:
 
             # Advance each episode's assigned fixed world-model member k_b by 1 tick.
             wp_clamped = torch.clamp(cur_wp, 0.0, 510.0)
-            wm_in = torch.stack(
-                [
-                    cur_p * 0.1,
-                    cmd_p_wm * 0.1,
-                    cur_qp / 6.0,
-                    cmd_q_wm / 6.0,
-                    wp_clamped / 60.0,
-                    temp_norm_t,
-                    ones_b,
-                    mode_p_wm,
-                    mode_f_wm,
-                    zeros_b,
-                    zeros_b,
-                    zeros_b,
-                    ones_b,
-                    dose_norm_t,
-                ],
-                dim=-1,
-            )  # (B, 14)
+            wp_norm_wm = wp_clamped / 60.0
+            wm_cols = [
+                cur_p * 0.1,
+                cmd_p_wm * 0.1,
+                cur_qp / 6.0,
+                cmd_q_wm / 6.0,
+                wp_norm_wm,
+                temp_norm_t,
+                ones_b,
+                mode_p_wm,
+                mode_f_wm,
+                zeros_b,
+                zeros_b,
+                zeros_b,
+                ones_b,
+                dose_norm_t,
+            ]
+            if use_causal_puck:
+                assert puck_log_g0_t is not None
+                wm_cols.append(puck_log_g0_t)
+            wm_in = torch.stack(wm_cols, dim=-1)  # (B, 14 or 15)
 
             proj = torch.bmm(wm_in.unsqueeze(1), in_w).squeeze(1) + in_b
             p_mean = proj.mean(dim=-1, keepdim=True)
@@ -1115,7 +1135,17 @@ class NeubayClosedLoopSimulator:
             raw_wm = torch.bmm(cur_h_wm.unsqueeze(1), head_w).squeeze(1) + head_b  # (B, 9 or 10)
             alpha_ctrl = torch.sigmoid(raw_wm[:, 1])
             hs_gate = torch.exp(-wp_clamped * 0.05)
-            g_pump = F.softplus(raw_wm[:, 2])
+            if use_causal_puck:
+                assert puck_w1 is not None and puck_b1 is not None and puck_w2 is not None and puck_b2 is not None
+                assert puck_log_g0_t is not None and base_g_t is not None
+                u_puck = torch.stack((puck_log_g0_t, wp_norm_wm, dose_norm_t, temp_norm_t), dim=-1)
+                p_h1 = F.silu(torch.bmm(u_puck.unsqueeze(1), puck_w1).squeeze(1) + puck_b1)
+                p_raw = torch.bmm(p_h1.unsqueeze(1), puck_w2).squeeze(1) + puck_b2
+                g_bev = base_g_t * torch.sigmoid(p_raw[:, 0]) * torch.exp(0.65 * torch.tanh(p_raw[:, 1]))
+                g_pump = base_g_t * torch.sigmoid(p_raw[:, 2]) * torch.exp(0.65 * torch.tanh(p_raw[:, 3]))
+            else:
+                g_pump = F.softplus(raw_wm[:, 2])
+                g_bev = F.softplus(raw_wm[:, 3])
             q_fill = F.softplus(raw_wm[:, 7]) * hs_gate
             q_flow_ctrl = torch.clamp(cur_qp + alpha_ctrl * (cmd_q_wm - cur_qp) + raw_wm[:, 8] * 1.5, 0.0, 15.0)
             if wm.dual_limit_physics:
@@ -1143,14 +1173,18 @@ class NeubayClosedLoopSimulator:
                     0.0,
                     15.0,
                 )
+            else:
+                q_darcy_pump = torch.clamp(q_darcy_pump, 0.0, 15.0)
             next_qp = (1.0 - mode_f_wm) * q_darcy_pump + mode_f_wm * q_flow_ctrl
             if wm.dual_limit_physics:
                 sat_gate = 1.0 - hs_gate
                 non_p_mode = 1.0 - mode_p_wm
                 c_pass = torch.sigmoid(raw_wm[:, 9] - 1.5)
-                next_qb = F.softplus(raw_wm[:, 3]) * p_drive + non_p_mode * (c_pass * sat_gate * next_qp)
+                next_qb = g_bev * p_drive + non_p_mode * (c_pass * sat_gate * next_qp)
             else:
-                next_qb = F.softplus(raw_wm[:, 3]) * p_drive
+                next_qb = g_bev * p_drive
+            if use_causal_puck:
+                next_qb = torch.clamp(next_qb, 0.0, 15.0)
             next_w = cur_w + next_qb * dt_s
             next_wp = cur_wp + next_qp * dt_s
 
@@ -1315,7 +1349,6 @@ class NeubayClosedLoopSimulator:
         is_dual = bool(actor.dual_limit)
         use_set = uses_history_set_encoder(h_mode)
         max_hist = self.reward_artifact.max_history_pairs
-        bt_temp = max(float(self.reward_artifact.temperature), 0.25)
 
         online_pairs: list[list[HistoricalPreferenceObservation]] = [[] for _ in range(n_bags)]
         online_feats: list[list[RewardShotFeatures]] = [[] for _ in range(n_bags)]
@@ -1392,8 +1425,10 @@ class NeubayClosedLoopSimulator:
                     inc_f[i] = feat_i
                     inc_s[i] = r_i
                 else:
+                    # r_i and inc_s[i] are already temperature-calibrated (`score_raw / temperature`),
+                    # matching `PreferenceRewardArtifact.compare_probability`: P(new > inc) = sigmoid(r_i - inc_s).
                     delta = r_i - inc_s[i]
-                    prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, delta / bt_temp))))
+                    prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, delta))))
                     new_wins = bool(rng.random() < prob)
                     wf = feat_i if new_wins else inc_f[i]
                     lf = inc_f[i] if new_wins else feat_i
@@ -1744,10 +1779,8 @@ def advance_stationary_history(
         inc_feat = comp_list[-1].winner_features
     else:
         inc_feat = prior_list[-1]
-    s_new = float(reward_artifact.score(realized_feat, history))
-    s_inc = float(reward_artifact.score(inc_feat, history))
-    bt_temp = max(float(reward_artifact.temperature), 0.25)
-    prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, (s_new - s_inc) / bt_temp))))
+    # `compare_probability` already applies calibrated temperature scaling (`score = score_raw / T`).
+    prob = float(reward_artifact.compare_probability(realized_feat, inc_feat, history))
     new_wins = bool(rng.random() < prob)
     wf = realized_feat if new_wins else inc_feat
     lf = inc_feat if new_wins else realized_feat

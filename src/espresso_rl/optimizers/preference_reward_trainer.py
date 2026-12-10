@@ -23,6 +23,29 @@ from espresso_rl.domain.preference_reward import (
 from espresso_rl.optimizers.hydraulic_world_model_trainer import resolve_torch_device
 
 
+NUISANCE_MODE_NONE = "none"
+NUISANCE_MODE_PERMEABILITY = "permeability"
+NUISANCE_MODE_FULL_HYDRAULIC = "full_hydraulic"
+VALID_NUISANCE_MODES = (
+    NUISANCE_MODE_NONE,
+    NUISANCE_MODE_PERMEABILITY,
+    NUISANCE_MODE_FULL_HYDRAULIC,
+)
+_PERMEABILITY_NUISANCE_INDICES: tuple[int, ...] = (1, 14, 15)  # dose_g, mean_conductance, peak_conductance
+_FULL_HYDRAULIC_NUISANCE_INDICES: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 14, 15)
+
+
+def nuisance_indices_for_mode(mode: str) -> tuple[int, ...]:
+    parsed = str(mode).strip().lower()
+    if parsed == NUISANCE_MODE_NONE:
+        return ()
+    if parsed == NUISANCE_MODE_PERMEABILITY:
+        return _PERMEABILITY_NUISANCE_INDICES
+    if parsed == NUISANCE_MODE_FULL_HYDRAULIC:
+        return _FULL_HYDRAULIC_NUISANCE_INDICES
+    raise ValueError(f"unsupported nuisance_mode {mode!r}; expected one of {VALID_NUISANCE_MODES}")
+
+
 @dataclass(frozen=True)
 class PreferenceRewardConfig:
     """Hyperparameters for H3 History-Conditioned Neural-Kernel Preference GP training."""
@@ -39,6 +62,10 @@ class PreferenceRewardConfig:
     user_cap_pairs: float = 25.0
     masked_feature_names: tuple[str, ...] = ("pressure_tracking_error_bar",)
     use_local_override: bool = True
+    use_interaction_prior: bool = True
+    interaction_hidden_dim: int = 32
+    nuisance_mode: str = NUISANCE_MODE_PERMEABILITY
+    use_hist_grind_weight: bool = True
     device: str = "auto"
     seed: int = 17
 
@@ -47,6 +74,9 @@ class PreferenceRewardConfig:
             raise ValueError("hidden_dim must be in [8, 256]")
         if self.emb_dim < 4 or self.emb_dim > 128:
             raise ValueError("emb_dim must be in [4, 128]")
+        if self.interaction_hidden_dim < 4 or self.interaction_hidden_dim > 256:
+            raise ValueError("interaction_hidden_dim must be in [4, 256]")
+        nuisance_indices_for_mode(self.nuisance_mode)
         if not math.isfinite(self.dropout) or not (0.0 <= self.dropout <= 0.5):
             raise ValueError("dropout must be in [0.0, 0.5]")
         if self.max_history_pairs < 1 or self.max_history_pairs > 50:
@@ -74,9 +104,13 @@ class PreferenceRewardConfig:
 class NeuralKernelPreferenceGP(nn.Module):
     """H3: History-Conditioned Neural-Kernel Preference GP reward model R_psi(tau | H_bean).
 
-    Combines a universal quadratic quality prior g_psi(x, x - x_mean_bean) with a learned
-    isotropic RBF kernel vote over the bean's prior winning vs. losing shots in metric space phi_psi.
-    Strictly antisymmetric in pairwise comparisons (A vs B) and directly differentiable for Step 3 RL.
+    Combines a universal quality prior `g_psi(x, x - x_mean_bean)` (diagonal quadratic + optional
+    compact nonlinear residual interaction MLP `g_int(x)`) with a learned isotropic RBF kernel vote
+    over the bean's prior winning vs. losing shots in metric space `phi_psi`.
+
+    During offline training, an optional strictly-antisymmetric grind/dose nuisance head absorbs
+    grind-change variance on pairs where grind moved, then is dropped cleanly at artifact export so
+    the deployed reward `S_actor` stays pure and deconfounded.
     """
 
     def __init__(
@@ -87,12 +121,21 @@ class NeuralKernelPreferenceGP(nn.Module):
         dropout: float = 0.15,
         masked_feature_indices: Sequence[int] = (),
         use_local_override: bool = True,
+        use_interaction_prior: bool = False,
+        interaction_hidden_dim: int = 32,
+        nuisance_mode: str = NUISANCE_MODE_NONE,
+        use_hist_grind_weight: bool = False,
     ) -> None:
         super().__init__()
         self.feature_dim = feature_dim
         self.hidden_dim = hidden_dim
         self.emb_dim = emb_dim
         self.use_local_override = bool(use_local_override)
+        self.use_interaction_prior = bool(use_interaction_prior)
+        self.interaction_hidden_dim = int(interaction_hidden_dim)
+        self.nuisance_indices = nuisance_indices_for_mode(nuisance_mode)
+        self.use_nuisance = len(self.nuisance_indices) > 0
+        self.use_hist_grind_weight = bool(use_hist_grind_weight)
         mask = torch.ones(feature_dim, dtype=torch.float32)
         for idx in masked_feature_indices:
             if not (0 <= int(idx) < feature_dim):
@@ -102,6 +145,37 @@ class NeuralKernelPreferenceGP(nn.Module):
         self.g_lin = nn.Parameter(torch.zeros(feature_dim))
         self.g_quad = nn.Parameter(torch.zeros(feature_dim))
         self.g_rel_quad = nn.Parameter(torch.zeros(feature_dim))
+        if self.use_interaction_prior:
+            self.g_int: nn.Sequential | None = nn.Sequential(
+                nn.Linear(feature_dim, self.interaction_hidden_dim),
+                nn.LayerNorm(self.interaction_hidden_dim),
+                nn.SiLU(),
+                nn.Dropout(dropout),
+                nn.Linear(self.interaction_hidden_dim, 1),
+            )
+            # Zero-init output layer so training starts cleanly from the diagonal quadratic prior.
+            nn.init.zeros_(self.g_int[-1].weight)
+            nn.init.zeros_(self.g_int[-1].bias)
+        else:
+            self.g_int = None
+
+        if self.use_nuisance:
+            nd = len(self.nuisance_indices)
+            self.register_buffer("nuis_idx_t", torch.tensor(self.nuisance_indices, dtype=torch.long))
+            self.r_grind: nn.Sequential | None = nn.Sequential(
+                nn.Linear(nd, 16),
+                nn.LayerNorm(16),
+                nn.SiLU(),
+                nn.Dropout(dropout),
+                nn.Linear(16, 1),
+            )
+            self.w_du = nn.Parameter(torch.tensor(0.0))
+            self.w_ddose = nn.Parameter(torch.tensor(0.0))
+        else:
+            self.r_grind = None
+            self.w_du = None
+            self.w_ddose = None
+
         self.phi = nn.Sequential(
             nn.Linear(feature_dim * 2, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -113,12 +187,26 @@ class NeuralKernelPreferenceGP(nn.Module):
         self.kernel_weight = nn.Parameter(torch.tensor(1.0))
         self.raw_prior_strength = nn.Parameter(torch.tensor(0.0))
         self.raw_local_prior_decay = nn.Parameter(torch.tensor(0.0))
+        self.raw_hist_grind_w = nn.Parameter(torch.tensor(0.0))
 
     def effective_prior_strength(self) -> torch.Tensor:
         return F.softplus(self.raw_prior_strength) + 0.05
 
     def effective_local_prior_decay(self) -> torch.Tensor:
         return torch.sigmoid(self.raw_local_prior_decay)
+
+    def effective_hist_grind_weight(self) -> torch.Tensor:
+        return torch.sigmoid(self.raw_hist_grind_w)
+
+    def _prior_score(self, x_m: torch.Tensor, rel: torch.Tensor) -> torch.Tensor:
+        g_val = (
+            (x_m * self.g_lin).sum(dim=-1)
+            + ((x_m * x_m) * self.g_quad).sum(dim=-1)
+            + ((rel * rel) * self.g_rel_quad).sum(dim=-1)
+        )
+        if self.g_int is not None:
+            g_val = g_val + self.g_int(x_m).squeeze(-1)
+        return g_val
 
     def _combine_prior_and_local(
         self,
@@ -128,6 +216,7 @@ class NeuralKernelPreferenceGP(nn.Module):
         l_emb: torch.Tensor,
         h_conf: torch.Tensor,
         h_mask: torch.Tensor,
+        h_gchg: torch.Tensor | None = None,
     ) -> torch.Tensor:
         ls2 = torch.exp(2.0 * torch.clamp(self.log_lengthscale, -1.5, 2.5))
         d2_w = ((q_emb.unsqueeze(1) - w_emb) ** 2).mean(dim=-1) / ls2
@@ -135,6 +224,9 @@ class NeuralKernelPreferenceGP(nn.Module):
         k_w = torch.exp(-d2_w)
         k_l = torch.exp(-d2_l)
         w_m = h_conf * h_mask
+        if self.use_hist_grind_weight and h_gchg is not None:
+            wg = self.effective_hist_grind_weight()
+            w_m = w_m * (1.0 - h_gchg + h_gchg * wg)
         if not self.use_local_override:
             vote = ((k_w - k_l) * w_m).sum(dim=-1) / (h_mask.sum(dim=-1) + 2.0)
             return g_val + self.kernel_weight * vote
@@ -156,17 +248,14 @@ class NeuralKernelPreferenceGP(nn.Module):
         h_lose: torch.Tensor,
         h_conf: torch.Tensor,
         h_mask: torch.Tensor,
+        h_gchg: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute unscaled history-conditioned reward R_psi(x | H_bean) for a batch (B, D)."""
         fm = self.feature_mask.view(1, -1)
         x_m = x * fm
         xm_m = x_mean_h * fm
         rel = (x_m - xm_m) * has_h.unsqueeze(-1)
-        g_val = (
-            (x_m * self.g_lin).sum(dim=-1)
-            + ((x_m * x_m) * self.g_quad).sum(dim=-1)
-            + ((rel * rel) * self.g_rel_quad).sum(dim=-1)
-        )
+        g_val = self._prior_score(x_m, rel)
         b, l_len, d = h_win.shape
         hw_m = h_win * self.feature_mask.view(1, 1, -1)
         hl_m = h_lose * self.feature_mask.view(1, 1, -1)
@@ -175,7 +264,7 @@ class NeuralKernelPreferenceGP(nn.Module):
         q_emb = self.phi(torch.cat([x_m, rel], dim=-1))
         w_emb = self.phi(torch.cat([hw_m, (hw_m - xm_exp) * hh_exp], dim=-1))
         l_emb = self.phi(torch.cat([hl_m, (hl_m - xm_exp) * hh_exp], dim=-1))
-        return self._combine_prior_and_local(g_val, q_emb, w_emb, l_emb, h_conf, h_mask)
+        return self._combine_prior_and_local(g_val, q_emb, w_emb, l_emb, h_conf, h_mask, h_gchg)
 
     def forward_logits(
         self,
@@ -187,6 +276,12 @@ class NeuralKernelPreferenceGP(nn.Module):
         h_lose: torch.Tensor,
         h_conf: torch.Tensor,
         h_mask: torch.Tensor,
+        *,
+        h_gchg: torch.Tensor | None = None,
+        gchg_q: torch.Tensor | None = None,
+        du_ab: torch.Tensor | None = None,
+        ddose_ab: torch.Tensor | None = None,
+        include_nuisance: bool = False,
     ) -> torch.Tensor:
         fm = self.feature_mask.view(1, -1)
         xa_m = xa * fm
@@ -194,16 +289,8 @@ class NeuralKernelPreferenceGP(nn.Module):
         xm_m = x_mean_h * fm
         rel_a = (xa_m - xm_m) * has_h.unsqueeze(-1)
         rel_b = (xb_m - xm_m) * has_h.unsqueeze(-1)
-        ga = (
-            (xa_m * self.g_lin).sum(dim=-1)
-            + ((xa_m * xa_m) * self.g_quad).sum(dim=-1)
-            + ((rel_a * rel_a) * self.g_rel_quad).sum(dim=-1)
-        )
-        gb = (
-            (xb_m * self.g_lin).sum(dim=-1)
-            + ((xb_m * xb_m) * self.g_quad).sum(dim=-1)
-            + ((rel_b * rel_b) * self.g_rel_quad).sum(dim=-1)
-        )
+        ga = self._prior_score(xa_m, rel_a)
+        gb = self._prior_score(xb_m, rel_b)
 
         b, l_len, d = h_win.shape
         hw_m = h_win * self.feature_mask.view(1, 1, -1)
@@ -215,9 +302,24 @@ class NeuralKernelPreferenceGP(nn.Module):
         ew = self.phi(torch.cat([hw_m, (hw_m - xm_exp) * hh_exp], dim=-1))
         el = self.phi(torch.cat([hl_m, (hl_m - xm_exp) * hh_exp], dim=-1))
 
-        sa = self._combine_prior_and_local(ga, ea, ew, el, h_conf, h_mask)
-        sb = self._combine_prior_and_local(gb, eb, ew, el, h_conf, h_mask)
-        return sa - sb
+        sa = self._combine_prior_and_local(ga, ea, ew, el, h_conf, h_mask, h_gchg)
+        sb = self._combine_prior_and_local(gb, eb, ew, el, h_conf, h_mask, h_gchg)
+        logit = sa - sb
+        if (
+            include_nuisance
+            and self.use_nuisance
+            and self.r_grind is not None
+            and self.w_du is not None
+            and self.w_ddose is not None
+            and gchg_q is not None
+            and du_ab is not None
+            and ddose_ab is not None
+        ):
+            ha = xa_m.index_select(-1, self.nuis_idx_t)
+            hb = xb_m.index_select(-1, self.nuis_idx_t)
+            nuis_diff = self.r_grind(ha).squeeze(-1) - self.r_grind(hb).squeeze(-1)
+            logit = logit + gchg_q * (nuis_diff + self.w_du * du_ab) + self.w_ddose * ddose_ab
+        return logit
 
     def to_artifact(
         self,
@@ -240,6 +342,22 @@ class NeuralKernelPreferenceGP(nn.Module):
         g_quad_exp = self.g_quad.detach().cpu().numpy().astype(np.float64) * mask_np
         g_rel_exp = self.g_rel_quad.detach().cpu().numpy().astype(np.float64) * mask_np
         fc1_w_exp = fc1.weight.detach().cpu().numpy().astype(np.float64) * mask_2d
+
+        g_int_fc1_w = g_int_fc1_b = g_int_ln_w = g_int_ln_b = g_int_fc2_w = None
+        g_int_fc2_b: float | None = None
+        if self.g_int is not None:
+            ifc1 = self.g_int[0]
+            iln = self.g_int[1]
+            ifc2 = self.g_int[4]
+            assert isinstance(ifc1, nn.Linear) and isinstance(iln, nn.LayerNorm) and isinstance(ifc2, nn.Linear)
+            iw1_exp = ifc1.weight.detach().cpu().numpy().astype(np.float64) * mask_np[None, :]
+            g_int_fc1_w = tuple(tuple(float(x) for x in row) for row in iw1_exp)
+            g_int_fc1_b = tuple(float(v) for v in ifc1.bias.detach().cpu().numpy())
+            g_int_ln_w = tuple(float(v) for v in iln.weight.detach().cpu().numpy())
+            g_int_ln_b = tuple(float(v) for v in iln.bias.detach().cpu().numpy())
+            g_int_fc2_w = tuple(float(v) for v in ifc2.weight.detach().cpu().numpy().reshape(-1))
+            g_int_fc2_b = float(ifc2.bias.detach().cpu().numpy().reshape(-1)[0])
+
         return PreferenceRewardArtifact(
             feature_median=tuple(float(v) for v in np.asarray(feature_median, dtype=np.float64)),
             feature_scale=tuple(float(v) for v in np.asarray(feature_scale, dtype=np.float64)),
@@ -262,6 +380,12 @@ class NeuralKernelPreferenceGP(nn.Module):
             use_local_override=bool(self.use_local_override),
             prior_strength=float(self.effective_prior_strength().detach().cpu().item()),
             local_prior_decay=float(self.effective_local_prior_decay().detach().cpu().item()),
+            g_int_fc1_weight=g_int_fc1_w,
+            g_int_fc1_bias=g_int_fc1_b,
+            g_int_ln_weight=g_int_ln_w,
+            g_int_ln_bias=g_int_ln_b,
+            g_int_fc2_weight=g_int_fc2_w,
+            g_int_fc2_bias=g_int_fc2_b,
         )
 
     @classmethod
@@ -277,6 +401,10 @@ class NeuralKernelPreferenceGP(nn.Module):
             emb_dim=artifact.emb_dim,
             dropout=0.0,
             use_local_override=artifact.use_local_override,
+            use_interaction_prior=artifact.has_interaction_prior,
+            interaction_hidden_dim=max(4, artifact.interaction_hidden_dim) if artifact.has_interaction_prior else 32,
+            nuisance_mode=NUISANCE_MODE_NONE,
+            use_hist_grind_weight=False,
         )
         fc1 = model.phi[0]
         ln = model.phi[1]
@@ -292,6 +420,17 @@ class NeuralKernelPreferenceGP(nn.Module):
             ln.bias.copy_(torch.tensor(artifact.phi_ln_bias, dtype=torch.float32))
             fc2.weight.copy_(torch.tensor(artifact.phi_fc2_weight, dtype=torch.float32))
             fc2.bias.copy_(torch.tensor(artifact.phi_fc2_bias, dtype=torch.float32))
+            if model.g_int is not None and artifact.has_interaction_prior:
+                ifc1 = model.g_int[0]
+                iln = model.g_int[1]
+                ifc2 = model.g_int[4]
+                assert isinstance(ifc1, nn.Linear) and isinstance(iln, nn.LayerNorm) and isinstance(ifc2, nn.Linear)
+                ifc1.weight.copy_(torch.tensor(artifact.g_int_fc1_weight, dtype=torch.float32))
+                ifc1.bias.copy_(torch.tensor(artifact.g_int_fc1_bias, dtype=torch.float32))
+                iln.weight.copy_(torch.tensor(artifact.g_int_ln_weight, dtype=torch.float32))
+                iln.bias.copy_(torch.tensor(artifact.g_int_ln_bias, dtype=torch.float32))
+                ifc2.weight.copy_(torch.tensor(artifact.g_int_fc2_weight, dtype=torch.float32).view(1, -1))
+                ifc2.bias.fill_(float(artifact.g_int_fc2_bias or 0.0))
             model.log_lengthscale.fill_(artifact.log_lengthscale)
             model.kernel_weight.fill_(artifact.kernel_weight)
             sp_target = max(float(artifact.prior_strength) - 0.05, 1e-5)
@@ -323,6 +462,11 @@ class StrictCausalDataset:
     hist_conf: np.ndarray               # (Q, L) float32
     hist_mask: np.ndarray               # (Q, L) float32
     prior_shot_indices: tuple[tuple[int, ...], ...]
+    query_grind_obs: np.ndarray | None = None    # (Q,) uint8
+    query_grind_changed: np.ndarray | None = None  # (Q,) uint8
+    query_du_ab: np.ndarray | None = None        # (Q,) float32 (a - b)
+    query_ddose_ab: np.ndarray | None = None     # (Q,) float32 (a - b)
+    hist_grind_changed: np.ndarray | None = None # (Q, L) float32 (0=same, 1=changed, 0.5=unknown)
 
 
 def build_strict_causal_dataset(
@@ -387,10 +531,15 @@ def build_strict_causal_dataset(
     q_tw: list[float] = []
     q_u: list[int] = []
     q_hlen: list[int] = []
+    q_gobs: list[int] = []
+    q_gchg: list[int] = []
+    q_du_ab: list[float] = []
+    q_ddose_ab: list[float] = []
     h_w_list: list[np.ndarray] = []
     h_l_list: list[np.ndarray] = []
     h_c_list: list[np.ndarray] = []
     h_m_list: list[np.ndarray] = []
+    h_g_list: list[np.ndarray] = []
     prior_shots_all: list[tuple[int, ...]] = []
 
     for bean_key in sorted(by_bean.keys()):
@@ -422,11 +571,14 @@ def build_strict_causal_dataset(
             ib = cur_new if flip else cur_anc
             raw_y = 1.0 if cur.label == 1 else 0.0
             y_val = (1.0 - raw_y) if flip else raw_y
+            du_ab = (-cur.delta_u_grind if flip else cur.delta_u_grind) if cur.grind_observed else 0.0
+            dd_ab = -cur.delta_dose_g if flip else cur.delta_dose_g
 
             hw = np.full(max_history_pairs, -1, dtype=np.int64)
             hl = np.full(max_history_pairs, -1, dtype=np.int64)
             hc = np.zeros(max_history_pairs, dtype=np.float32)
             hm = np.zeros(max_history_pairs, dtype=np.float32)
+            hg = np.zeros(max_history_pairs, dtype=np.float32)
             for k_idx, prev in enumerate(recent):
                 pn = shot_id_to_idx[prev.new_shot_id]
                 pa = shot_id_to_idx[prev.anchor_shot_id]
@@ -434,6 +586,7 @@ def build_strict_causal_dataset(
                 hl[k_idx] = pa if prev.label == 1 else pn
                 hc[k_idx] = min(1.5, float(prev.z_margin) / 1.5)
                 hm[k_idx] = 1.0
+                hg[k_idx] = (1.0 if prev.grind_changed else 0.0) if prev.grind_observed else 0.5
 
             q_a.append(ia)
             q_b.append(ib)
@@ -442,10 +595,15 @@ def build_strict_causal_dataset(
             q_tw.append(float(cur.trust_weight))
             q_u.append(user_to_idx[cur.user_id])
             q_hlen.append(len(recent))
+            q_gobs.append(1 if cur.grind_observed else 0)
+            q_gchg.append(1 if cur.grind_changed else 0)
+            q_du_ab.append(float(du_ab))
+            q_ddose_ab.append(float(dd_ab))
             h_w_list.append(hw)
             h_l_list.append(hl)
             h_c_list.append(hc)
             h_m_list.append(hm)
+            h_g_list.append(hg)
             prior_shots_all.append(tuple(sorted(past_shots_set)))
 
     return StrictCausalDataset(
@@ -464,6 +622,11 @@ def build_strict_causal_dataset(
         hist_conf=np.stack(h_c_list, axis=0),
         hist_mask=np.stack(h_m_list, axis=0),
         prior_shot_indices=tuple(prior_shots_all),
+        query_grind_obs=np.asarray(q_gobs, dtype=np.uint8),
+        query_grind_changed=np.asarray(q_gchg, dtype=np.uint8),
+        query_du_ab=np.asarray(q_du_ab, dtype=np.float32),
+        query_ddose_ab=np.asarray(q_ddose_ab, dtype=np.float32),
+        hist_grind_changed=np.stack(h_g_list, axis=0),
     )
 
 
@@ -498,6 +661,24 @@ def _build_standardized_query_tensors(
     h_lose = np.zeros((q_n, l_len, d), dtype=np.float32)
     h_conf = dataset.hist_conf[indices]
     h_mask = dataset.hist_mask[indices]
+    if dataset.hist_grind_changed is not None:
+        h_gchg = dataset.hist_grind_changed[indices]
+    else:
+        h_gchg = np.full((q_n, l_len), 0.5, dtype=np.float32)
+    if dataset.query_grind_obs is not None and dataset.query_grind_changed is not None:
+        gchg_q = (dataset.query_grind_obs[indices] * dataset.query_grind_changed[indices]).astype(np.float32)
+    else:
+        gchg_q = np.zeros((q_n,), dtype=np.float32)
+    du_ab = (
+        dataset.query_du_ab[indices].astype(np.float32)
+        if dataset.query_du_ab is not None
+        else np.zeros((q_n,), dtype=np.float32)
+    )
+    ddose_ab = (
+        np.clip(dataset.query_ddose_ab[indices] / 2.0, -3.0, 3.0).astype(np.float32)
+        if dataset.query_ddose_ab is not None
+        else np.zeros((q_n,), dtype=np.float32)
+    )
 
     for loc, q_idx in enumerate(indices):
         ps = dataset.prior_shot_indices[int(q_idx)]
@@ -521,6 +702,10 @@ def _build_standardized_query_tensors(
         torch.from_numpy(h_lose).to(device),
         torch.from_numpy(h_conf).to(device),
         torch.from_numpy(h_mask).to(device),
+        torch.from_numpy(h_gchg).to(device),
+        torch.from_numpy(gchg_q).to(device),
+        torch.from_numpy(du_ab).to(device),
+        torch.from_numpy(ddose_ab).to(device),
     )
 
 
@@ -553,7 +738,9 @@ class PreferenceRewardTrainer:
         if device.type == "cuda":
             torch.cuda.manual_seed_all(seed)
 
-        xa, xb, y, xm, hh, hw, hl, hc, hm = _build_standardized_query_tensors(dataset, x_std, train_indices, device)
+        xa, xb, y, xm, hh, hw, hl, hc, hm, hg, gq, du, dd = _build_standardized_query_tensors(
+            dataset, x_std, train_indices, device
+        )
         w = torch.from_numpy(_compute_sample_weights(dataset, train_indices, cfg.user_cap_pairs)).to(device)
 
         masked_idx = tuple(REWARD_FEATURE_NAMES.index(name) for name in cfg.masked_feature_names)
@@ -564,6 +751,10 @@ class PreferenceRewardTrainer:
             dropout=cfg.dropout,
             masked_feature_indices=masked_idx,
             use_local_override=cfg.use_local_override,
+            use_interaction_prior=cfg.use_interaction_prior,
+            interaction_hidden_dim=cfg.interaction_hidden_dim,
+            nuisance_mode=cfg.nuisance_mode,
+            use_hist_grind_weight=cfg.use_hist_grind_weight,
         ).to(device)
         opt = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
 
@@ -575,7 +766,21 @@ class PreferenceRewardTrainer:
             for s in range(0, n, bsz):
                 b = perm[s : s + bsz]
                 opt.zero_grad(set_to_none=True)
-                logits = model.forward_logits(xa[b], xb[b], xm[b], hh[b], hw[b], hl[b], hc[b], hm[b])
+                logits = model.forward_logits(
+                    xa[b],
+                    xb[b],
+                    xm[b],
+                    hh[b],
+                    hw[b],
+                    hl[b],
+                    hc[b],
+                    hm[b],
+                    h_gchg=hg[b],
+                    gchg_q=gq[b],
+                    du_ab=du[b],
+                    ddose_ab=dd[b],
+                    include_nuisance=True,
+                )
                 wb = w[b]
                 loss = (F.binary_cross_entropy_with_logits(logits, y[b], reduction="none") * wb).sum() / wb.sum().clamp_min(1e-6)
                 if not torch.isfinite(loss):
@@ -627,16 +832,25 @@ class PreferenceRewardTrainer:
                 x_std_f = standardize_reward_features(dataset.raw_features, med_f, sc_f)
 
                 model_f = self._fit_single(dataset, x_std_f, tr_q, device=device, seed=cfg.seed + f)
-                xa_v, xb_v, _y_v, xm_v, hh_v, hw_v, hl_v, hc_v, hm_v = _build_standardized_query_tensors(
-                    dataset, x_std_f, va_q, device
+                xa_v, xb_v, _y_v, xm_v, hh_v, hw_v, hl_v, hc_v, hm_v, _hg_v, _gq_v, _du_v, _dd_v = (
+                    _build_standardized_query_tensors(dataset, x_std_f, va_q, device)
                 )
                 with torch.no_grad():
                     preds: list[np.ndarray] = []
                     for s in range(0, len(va_q), 1024):
                         e = s + 1024
+                        # Evaluate the exported actor-time reward S_actor (include_nuisance=False, no runtime grind flag).
                         preds.append(
                             model_f.forward_logits(
-                                xa_v[s:e], xb_v[s:e], xm_v[s:e], hh_v[s:e], hw_v[s:e], hl_v[s:e], hc_v[s:e], hm_v[s:e]
+                                xa_v[s:e],
+                                xb_v[s:e],
+                                xm_v[s:e],
+                                hh_v[s:e],
+                                hw_v[s:e],
+                                hl_v[s:e],
+                                hc_v[s:e],
+                                hm_v[s:e],
+                                include_nuisance=False,
                             )
                             .cpu()
                             .numpy()
@@ -651,11 +865,13 @@ class PreferenceRewardTrainer:
             x_std_tmp = standardize_reward_features(dataset.raw_features, med_all_tmp, sc_all_tmp)
             all_q = np.arange(q_total, dtype=np.int64)
             model_tmp = self._fit_single(dataset, x_std_tmp, all_q, device=device, seed=cfg.seed)
-            xa_v, xb_v, _y_v, xm_v, hh_v, hw_v, hl_v, hc_v, hm_v = _build_standardized_query_tensors(
-                dataset, x_std_tmp, all_q, device
+            xa_v, xb_v, _y_v, xm_v, hh_v, hw_v, hl_v, hc_v, hm_v, _hg_v, _gq_v, _du_v, _dd_v = (
+                _build_standardized_query_tensors(dataset, x_std_tmp, all_q, device)
             )
             with torch.no_grad():
-                oof_logits = model_tmp.forward_logits(xa_v, xb_v, xm_v, hh_v, hw_v, hl_v, hc_v, hm_v).cpu().numpy()
+                oof_logits = model_tmp.forward_logits(
+                    xa_v, xb_v, xm_v, hh_v, hw_v, hl_v, hc_v, hm_v, include_nuisance=False
+                ).cpu().numpy()
 
         temperature = _calibrate_temperature(oof_logits, dataset.query_y)
         cal_logits = oof_logits / temperature

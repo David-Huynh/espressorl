@@ -177,8 +177,10 @@ def audit_world_model(
 
     for start in range(0, len(tensors), batch_size):
         chunk = tensors[start : start + batch_size]
-        x, y, scale_m, valid_m, _lens, _tw, _ty, _to = _collate_padded_batch(chunk, max_steps=240, device=dev)
-        roll = wm.rollout_autoregressive(x, dt_s=0.25, prefix_steps=prefix_steps, mask_scale_inputs=True)
+        x, y, scale_m, valid_m, _lens, _tw, _ty, _to, g0 = _collate_padded_batch(chunk, max_steps=240, device=dev)
+        roll = wm.rollout_autoregressive(
+            x, dt_s=0.25, prefix_steps=prefix_steps, mask_scale_inputs=True, puck_log_g0=g0
+        )
 
         p_mean = roll.pressure_bar.mean(dim=0)  # (B, T)
         p_epi_var = roll.pressure_bar.var(dim=0, unbiased=False)
@@ -234,7 +236,9 @@ def audit_world_model(
         if start == 0 and bool(pm_all.any().item()):
             x_cf = x.clone()
             x_cf[:, prefix_steps:, 1] = torch.clamp(x_cf[:, prefix_steps:, 1] - 0.3, min=0.0)
-            roll_cf = wm.rollout_autoregressive(x_cf, dt_s=0.25, prefix_steps=prefix_steps, mask_scale_inputs=True)
+            roll_cf = wm.rollout_autoregressive(
+                x_cf, dt_s=0.25, prefix_steps=prefix_steps, mask_scale_inputs=True, puck_log_g0=g0
+            )
             dp = (roll_cf.pressure_bar.mean(dim=0) - p_mean)[pm_all]
             dq = (roll_cf.beverage_flow_g_s.mean(dim=0) - roll.beverage_flow_g_s.mean(dim=0))[pm_all]
             cf_dp_vals.append(float(dp.mean().item()))
@@ -311,8 +315,10 @@ def audit_world_model(
         rq_abs, rq_bias, rw_abs, rw_bias = [], [], [], []
         for start in range(0, len(r_tensors), batch_size):
             chunk = r_tensors[start : start + batch_size]
-            x_r, y_r, sm_r, vm_r, *_ = _collate_padded_batch(chunk, max_steps=240, device=dev)
-            roll_r = wm.rollout_autoregressive(x_r, dt_s=0.25, prefix_steps=prefix_steps, mask_scale_inputs=True)
+            x_r, y_r, sm_r, vm_r, _lr, _twr, _tyr, _tor, g0_r = _collate_padded_batch(chunk, max_steps=240, device=dev)
+            roll_r = wm.rollout_autoregressive(
+                x_r, dt_s=0.25, prefix_steps=prefix_steps, mask_scale_inputs=True, puck_log_g0=g0_r
+            )
             pm_r = roll_r.pressure_bar.mean(dim=0)
             pe_r = roll_r.pressure_bar.var(dim=0, unbiased=False)
             pa_r = (roll_r.aleatoric_pressure_std_bar ** 2).mean(dim=0)
@@ -356,18 +362,28 @@ def audit_world_model(
                 )
             )
 
-    # Constant 2.5 bar Pressure-Mode command tracking check from shot start (detects upward low-pressure drift).
+    # Constant 2.5 bar Pressure-Mode command tracking & fixed-puck 3/6/9 bar Darcy sweep (from shot start).
     low_cmd_peak: float | None = None
     low_cmd_mean: float | None = None
-    probe_tensors = tensors[: min(32, len(tensors))]
+    cf_flow_3bar: float | None = None
+    cf_flow_6bar: float | None = None
+    cf_flow_9bar: float | None = None
+    probe_tensors = tensors[: min(64, len(tensors))]
     if probe_tensors:
-        x_lp, _y_lp, _sm_lp, vm_lp, *_ = _collate_padded_batch(probe_tensors, max_steps=160, device=dev)
-        x_lp = x_lp.clone()
-        x_lp[..., 1] = 0.25   # 2.5 bar target pressure
-        x_lp[..., 6] = 1.0    # valve open
-        x_lp[..., 7] = 1.0    # pressure mode
-        x_lp[..., 8] = 0.0    # not flow mode
-        roll_lp = wm.rollout_autoregressive(x_lp, dt_s=0.25, prefix_steps=0, mask_scale_inputs=True)
+        x_lp, _y_lp, _sm_lp, vm_lp, _l_lp, _tw_lp, _ty_lp, _to_lp, g0_lp = _collate_padded_batch(
+            probe_tensors, max_steps=160, device=dev
+        )
+        x_base_pm = x_lp.clone()
+        x_base_pm[..., 3] = 0.0    # unconstrained pump flow ceiling in pure Pressure Mode
+        x_base_pm[..., 6] = 1.0    # valve open
+        x_base_pm[..., 7] = 1.0    # pressure mode
+        x_base_pm[..., 8] = 0.0    # not flow mode
+
+        x_25 = x_base_pm.clone()
+        x_25[..., 1] = 0.25        # 2.5 bar target pressure
+        roll_lp = wm.rollout_autoregressive(
+            x_25, dt_s=0.25, prefix_steps=0, mask_scale_inputs=True, puck_log_g0=g0_lp
+        )
         p_lp = roll_lp.pressure_bar.mean(dim=0)  # (B, T)
         active_lp = vm_lp > 0.5
         if bool(active_lp.any().item()):
@@ -375,19 +391,42 @@ def audit_world_model(
             low_cmd_peak = float(peaks_lp.mean().item())
             low_cmd_mean = float(p_lp[active_lp].mean().item())
 
+        # Fixed-puck counterfactual Darcy flow monotonicity sweep at 3 / 6 / 9 bar.
+        t_sw = x_base_pm.shape[1]
+        steady_sw = (vm_lp > 0.5) & (torch.arange(t_sw, device=dev).unsqueeze(0) >= min(24, max(0, t_sw - 4)))
+        if bool(steady_sw.any().item()):
+            sweep_flows: list[float] = []
+            for p_bar in (3.0, 6.0, 9.0):
+                x_sw = x_base_pm.clone()
+                x_sw[..., 1] = float(p_bar) / 10.0
+                roll_sw = wm.rollout_autoregressive(
+                    x_sw, dt_s=0.25, prefix_steps=0, mask_scale_inputs=True, puck_log_g0=g0_lp
+                )
+                qb_sw = roll_sw.beverage_flow_g_s.mean(dim=0)
+                sweep_flows.append(float(qb_sw[steady_sw].mean().item()))
+            cf_flow_3bar, cf_flow_6bar, cf_flow_9bar = sweep_flows
+
     # Measure CPU NAS rollout latency (median of 3 warm runs across all K members on CPU).
     wm_cpu = copy.deepcopy(wm).to(torch.device("cpu")).eval()
-    x1, *_ = _collate_padded_batch([tensors[0]], max_steps=140, device=torch.device("cpu"))
-    _ = wm_cpu.rollout_autoregressive(x1, dt_s=0.25, prefix_steps=min(prefix_steps, x1.shape[1]), mask_scale_inputs=True)
+    x1, _y1, _sm1, _vm1, _l1, _tw1, _ty1, _to1, g0_1 = _collate_padded_batch(
+        [tensors[0]], max_steps=140, device=torch.device("cpu")
+    )
+    _ = wm_cpu.rollout_autoregressive(
+        x1, dt_s=0.25, prefix_steps=min(prefix_steps, x1.shape[1]), mask_scale_inputs=True, puck_log_g0=g0_1
+    )
     cpu_times_ms: list[float] = []
     roll_cpu = None
     for _ in range(3):
         t_cpu0 = time.perf_counter()
-        roll_cpu = wm_cpu.rollout_autoregressive(x1, dt_s=0.25, prefix_steps=min(prefix_steps, x1.shape[1]), mask_scale_inputs=True)
+        roll_cpu = wm_cpu.rollout_autoregressive(
+            x1, dt_s=0.25, prefix_steps=min(prefix_steps, x1.shape[1]), mask_scale_inputs=True, puck_log_g0=g0_1
+        )
         cpu_times_ms.append((time.perf_counter() - t_cpu0) * 1000.0)
     assert roll_cpu is not None
     cpu_roll_ms = float(np.median(cpu_times_ms))
-    roll_dev_1 = wm.rollout_autoregressive(x1.to(dev), dt_s=0.25, prefix_steps=min(prefix_steps, x1.shape[1]), mask_scale_inputs=True)
+    roll_dev_1 = wm.rollout_autoregressive(
+        x1.to(dev), dt_s=0.25, prefix_steps=min(prefix_steps, x1.shape[1]), mask_scale_inputs=True, puck_log_g0=g0_1.to(dev)
+    )
     parity_diff = float(torch.max(torch.abs(roll_cpu.pressure_bar - roll_dev_1.pressure_bar.cpu())).item())
     cpu_parity = CpuParityAudit(
         artifact_bytes=artifact_bytes,
@@ -403,6 +442,10 @@ def audit_world_model(
         counterfactual_dp_bar=cf_dp,
         cpu_parity=cpu_parity,
         regime_breakdown=regime_rows,
+        counterfactual_dq_bev_gs=cf_dq,
+        cf_flow_3bar_gs=cf_flow_3bar,
+        cf_flow_6bar_gs=cf_flow_6bar,
+        cf_flow_9bar_gs=cf_flow_9bar,
     )
     return WorldModelAuditReport(
         ensemble_size=wm.ensemble_size,
@@ -421,6 +464,9 @@ def audit_world_model(
         regime_breakdown=tuple(regime_rows),
         low_pressure_command_peak_bar=low_cmd_peak,
         low_pressure_command_mean_bar=low_cmd_mean,
+        cf_flow_3bar_gs=cf_flow_3bar,
+        cf_flow_6bar_gs=cf_flow_6bar,
+        cf_flow_9bar_gs=cf_flow_9bar,
         cpu_parity=cpu_parity,
         gates=gates,
     )
@@ -974,8 +1020,10 @@ def audit_neubay_policy(
                         inc_f[i] = feats_t[i]
                         inc_s[i] = sc_t[i]
                     else:
+                        # sc_t[i] and inc_s[i] are already temperature-calibrated (`score_raw / temperature`),
+                        # matching `PreferenceRewardArtifact.compare_probability`: P(new > inc) = sigmoid(delta).
                         delta = sc_t[i] - inc_s[i]
-                        prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, delta / max(reward_artifact.temperature, 0.25)))))
+                        prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, delta))))
                         new_wins = bool(bt_rng.random() < prob)
                         wf = feats_t[i] if new_wins else inc_f[i]
                         lf = inc_f[i] if new_wins else feats_t[i]

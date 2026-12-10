@@ -86,6 +86,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--hidden-dim", type=int, default=64)
     parser.add_argument("--emb-dim", type=int, default=32)
+    parser.add_argument("--interaction-hidden-dim", type=int, default=32)
+    parser.add_argument("--no-interaction-prior", action="store_true", help="Disable compact nonlinear interaction prior g_int(x) (legacy H3-v1).")
+    parser.add_argument(
+        "--nuisance-mode",
+        type=str,
+        default="permeability",
+        choices=("none", "permeability", "full_hydraulic"),
+        help="Training-only grind-nuisance head dropped at export (default: permeability).",
+    )
+    parser.add_argument("--no-hist-grind-weight", action="store_true", help="Disable learned down-weighting of grind-changed history pairs during training.")
     parser.add_argument("--dropout", type=float, default=0.15)
     parser.add_argument("--max-history-pairs", type=int, default=10)
     parser.add_argument("--epochs", type=int, default=60)
@@ -133,6 +143,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         weight_decay=args.weight_decay,
         cv_folds=args.cv_folds,
         user_cap_pairs=args.user_cap_pairs,
+        use_interaction_prior=not args.no_interaction_prior,
+        interaction_hidden_dim=args.interaction_hidden_dim,
+        nuisance_mode=args.nuisance_mode,
+        use_hist_grind_weight=not args.no_hist_grind_weight,
         device=args.device,
         seed=args.seed,
     )

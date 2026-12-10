@@ -82,6 +82,7 @@ def _extract_rating(payload: Mapping[str, Any]) -> float | None:
 
 PACKED_PREF_CACHE_FORMAT = "espresso_rl_rated_preference_cache_v1"
 PACKED_PREF_CACHE_SCHEMA_VERSION = 1
+PACKED_PREF_CACHE_SUPPORTED_SCHEMA_VERSIONS = (1, 2)
 
 _LABEL_STR_TO_INT = {
     "new_better": 1,
@@ -359,30 +360,42 @@ def build_packed_preference_cache(
     pair_trust = np.asarray([p.trust_weight for p in ordered_pairs], dtype=np.float64)
     pair_user_idx = np.asarray([user_map[p.user_id] for p in ordered_pairs], dtype=np.int32)
     pair_bean_idx = np.asarray([bean_map[p.bean_session_key] for p in ordered_pairs], dtype=np.int32)
-
-    np.savez(
-        cache_path,
-        features=features,
-        shot_ts=shot_ts,
-        shot_trust=shot_trust,
-        shot_user_idx=shot_user_idx,
-        shot_bean_idx=shot_bean_idx,
-        pair_new_idx=pair_new_idx,
-        pair_anc_idx=pair_anc_idx,
-        pair_label=pair_label,
-        pair_z=pair_z,
-        pair_ts=pair_ts,
-        pair_trust=pair_trust,
-        pair_user_idx=pair_user_idx,
-        pair_bean_idx=pair_bean_idx,
+    has_grind_meta = any(
+        p.grind_observed or p.grind_changed or abs(p.delta_u_grind) > 0.0 or abs(p.delta_dose_g) > 0.0
+        for p in ordered_pairs
     )
+    schema_ver = 2 if has_grind_meta else PACKED_PREF_CACHE_SCHEMA_VERSION
+    npz_payload: dict[str, np.ndarray] = {
+        "features": features,
+        "shot_ts": shot_ts,
+        "shot_trust": shot_trust,
+        "shot_user_idx": shot_user_idx,
+        "shot_bean_idx": shot_bean_idx,
+        "pair_new_idx": pair_new_idx,
+        "pair_anc_idx": pair_anc_idx,
+        "pair_label": pair_label,
+        "pair_z": pair_z,
+        "pair_ts": pair_ts,
+        "pair_trust": pair_trust,
+        "pair_user_idx": pair_user_idx,
+        "pair_bean_idx": pair_bean_idx,
+    }
+    if has_grind_meta:
+        npz_payload["pair_grind_obs"] = np.asarray([1 if p.grind_observed else 0 for p in ordered_pairs], dtype=np.uint8)
+        npz_payload["pair_grind_changed"] = np.asarray(
+            [1 if p.grind_changed else 0 for p in ordered_pairs], dtype=np.uint8
+        )
+        npz_payload["pair_delta_u_grind"] = np.asarray([p.delta_u_grind for p in ordered_pairs], dtype=np.float32)
+        npz_payload["pair_delta_dose_g"] = np.asarray([p.delta_dose_g for p in ordered_pairs], dtype=np.float32)
+
+    np.savez(cache_path, **npz_payload)
 
     sha = _sha256_file(cache_path)
     npz_bytes = int(cache_path.stat().st_size)
     decisive_count = int(np.sum(pair_label != 0))
     manifest: dict[str, Any] = {
         "format": PACKED_PREF_CACHE_FORMAT,
-        "schema_version": PACKED_PREF_CACHE_SCHEMA_VERSION,
+        "schema_version": schema_ver,
         "feature_dim": REWARD_FEATURE_DIM,
         "npz_filename": cache_path.name,
         "npz_bytes": npz_bytes,
@@ -433,7 +446,8 @@ class PackedPreferenceRewardSource:
             raise ValueError("packed preference manifest must be a JSON object")
         if manifest.get("format") != PACKED_PREF_CACHE_FORMAT:
             raise ValueError(f"unsupported packed preference cache format: {manifest.get('format')!r}")
-        if int(manifest.get("schema_version", -1)) != PACKED_PREF_CACHE_SCHEMA_VERSION:
+        schema_version = int(manifest.get("schema_version", -1))
+        if schema_version not in PACKED_PREF_CACHE_SUPPORTED_SCHEMA_VERSIONS:
             raise ValueError("packed preference cache schema_version mismatch")
         if int(manifest.get("feature_dim", -1)) != REWARD_FEATURE_DIM:
             raise ValueError("packed preference cache feature_dim mismatch")
@@ -476,6 +490,16 @@ class PackedPreferenceRewardSource:
             pair_trust = np.asarray(data["pair_trust"], dtype=np.float64)
             pair_user_idx = np.asarray(data["pair_user_idx"], dtype=np.int32)
             pair_bean_idx = np.asarray(data["pair_bean_idx"], dtype=np.int32)
+            if "pair_grind_obs" in data.files:
+                pair_grind_obs = np.asarray(data["pair_grind_obs"], dtype=np.uint8)
+                pair_grind_changed = np.asarray(data["pair_grind_changed"], dtype=np.uint8)
+                pair_delta_u_grind = np.asarray(data["pair_delta_u_grind"], dtype=np.float32)
+                pair_delta_dose_g = np.asarray(data["pair_delta_dose_g"], dtype=np.float32)
+            else:
+                pair_grind_obs = np.zeros(n_p, dtype=np.uint8)
+                pair_grind_changed = np.zeros(n_p, dtype=np.uint8)
+                pair_delta_u_grind = np.zeros(n_p, dtype=np.float32)
+                pair_delta_dose_g = np.zeros(n_p, dtype=np.float32)
 
         if features.shape != (n_s, REWARD_FEATURE_DIM) or not np.all(np.isfinite(features)):
             raise ValueError("packed preference cache features shape/finiteness invalid")
@@ -483,6 +507,15 @@ class PackedPreferenceRewardSource:
             raise ValueError("packed preference cache pair_new_idx out of bounds")
         if len(pair_anc_idx) != n_p or np.any(pair_anc_idx < 0) or np.any(pair_anc_idx >= n_s):
             raise ValueError("packed preference cache pair_anc_idx out of bounds")
+        if (
+            len(pair_grind_obs) != n_p
+            or len(pair_grind_changed) != n_p
+            or len(pair_delta_u_grind) != n_p
+            or len(pair_delta_dose_g) != n_p
+        ):
+            raise ValueError("packed preference cache grind metadata length mismatch")
+        pair_delta_u_grind = np.where(np.isfinite(pair_delta_u_grind), pair_delta_u_grind, 0.0)
+        pair_delta_dose_g = np.where(np.isfinite(pair_delta_dose_g), pair_delta_dose_g, 0.0)
 
         self._shots = [
             RatedPreferenceShot(
@@ -507,6 +540,10 @@ class PackedPreferenceRewardSource:
                 z_margin=float(pair_z[i]),
                 timestamp=int(pair_ts[i]),
                 trust_weight=float(pair_trust[i]),
+                grind_observed=bool(pair_grind_obs[i]),
+                grind_changed=bool(pair_grind_changed[i]),
+                delta_u_grind=float(pair_delta_u_grind[i]),
+                delta_dose_g=float(pair_delta_dose_g[i]),
             )
             for i in range(n_p)
         ]

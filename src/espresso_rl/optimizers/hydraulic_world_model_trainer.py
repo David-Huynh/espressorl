@@ -11,6 +11,8 @@ from torch import nn
 import torch.nn.functional as F
 
 from espresso_rl.domain.hydraulic_world_model import (
+    WORLD_MODEL_PUCK_LOG_G0_DEFAULT,
+    WORLD_MODEL_PUCK_LOG_G0_RANGE,
     WORLD_MODEL_STEP_INPUT_DIM,
     EpisodeTensors,
     HydraulicTrainingEpisode,
@@ -63,6 +65,8 @@ class HydraulicWorldModelConfig:
     scheduled_sampling_prob: float = 0.75
     max_episode_steps: int = 240
     dual_limit_physics: bool = True
+    causal_puck_permeability: bool = True
+    puck_hidden_dim: int = 16
     low_pressure_loss_boost: float = 3.0
     device: str = "cpu"
     seed: int = 17
@@ -105,6 +109,8 @@ class HydraulicWorldModelConfig:
             raise ValueError("scheduled_sampling_prob must be in [0, 1]")
         if self.max_episode_steps < 16:
             raise ValueError("max_episode_steps must be >= 16")
+        if self.puck_hidden_dim < 4 or self.puck_hidden_dim > 128:
+            raise ValueError("puck_hidden_dim must be in [4, 128]")
         if not math.isfinite(self.low_pressure_loss_boost) or self.low_pressure_loss_boost < 1.0 or self.low_pressure_loss_boost > 20.0:
             raise ValueError("low_pressure_loss_boost must be in [1.0, 20.0]")
         dev = (self.device or "").strip().lower()
@@ -151,6 +157,8 @@ class HydraulicWorldModelConfig:
             "scheduled_sampling_prob": self.scheduled_sampling_prob,
             "max_episode_steps": self.max_episode_steps,
             "dual_limit_physics": self.dual_limit_physics,
+            "causal_puck_permeability": self.causal_puck_permeability,
+            "puck_hidden_dim": self.puck_hidden_dim,
             "low_pressure_loss_boost": self.low_pressure_loss_boost,
             "device": self.device,
             "seed": self.seed,
@@ -186,6 +194,8 @@ class HydraulicWorldModelConfig:
             scheduled_sampling_prob=float(data.get("scheduled_sampling_prob", 0.75)),
             max_episode_steps=int(data.get("max_episode_steps", 240)),
             dual_limit_physics=bool(data.get("dual_limit_physics", False)),
+            causal_puck_permeability=bool(data.get("causal_puck_permeability", False)),
+            puck_hidden_dim=int(data.get("puck_hidden_dim", 16)),
             low_pressure_loss_boost=float(data.get("low_pressure_loss_boost", 1.0)),
             device=str(data.get("device", "cpu")),
             seed=int(data.get("seed", 17)),
@@ -294,21 +304,27 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
         num_layers: int = 1,
         *,
         dual_limit_physics: bool = True,
+        causal_puck_permeability: bool = True,
+        puck_hidden_dim: int = 16,
     ) -> None:
         super().__init__()
         if ensemble_size < 1:
             raise ValueError("ensemble_size must be >= 1")
         if num_layers not in {1, 2}:
             raise ValueError("num_layers must be 1 or 2")
+        if puck_hidden_dim < 4 or puck_hidden_dim > 128:
+            raise ValueError("puck_hidden_dim must be in [4, 128]")
         self.ensemble_size = ensemble_size
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
         self.dual_limit_physics = bool(dual_limit_physics)
+        self.causal_puck_permeability = bool(causal_puck_permeability)
+        self.puck_hidden_dim = int(puck_hidden_dim)
         self.head_out_dim = 10 if self.dual_limit_physics else 9
 
         k = ensemble_size
         h = hidden_dim
-        f_in = WORLD_MODEL_STEP_INPUT_DIM
+        f_in = WORLD_MODEL_STEP_INPUT_DIM + (1 if self.causal_puck_permeability else 0)
 
         in_scale = 1.0 / math.sqrt(float(f_in))
         self.in_weight = nn.Parameter(torch.empty(k, f_in, h).uniform_(-in_scale, in_scale))
@@ -333,12 +349,28 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
         self.head_weight = nn.Parameter(torch.empty(k, h, self.head_out_dim).uniform_(-head_scale, head_scale))
         head_bias = torch.zeros(k, self.head_out_dim)
         head_bias[:, 1] = -1.5   # initial setpoint relaxation gain ~0.18 when control mode active
-        head_bias[:, 2] = -0.5   # initial Darcy pump conductance
-        head_bias[:, 3] = -1.0   # initial Darcy beverage conductance
+        head_bias[:, 2] = -0.5   # initial Darcy pump conductance (legacy path)
+        head_bias[:, 3] = -1.0   # initial Darcy beverage conductance (legacy path)
         head_bias[:, 4:7] = -0.5  # moderate initial aleatoric log-std (~0.6 physical units)
         if self.dual_limit_physics:
             head_bias[:, 9] = 0.0  # sigmoid(0 - 1.5) ~ 0.18 initial saturated mass-continuity pass-through
         self.head_bias = nn.Parameter(head_bias)
+
+        # Causal G_0-pinned puck-permeability sub-network: takes ONLY [log_G0, wp/60, dose_norm, temp_norm]
+        # with ZERO pressure/flow command or mode inputs, structurally enforcing dQ_bev/dP > 0 on fixed pucks.
+        if self.causal_puck_permeability:
+            p_h = self.puck_hidden_dim
+            p1_scale = 1.0 / math.sqrt(4.0)
+            p2_scale = 1.0 / math.sqrt(float(p_h))
+            self.puck_w1_weight = nn.Parameter(torch.empty(k, 4, p_h).uniform_(-p1_scale, p1_scale))
+            self.puck_b1 = nn.Parameter(torch.zeros(k, p_h))
+            self.puck_w2_weight = nn.Parameter(torch.empty(k, p_h, 4).uniform_(-p2_scale, p2_scale))
+            puck_b2 = torch.zeros(k, 4)
+            puck_b2[:, 0] = 0.0  # wet_bev_logit
+            puck_b2[:, 1] = 0.0  # erode_bev_raw -> exp(0) = 1.0x
+            puck_b2[:, 2] = 1.0  # wet_pump_logit
+            puck_b2[:, 3] = 0.0  # erode_pump_raw -> exp(0) = 1.0x
+            self.puck_b2 = nn.Parameter(puck_b2)
 
         # Persistent post-hoc validation calibration multipliers for 1-step & rollout 95% intervals.
         self.register_buffer("cal_1step_p_scale", torch.ones(1, dtype=torch.float32), persistent=True)
@@ -383,6 +415,8 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
             hidden_dim=self.hidden_dim,
             num_layers=self.num_layers,
             dual_limit_physics=self.dual_limit_physics,
+            causal_puck_permeability=self.causal_puck_permeability,
+            puck_hidden_dim=self.puck_hidden_dim,
         ).to(device=device, dtype=dtype)
 
         src_params = dict(self.named_parameters())
@@ -437,27 +471,26 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
                 if hidden is None
                 else hidden[layer_idx]
             )
-            b_hh_exp = b_hh.unsqueeze(1).expand(k, b, 3 * h)
+            b_hh_r, b_hh_z, b_hh_n = b_hh.unsqueeze(1).chunk(3, dim=-1)
             if t_len == 1:
                 gi_r, gi_z, gi_n = gi[:, :, 0, :].chunk(3, dim=-1)
-                gh = torch.baddbmm(b_hh_exp, h_t, w_hh)
-                gh_r, gh_z, gh_n = gh.chunk(3, dim=-1)
-                r = torch.sigmoid(gi_r + gh_r)
-                z = torch.sigmoid(gi_z + gh_z)
-                n = torch.tanh(gi_n + r * gh_n)
+                gh_r, gh_z, gh_n = torch.bmm(h_t, w_hh).chunk(3, dim=-1)
+                r = torch.sigmoid(gi_r + gh_r + b_hh_r)
+                z = torch.sigmoid(gi_z + gh_z + b_hh_z)
+                n = torch.tanh(gi_n + r * (gh_n + b_hh_n))
                 h_t = (1.0 - z) * n + z * h_t
                 cur = h_t.unsqueeze(2)
             else:
-                # Contiguous (T, K, B, 3H) layout avoids 3*T strided gathers during backward pass.
-                gi_t = gi.permute(2, 0, 1, 3).contiguous()
-                gi_r_all, gi_z_all, gi_n_all = gi_t.chunk(3, dim=-1)
+                # Unbind along time once before the loop so backward uses a single stack instead of
+                # 3*T SelectBackward0 zero-buffer allocations (11x faster backward on GPU).
+                gi_steps = gi.permute(2, 0, 1, 3).contiguous().unbind(0)
                 outs_list: list[torch.Tensor] = []
-                for t in range(t_len):
-                    gh = torch.baddbmm(b_hh_exp, h_t, w_hh)
-                    gh_r, gh_z, gh_n = gh.chunk(3, dim=-1)
-                    r = torch.sigmoid(gi_r_all[t] + gh_r)
-                    z = torch.sigmoid(gi_z_all[t] + gh_z)
-                    n = torch.tanh(gi_n_all[t] + r * gh_n)
+                for gi_step in gi_steps:
+                    gi_r, gi_z, gi_n = gi_step.chunk(3, dim=-1)
+                    gh_r, gh_z, gh_n = torch.bmm(h_t, w_hh).chunk(3, dim=-1)
+                    r = torch.sigmoid(gi_r + gh_r + b_hh_r)
+                    z = torch.sigmoid(gi_z + gh_z + b_hh_z)
+                    n = torch.tanh(gi_n + r * (gh_n + b_hh_n))
                     h_t = (1.0 - z) * n + z * h_t
                     outs_list.append(h_t)
                 cur = torch.stack(outs_list, dim=2)
@@ -465,12 +498,72 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
 
         return cur, next_hiddens
 
+    def _resolve_puck_log_g0(
+        self,
+        puck_log_g0: torch.Tensor | float | None,
+        *,
+        k: int,
+        b: int,
+        t_len: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Broadcast and clamp per-episode static puck `log(G_0)` to shape `(K, B, T)`."""
+        lo_g, hi_g = WORLD_MODEL_PUCK_LOG_G0_RANGE
+        if puck_log_g0 is None:
+            return torch.full((k, b, t_len), float(WORLD_MODEL_PUCK_LOG_G0_DEFAULT), device=device, dtype=dtype)
+        if not isinstance(puck_log_g0, torch.Tensor):
+            val = float(puck_log_g0)
+            if not math.isfinite(val):
+                raise ValueError("puck_log_g0 must be finite")
+            return torch.full((k, b, t_len), float(max(lo_g, min(hi_g, val))), device=device, dtype=dtype)
+        g0 = puck_log_g0.to(device=device, dtype=dtype)
+        if not bool(torch.isfinite(g0).all().item()):
+            raise ValueError("puck_log_g0 must be finite")
+        g0 = torch.clamp(g0, float(lo_g), float(hi_g))
+        if g0.ndim == 0:
+            return g0.view(1, 1, 1).expand(k, b, t_len)
+        if g0.ndim == 1:
+            if g0.shape[0] != b:
+                raise ValueError(f"expected puck_log_g0 shape ({b},), got {tuple(g0.shape)}")
+            return g0.view(1, b, 1).expand(k, b, t_len)
+        if g0.ndim == 2:
+            if g0.shape == (b, 1):
+                return g0.view(1, b, 1).expand(k, b, t_len)
+            if g0.shape == (k, b):
+                return g0.unsqueeze(-1).expand(k, b, t_len)
+            raise ValueError(f"unsupported 2D puck_log_g0 shape {tuple(g0.shape)}")
+        if g0.ndim == 3 and g0.shape[0] == k and g0.shape[1] == b and g0.shape[2] in {1, t_len}:
+            return g0.expand(k, b, t_len)
+        raise ValueError(f"unsupported puck_log_g0 shape {tuple(g0.shape)}")
+
+    def _eval_puck_conductance(
+        self,
+        log_g0: torch.Tensor,
+        wp_norm: torch.Tensor,
+        dose_norm: torch.Tensor,
+        temp_norm: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Causal puck-permeability sub-network `(log_G0, wp/60, dose, temp) -> (g_pump, g_bev)`."""
+        u_puck = torch.stack((log_g0, torch.clamp(wp_norm, 0.0, 8.5), dose_norm, temp_norm), dim=-1)
+        k, b, t_len, _ = u_puck.shape
+        h1 = F.silu(
+            torch.bmm(u_puck.reshape(k, b * t_len, 4), self.puck_w1_weight)
+            + self.puck_b1.unsqueeze(1)
+        )
+        p_raw = (torch.bmm(h1, self.puck_w2_weight) + self.puck_b2.unsqueeze(1)).view(k, b, t_len, 4)
+        base_g = torch.exp(log_g0)
+        g_bev = base_g * torch.sigmoid(p_raw[..., 0]) * torch.exp(0.65 * torch.tanh(p_raw[..., 1]))
+        g_pump = base_g * torch.sigmoid(p_raw[..., 2]) * torch.exp(0.65 * torch.tanh(p_raw[..., 3]))
+        return g_pump, g_bev
+
     def _decode_physics(
         self,
         x: torch.Tensor,
         raw: torch.Tensor,
         *,
         dt_s: float,
+        log_g0: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         prev_pressure = x[..., 0] * 10.0
         pressure_target_next = x[..., 1] * 10.0
@@ -488,7 +581,12 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
         #    - Flow-mode relaxes pump flow causally toward Q_target; pressure evolves smoothly via GRU puck dynamics.
         alpha_ctrl = torch.sigmoid(raw[..., 1])
         headspace_gate = torch.exp(-water_pumped_ml * 0.05)
-        g_pump = F.softplus(raw[..., 2])
+        if self.causal_puck_permeability:
+            assert log_g0 is not None
+            g_pump, g_bev = self._eval_puck_conductance(log_g0, x[..., 4], x[..., 13], x[..., 5])
+        else:
+            g_pump = F.softplus(raw[..., 2])
+            g_bev = F.softplus(raw[..., 3])
         q_fill = F.softplus(raw[..., 7]) * headspace_gate
         q_flow_ctrl = torch.clamp(
             prev_pump_flow + alpha_ctrl * (pump_flow_target_next - prev_pump_flow) + raw[..., 8] * 1.5,
@@ -534,9 +632,10 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
                 0.0,
                 15.0,
             )
+        else:
+            q_darcy_pump = torch.clamp(q_darcy_pump, 0.0, 15.0)
         pred_pump_flow = ((1.0 - mode_flow_next) * q_darcy_pump + mode_flow_next * q_flow_ctrl) * valve_next
 
-        g_bev = F.softplus(raw[..., 3])
         if self.dual_limit_physics:
             # Mode-separated mass-continuity beverage flow:
             # - Pressure Mode: purely monotonic Darcy `g_bev * p_drive` (guarantees dQ_bev/dP > 0 and
@@ -551,6 +650,8 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
             ) * valve_next
         else:
             pred_bev_flow = g_bev * p_drive * valve_next
+        if self.causal_puck_permeability:
+            pred_bev_flow = torch.clamp(pred_bev_flow, 0.0, 15.0)
 
         std_pressure = torch.exp(torch.clamp(raw[..., 4], _LOG_STD_MIN, _LOG_STD_MAX))
         std_pump_flow = torch.exp(torch.clamp(raw[..., 5], _LOG_STD_MIN, _LOG_STD_MAX))
@@ -576,6 +677,7 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
         *,
         dt_s: float = 0.25,
         hidden: list[torch.Tensor] | None = None,
+        puck_log_g0: torch.Tensor | float | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -591,6 +693,8 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
 
         Args:
             inputs: shape `(B, T, 14)` (broadcast across K) or `(K, B, T, 14)` (per-member states).
+            puck_log_g0: optional per-episode static `log(G_0)` (shape `(B,)`, `(K, B)`, or scalar)
+                used when `causal_puck_permeability=True`.
         Returns:
             `(pred_p, pred_qp, pred_qb, integ_w, fused_w, std_p, std_qp, std_qb, next_hidden)`
             each tensor with shape `(K, B, T)`.
@@ -600,15 +704,28 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
         if inputs.ndim == 3:
             b, t_len, f_in = inputs.shape
             x = inputs.unsqueeze(0).expand(k, b, t_len, f_in)
-            x_flat = x.reshape(k, b * t_len, f_in)
         elif inputs.ndim == 4:
             if inputs.shape[0] != k:
                 raise ValueError(f"expected leading ensemble dim {k}, got {inputs.shape[0]}")
             _, b, t_len, f_in = inputs.shape
             x = inputs
-            x_flat = x.reshape(k, b * t_len, f_in)
         else:
             raise ValueError(f"inputs must be 3D or 4D, got shape {tuple(inputs.shape)}")
+
+        if self.causal_puck_permeability:
+            log_g0: torch.Tensor | None = self._resolve_puck_log_g0(
+                puck_log_g0,
+                k=k,
+                b=b,
+                t_len=t_len,
+                device=x.device,
+                dtype=x.dtype,
+            )
+            x_gru = torch.cat((x, log_g0.unsqueeze(-1)), dim=-1)
+            x_flat = x_gru.reshape(k, b * t_len, f_in + 1)
+        else:
+            log_g0 = None
+            x_flat = x.reshape(k, b * t_len, f_in)
 
         proj = torch.bmm(x_flat, self.in_weight).view(k, b, t_len, h) + self.in_bias.view(k, 1, 1, h)
         mean = proj.mean(dim=-1, keepdim=True)
@@ -633,7 +750,7 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
             std_pressure,
             std_pump_flow,
             std_bev_flow,
-        ) = self._decode_physics(x, raw, dt_s=dt_s)
+        ) = self._decode_physics(x, raw, dt_s=dt_s, log_g0=log_g0)
         return (
             pred_pressure,
             pred_pump_flow,
@@ -652,6 +769,7 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
         *,
         dt_s: float = 0.25,
         prefix_steps: int = 8,
+        puck_log_g0: torch.Tensor | float | None = None,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -677,6 +795,7 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
                 dt_s=dt_s,
                 prefix_steps=prefix_steps,
                 mask_scale_inputs=False,
+                puck_log_g0=puck_log_g0,
             )
             k = self.ensemble_size
             b, t_len, f_in = inputs.shape
@@ -695,7 +814,7 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
                 x_pf[:, :, eff_prefix:, 10] = 0.0
                 x_pf[:, :, eff_prefix:, 11] = 0.0
 
-        return self.forward(x_pf, dt_s=dt_s)
+        return self.forward(x_pf, dt_s=dt_s, puck_log_g0=puck_log_g0)
 
     @torch.no_grad()
     def rollout_autoregressive(
@@ -705,13 +824,15 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
         dt_s: float = 0.25,
         prefix_steps: int = 12,
         mask_scale_inputs: bool = True,
+        puck_log_g0: torch.Tensor | float | None = None,
     ) -> EnsembleRolloutResult:
         """Full-shot closed-loop autoregressive rollout across all K ensemble members.
 
         For `t < prefix_steps`, feeds observed prefix `(P, Q_pump, water_pumped)` so each member's
-        GRU hidden state infers the puck's latent hydraulic resistance.
+        GRU hidden state infers the puck's latent hydraulic state.
         For `t >= prefix_steps`, feeds each member's own predicted `(P, Q_pump, water_pumped)` back
-        in while keeping the episode's control setpoints `(P_target, Q_target, valve, mode, temp, dose)`.
+        in while keeping the episode's control setpoints `(P_target, Q_target, valve, mode, temp, dose)`
+        and fixed static puck permeability `puck_log_g0`.
         """
         if inputs.ndim != 3:
             raise ValueError("rollout_autoregressive expects inputs of shape (B, T, 14)")
@@ -732,6 +853,7 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
             x_pfx,
             dt_s=dt_s,
             hidden=None,
+            puck_log_g0=puck_log_g0,
         )
         if run_pfx >= t_len:
             return EnsembleRolloutResult(
@@ -753,10 +875,52 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
         x_static_tail[..., 10] = 0.0
         x_static_tail[..., 11] = 0.0
 
+        x_static_k = x_static_tail.unsqueeze(0).expand(k, b, t_tail, f_in)
+        if self.causal_puck_permeability:
+            log_g0_kb = self._resolve_puck_log_g0(
+                puck_log_g0,
+                k=k,
+                b=b,
+                t_len=1,
+                device=inputs.device,
+                dtype=inputs.dtype,
+            ).squeeze(-1)  # (K, B)
+            log_g0_tail = log_g0_kb.unsqueeze(2).expand(k, b, t_tail)
+            x_static_k = torch.cat((x_static_k, log_g0_tail.unsqueeze(-1)), dim=-1)
+            f_gru = f_in + 1
+            p_h = self.puck_hidden_dim
+            dose_tail = inputs[:, run_pfx:, 13].unsqueeze(0).expand(k, b, t_tail)
+            temp_tail = inputs[:, run_pfx:, 5].unsqueeze(0).expand(k, b, t_tail)
+            u_puck_static = torch.stack(
+                (log_g0_tail, torch.zeros_like(log_g0_tail), dose_tail, temp_tail),
+                dim=-1,
+            )
+            puck_static_h = (
+                torch.baddbmm(
+                    self.puck_b1.view(k, 1, p_h).expand(k, b * t_tail, p_h),
+                    u_puck_static.reshape(k, b * t_tail, 4),
+                    self.puck_w1_weight,
+                )
+                .view(k, b, t_tail, p_h)
+                .permute(2, 0, 1, 3)
+                .contiguous()
+            )  # (T_tail, K, B, p_h)
+            puck_w1_wp = self.puck_w1_weight[:, 1:2, :].contiguous()  # (K, 1, p_h)
+            puck_w2 = self.puck_w2_weight                              # (K, p_h, 4)
+            puck_b2_exp = self.puck_b2.unsqueeze(1).expand(k, b, 4)
+            base_g_kb = torch.exp(log_g0_kb)                           # (K, B)
+        else:
+            f_gru = f_in
+            puck_static_h = None
+            puck_w1_wp = None
+            puck_w2 = None
+            puck_b2_exp = None
+            base_g_kb = None
+
         static_proj = (
             torch.baddbmm(
                 self.in_bias.view(k, 1, h).expand(k, b * t_tail, h),
-                x_static_tail.unsqueeze(0).expand(k, b, t_tail, f_in).reshape(k, b * t_tail, f_in),
+                x_static_k.reshape(k, b * t_tail, f_gru),
                 self.in_weight,
             )
             .view(k, b, t_tail, h)
@@ -800,7 +964,8 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
 
         for i in range(t_tail):
             wp_clamped = torch.clamp(cur_wp, 0.0, 510.0)
-            dyn_in = torch.stack((cur_p * inv_10, cur_qp * inv_6, wp_clamped * inv_60), dim=-1)
+            wp_norm_t = wp_clamped * inv_60
+            dyn_in = torch.stack((cur_p * inv_10, cur_qp * inv_6, wp_norm_t), dim=-1)
             proj_t = torch.baddbmm(static_proj[i], dyn_in, w_dyn)
             mean_t = proj_t.mean(dim=-1, keepdim=True)
             var_t = proj_t.var(dim=-1, unbiased=False, keepdim=True)
@@ -825,7 +990,15 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
             ptgt_t = p_tgt_tail[i]
             alpha_ctrl = torch.sigmoid(raw_t[..., 1])
             hs_gate = torch.exp(-wp_clamped * 0.05)
-            g_pump = F.softplus(raw_t[..., 2])
+            if self.causal_puck_permeability:
+                assert puck_static_h is not None and puck_w1_wp is not None and puck_w2 is not None and puck_b2_exp is not None and base_g_kb is not None
+                p_h1 = F.silu(puck_static_h[i] + wp_norm_t.unsqueeze(-1) * puck_w1_wp)
+                p_raw = torch.baddbmm(puck_b2_exp, p_h1, puck_w2)
+                g_bev = base_g_kb * torch.sigmoid(p_raw[..., 0]) * torch.exp(0.65 * torch.tanh(p_raw[..., 1]))
+                g_pump = base_g_kb * torch.sigmoid(p_raw[..., 2]) * torch.exp(0.65 * torch.tanh(p_raw[..., 3]))
+            else:
+                g_pump = F.softplus(raw_t[..., 2])
+                g_bev = F.softplus(raw_t[..., 3])
             q_fill = F.softplus(raw_t[..., 7]) * hs_gate
             q_flow_ctrl = torch.clamp(
                 cur_qp + alpha_ctrl * (q_tgt_tail[i] - cur_qp) + raw_t[..., 8] * 1.5,
@@ -861,14 +1034,18 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
                     0.0,
                     15.0,
                 )
+            else:
+                q_darcy_pump = torch.clamp(q_darcy_pump, 0.0, 15.0)
             qp_t = ((1.0 - mf_t) * q_darcy_pump + mf_t * q_flow_ctrl) * v_t
             if self.dual_limit_physics:
                 sat_gate = 1.0 - hs_gate
                 non_p_mode = 1.0 - mp_t
                 c_pass = torch.sigmoid(raw_t[..., 9] - 1.5)
-                qb_t = (F.softplus(raw_t[..., 3]) * p_drive + non_p_mode * (c_pass * sat_gate * qp_t)) * v_t
+                qb_t = (g_bev * p_drive + non_p_mode * (c_pass * sat_gate * qp_t)) * v_t
             else:
-                qb_t = F.softplus(raw_t[..., 3]) * p_drive * v_t
+                qb_t = g_bev * p_drive * v_t
+            if self.causal_puck_permeability:
+                qb_t = torch.clamp(qb_t, 0.0, 15.0)
             cum_w = cum_w + qb_t * dt_f
 
             tail_p.append(p_t)
@@ -900,12 +1077,22 @@ def _collate_padded_batch(
     *,
     max_steps: int | None,
     device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
     """Collate variable-length EpisodeTensors into GPU-ready padded tensors.
 
     Returns:
       (inputs [B,T,14], targets [B,T,4], scale_mask [B,T], valid_mask [B,T],
-       lengths [B], trust_w [B], term_y [B], term_obs [B])
+       lengths [B], trust_w [B], term_y [B], term_obs [B], puck_log_g0 [B])
     """
     b = len(batch_tensors)
     raw_lens = [t.inputs.shape[0] for t in batch_tensors]
@@ -919,6 +1106,7 @@ def _collate_padded_batch(
     trust_w = np.zeros((b,), dtype=np.float32)
     term_y = np.zeros((b,), dtype=np.float32)
     term_obs = np.zeros((b,), dtype=np.float32)
+    puck_log_g0 = np.full((b,), float(WORLD_MODEL_PUCK_LOG_G0_DEFAULT), dtype=np.float32)
 
     for i, (t, length) in enumerate(zip(batch_tensors, eff_lens)):
         inputs[i, :length] = t.inputs[:length]
@@ -926,6 +1114,7 @@ def _collate_padded_batch(
         scale_mask[i, :length] = t.scale_target_mask[:length]
         valid_mask[i, :length] = 1.0
         trust_w[i] = float(t.trust_weight)
+        puck_log_g0[i] = float(t.puck_log_g0)
         # Only enforce terminal-yield constraint when the episode was not truncated.
         if t.terminal_yield_observed and t.terminal_yield_g is not None and length == t.inputs.shape[0]:
             term_y[i] = float(t.terminal_yield_g)
@@ -940,6 +1129,7 @@ def _collate_padded_batch(
         torch.from_numpy(trust_w).to(device),
         torch.from_numpy(term_y).to(device),
         torch.from_numpy(term_obs).to(device),
+        torch.from_numpy(puck_log_g0).to(device),
     )
 
 
@@ -1035,7 +1225,7 @@ class HydraulicWorldModelTrainer:
                     batch_list.append(virtual_tensors[ep_idx] if use_virt else fused_tensors[ep_idx])
                     use_virt_flags.append(1.0 if use_virt else 0.0)
 
-                x, y, s_mask, v_mask, lengths, trust_w, term_y, term_obs = _collate_padded_batch(
+                x, y, s_mask, v_mask, lengths, trust_w, term_y, term_obs, _puck_g0 = _collate_padded_batch(
                     batch_list, max_steps=cfg.max_episode_steps, device=device
                 )
                 use_virt_t = torch.tensor(use_virt_flags, dtype=torch.float32, device=device)
@@ -1089,7 +1279,7 @@ class HydraulicWorldModelTrainer:
     def _score_members_val_rollout(
         self,
         model: VectorizedHydraulicGRUEnsemble,
-        val_batches: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+        val_batches: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
         *,
         dt_s: float,
     ) -> np.ndarray:
@@ -1105,12 +1295,13 @@ class HydraulicWorldModelTrainer:
         w_sq_sum = torch.zeros(k, device=model.in_weight.device, dtype=torch.float64)
         scale_tot = 0.0
 
-        for x_v, y_v, s_mask, v_mask in val_batches:
+        for x_v, y_v, s_mask, v_mask, g0_v in val_batches:
             roll = model.rollout_autoregressive(
                 x_v,
                 dt_s=dt_s,
                 prefix_steps=prefix_steps,
                 mask_scale_inputs=True,
+                puck_log_g0=g0_v,
             )
             t_len = x_v.shape[1]
             p0 = min(prefix_steps, max(0, t_len - 1))
@@ -1155,6 +1346,8 @@ class HydraulicWorldModelTrainer:
             hidden_dim=cfg.hidden_dim,
             num_layers=cfg.num_layers,
             dual_limit_physics=cfg.dual_limit_physics,
+            causal_puck_permeability=cfg.causal_puck_permeability,
+            puck_hidden_dim=cfg.puck_hidden_dim,
         ).to(device)
         # Note: prior anchoring replaces standard zero-centered weight decay for weight matrices.
         optimizer = torch.optim.AdamW(
@@ -1191,7 +1384,7 @@ class HydraulicWorldModelTrainer:
 
         # Pre-collate up to 256 regime-stratified validation episodes once for fast per-epoch rollout
         # early stopping, pool pruning, and post-hoc 95% interval calibration.
-        val_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        val_batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
         need_val_scoring = bool(cfg.early_stopping_patience > 0 or k > target_k or val_episodes)
         if need_val_scoring:
             pool_eps = list(val_episodes) if val_episodes else list(train_episodes)
@@ -1230,12 +1423,12 @@ class HydraulicWorldModelTrainer:
             val_virt = [build_episode_tensors(ep, mask_scale_inputs=True) for ep in score_eps]
             val_bsz = max(1, min(cfg.batch_size, 64))
             for s_idx in range(0, len(val_virt), val_bsz):
-                xv, yv, smv, vmv, *_ = _collate_padded_batch(
+                xv, yv, smv, vmv, _lv, _twv, _tyv, _tov, g0v = _collate_padded_batch(
                     val_virt[s_idx : s_idx + val_bsz],
                     max_steps=cfg.max_episode_steps,
                     device=device,
                 )
-                val_batches.append((xv, yv, smv, vmv))
+                val_batches.append((xv, yv, smv, vmv, g0v))
 
         # Independent per-member Poisson(1) Bayesian bootstrap weights (N, K).
         if cfg.use_bootstrap and k > 1:
@@ -1291,7 +1484,7 @@ class HydraulicWorldModelTrainer:
                     batch_list.append(virtual_tensors[ep_idx] if use_virt else fused_tensors[ep_idx])
                     use_virt_flags.append(1.0 if use_virt else 0.0)
 
-                x, y, s_mask, v_mask, lengths, trust_w, term_y, term_obs = _collate_padded_batch(
+                x, y, s_mask, v_mask, lengths, trust_w, term_y, term_obs, puck_g0 = _collate_padded_batch(
                     batch_list, max_steps=cfg.max_episode_steps, device=device
                 )
                 use_virt_t = torch.tensor(use_virt_flags, dtype=torch.float32, device=device).unsqueeze(0)  # (1, B)
@@ -1317,11 +1510,13 @@ class HydraulicWorldModelTrainer:
                         hi = min(80, max(lo + 1, (2 * t_cur) // 3))
                         pfx = int(rng.integers(lo, hi + 1))
                     pred_p, pred_qp, pred_qb, integ_w, fused_w, std_p, std_qp, std_qb, _ = (
-                        model.forward_pushforward_rollout(x, dt_s=dt_s, prefix_steps=pfx)
+                        model.forward_pushforward_rollout(x, dt_s=dt_s, prefix_steps=pfx, puck_log_g0=puck_g0)
                     )
                     use_virt_t = torch.ones_like(use_virt_t)
                 else:
-                    pred_p, pred_qp, pred_qb, integ_w, fused_w, std_p, std_qp, std_qb, _ = model(x, dt_s=dt_s)
+                    pred_p, pred_qp, pred_qb, integ_w, fused_w, std_p, std_qp, std_qb, _ = model(
+                        x, dt_s=dt_s, puck_log_g0=puck_g0
+                    )
 
                 vm = v_mask.unsqueeze(0)                         # (1, B, T)
                 v_denom = vm.sum(dim=2).clamp_min(1.0)           # (1, B)
@@ -1439,7 +1634,7 @@ class HydraulicWorldModelTrainer:
     def _calibrate_pressure_intervals(
         self,
         model: VectorizedHydraulicGRUEnsemble,
-        val_batches: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+        val_batches: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
         *,
         dt_s: float,
     ) -> None:
@@ -1450,11 +1645,11 @@ class HydraulicWorldModelTrainer:
         z1_list: list[np.ndarray] = []
         zr_list: list[np.ndarray] = []
 
-        for x_v, y_v, _sm, v_mask in val_batches:
+        for x_v, y_v, _sm, v_mask, g0_v in val_batches:
             vm = v_mask.cpu().numpy() > 0.5
             yp = y_v[..., 0].cpu().numpy()
 
-            pp, _pqp, _pqb, _iw, _fw, sp, _sqp, _sqb, _ = model(x_v, dt_s=dt_s)
+            pp, _pqp, _pqb, _iw, _fw, sp, _sqp, _sqb, _ = model(x_v, dt_s=dt_s, puck_log_g0=g0_v)
             p_m = pp.mean(dim=0).cpu().numpy()
             p_epi = pp.std(dim=0, unbiased=False).cpu().numpy()
             p_ale_var = (sp * sp).mean(dim=0).cpu().numpy()
@@ -1467,6 +1662,7 @@ class HydraulicWorldModelTrainer:
                 dt_s=dt_s,
                 prefix_steps=prefix_steps,
                 mask_scale_inputs=True,
+                puck_log_g0=g0_v,
             )
             rp = roll.pressure_bar.mean(dim=0).cpu().numpy()
             rp_epi = roll.pressure_bar.std(dim=0, unbiased=False).cpu().numpy()
@@ -1501,7 +1697,10 @@ class HydraulicWorldModelTrainer:
         tensors = build_episode_tensors(episode, mask_scale_inputs=mask_scale_inputs)
         x = torch.from_numpy(tensors.inputs).unsqueeze(0).to(device)
         if isinstance(model, VectorizedHydraulicGRUEnsemble):
-            pred_p, pred_qp, pred_qb, integ_w, fused_w, _sp, _sqp, _sqb, _ = model(x, dt_s=tensors.dt_s)
+            g0_t = torch.tensor([float(tensors.puck_log_g0)], dtype=torch.float32, device=device)
+            pred_p, pred_qp, pred_qb, integ_w, fused_w, _sp, _sqp, _sqb, _ = model(
+                x, dt_s=tensors.dt_s, puck_log_g0=g0_t
+            )
             p_mean = pred_p.mean(dim=0).squeeze(0).cpu().numpy().astype(np.float32)
             p_std = pred_p.std(dim=0, unbiased=False).squeeze(0).cpu().numpy().astype(np.float32)
             qp_mean = pred_qp.mean(dim=0).squeeze(0).cpu().numpy().astype(np.float32)
@@ -1596,10 +1795,10 @@ class HydraulicWorldModelTrainer:
             v_slice = virtual_all[start : start + bsz]
             lengths = [t.inputs.shape[0] for t in f_slice]
 
-            x_f, y_f, _sm, _vm, _lt, _tw, _ty, _to = _collate_padded_batch(f_slice, max_steps=None, device=device)
+            x_f, y_f, _sm, _vm, _lt, _tw, _ty, _to, g0_f = _collate_padded_batch(f_slice, max_steps=None, device=device)
             if is_ens:
                 assert isinstance(model, VectorizedHydraulicGRUEnsemble)
-                pp, pqp, pqb, piw, pfw, sp, _sqp, sqb, _ = model(x_f, dt_s=dt_s)
+                pp, pqp, pqb, piw, pfw, sp, _sqp, sqb, _ = model(x_f, dt_s=dt_s, puck_log_g0=g0_f)
                 p_mean_b = pp.mean(dim=0).cpu().numpy()
                 p_epi_b = pp.std(dim=0, unbiased=False).cpu().numpy()
                 p_ale_var_b = (sp * sp).mean(dim=0).cpu().numpy()
@@ -1624,12 +1823,12 @@ class HydraulicWorldModelTrainer:
 
             if scale_local_idxs:
                 v_sub = [v_slice[i] for i in scale_local_idxs]
-                x_v, _yv, _smv, _vmv, _ltv, _twv, _tyv, _tov = _collate_padded_batch(
+                x_v, _yv, _smv, _vmv, _ltv, _twv, _tyv, _tov, g0_v = _collate_padded_batch(
                     v_sub, max_steps=None, device=device
                 )
                 if is_ens:
                     assert isinstance(model, VectorizedHydraulicGRUEnsemble)
-                    _vp, _vqp, vqb, viw, _vfw, _vsp, _vsqp, vsqb, _ = model(x_v, dt_s=dt_s)
+                    _vp, _vqp, vqb, viw, _vfw, _vsp, _vsqp, vsqb, _ = model(x_v, dt_s=dt_s, puck_log_g0=g0_v)
                     vqb_m = vqb.mean(dim=0).cpu().numpy()
                     viw_m = viw.mean(dim=0).cpu().numpy()
                     viw_epi = viw.std(dim=0, unbiased=False).cpu().numpy()
@@ -1656,7 +1855,7 @@ class HydraulicWorldModelTrainer:
             if is_ens and rollout_done < rollout_eval_limit:
                 assert isinstance(model, VectorizedHydraulicGRUEnsemble)
                 take = min(len(ep_slice), rollout_eval_limit - rollout_done)
-                x_r, _yr, _smr, _vmr, _ltr, _twr, _tyr, _tor = _collate_padded_batch(
+                x_r, _yr, _smr, _vmr, _ltr, _twr, _tyr, _tor, g0_r = _collate_padded_batch(
                     v_slice[:take], max_steps=self.config.max_episode_steps, device=device
                 )
                 roll = model.rollout_autoregressive(
@@ -1664,6 +1863,7 @@ class HydraulicWorldModelTrainer:
                     dt_s=dt_s,
                     prefix_steps=prefix_steps,
                     mask_scale_inputs=True,
+                    puck_log_g0=g0_r,
                 )
                 rp_m = roll.pressure_bar.mean(dim=0).cpu().numpy()
                 rp_epi = roll.pressure_bar.std(dim=0, unbiased=False).cpu().numpy()
@@ -1695,6 +1895,7 @@ class HydraulicWorldModelTrainer:
                             dt_s=dt_s,
                             prefix_steps=prefix_steps,
                             mask_scale_inputs=True,
+                            puck_log_g0=g0_r,
                         )
                         cf_mask_np = p_mode_tail.cpu().numpy()
                         cf_p_m = roll_cf.pressure_bar[:, :, t_cut:].mean(dim=0).cpu().numpy()
@@ -1926,11 +2127,25 @@ def load_world_model_checkpoint(
             if isinstance(head_entry, dict) and isinstance(head_entry.get("shape"), list) and head_entry["shape"]
             else (10 if config.dual_limit_physics else 9)
         )
+        has_puck_net = "puck_w1_weight" in raw_weights
+        puck_b1_entry = raw_weights.get("puck_b1")
+        puck_hidden_dim = (
+            int(puck_b1_entry["shape"][-1])
+            if (
+                has_puck_net
+                and isinstance(puck_b1_entry, dict)
+                and isinstance(puck_b1_entry.get("shape"), list)
+                and puck_b1_entry["shape"]
+            )
+            else config.puck_hidden_dim
+        )
         model: HydraulicWorldModel = VectorizedHydraulicGRUEnsemble(
             ensemble_size=config.ensemble_size,
             hidden_dim=config.hidden_dim,
             num_layers=config.num_layers,
             dual_limit_physics=(head_dim == 10),
+            causal_puck_permeability=has_puck_net,
+            puck_hidden_dim=puck_hidden_dim,
         )
     else:
         model = MaskedHydraulicGRUWorldModel(

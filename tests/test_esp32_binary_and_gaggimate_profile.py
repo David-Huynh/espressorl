@@ -21,6 +21,7 @@ from espresso_rl.domain.esp32_binary_codec import (
     ACTOR_FLAG_INT8_PER_CHANNEL,
     ACTOR_QUANT_FP32,
     ACTOR_QUANT_INT8_PER_CHANNEL,
+    H3_FLAG_HAS_INTERACTION_PRIOR,
     HEADER_SIZE,
     HEADER_STRUCT,
     build_esp32_golden_parity_fixture,
@@ -381,6 +382,69 @@ class Esp32BinaryCodecAndGaggimateProfileTests(unittest.TestCase):
         )
         self.assertEqual(fix_q["actor_meta"]["quantize"], ACTOR_QUANT_INT8_PER_CHANNEL)
         self.assertEqual(fix_q["actor_bin_bytes"], len(int8_bin))
+
+    def test_h3_v2_interaction_prior_binary_codec_roundtrip_and_tamper_rejection(self) -> None:
+        import struct
+        import zlib
+
+        torch.manual_seed(31)
+        h3_v2_mod = NeuralKernelPreferenceGP(
+            feature_dim=REWARD_FEATURE_DIM,
+            hidden_dim=16,
+            emb_dim=8,
+            dropout=0.0,
+            use_local_override=True,
+            use_interaction_prior=True,
+            interaction_hidden_dim=16,
+        )
+        # Non-zero interaction output weights so g_int contributes meaningfully to score parity checks.
+        with torch.no_grad():
+            assert h3_v2_mod.g_int is not None
+            h3_v2_mod.g_int[-1].weight.fill_(0.25)
+            h3_v2_mod.g_int[-1].bias.fill_(0.10)
+        h3_v2_art = h3_v2_mod.to_artifact(
+            feature_median=np.zeros(REWARD_FEATURE_DIM, dtype=np.float32),
+            feature_scale=np.ones(REWARD_FEATURE_DIM, dtype=np.float32),
+            temperature=1.35,
+            max_history_pairs=10,
+            training_shot_count=100,
+            training_pair_count=80,
+            training_user_count=12,
+        )
+        seed, pub = generate_keypair()
+        h3_bin = encode_h3_bin(h3_v2_art, signing_seed=seed)
+        _m, _v, flags, _pb, _crc = HEADER_STRUCT.unpack_from(h3_bin, 0)
+        self.assertTrue(bool(flags & H3_FLAG_HAS_INTERACTION_PRIOR))
+
+        decoded = decode_h3_bin(h3_bin, public_key=pub, require_signature=True)
+        self.assertTrue(decoded.has_interaction_prior)
+        self.assertEqual(decoded.interaction_hidden_dim, 16)
+
+        f1 = RewardShotFeatures(tuple(float(i) * 0.1 for i in range(REWARD_FEATURE_DIM)))
+        f2 = RewardShotFeatures(tuple(float(i) * 0.1 + 0.4 for i in range(REWARD_FEATURE_DIM)))
+        hist = BeanPreferenceHistory(
+            comparisons=(HistoricalPreferenceObservation(f1, f2, 1.0),),
+            prior_shot_features=(f1, f2),
+        )
+        self.assertAlmostEqual(h3_v2_art.score(f1, BeanPreferenceHistory.empty()), decoded.score(f1, BeanPreferenceHistory.empty()), places=5)
+        self.assertAlmostEqual(h3_v2_art.score(f1, hist), decoded.score(f1, hist), places=5)
+
+        # Truncated interaction payload with valid CRC32 must be rejected cleanly.
+        unsigned = encode_h3_bin(h3_v2_art)
+        m, v, fl, _pb, _c = HEADER_STRUCT.unpack_from(unsigned, 0)
+        trunc_payload = unsigned[HEADER_SIZE:-8]
+        bad_trunc = HEADER_STRUCT.pack(m, v, fl, len(trunc_payload), zlib.crc32(trunc_payload) & 0xFFFFFFFF) + trunc_payload
+        with self.assertRaises(ValueError):
+            decode_h3_bin(bad_trunc)
+
+        # Out-of-bounds interaction_hidden_dim header must be rejected.
+        bad_h_payload = bytearray(unsigned[HEADER_SIZE:])
+        # Offset of H3_INT_META_STRUCT is right before the final (16*22 + 16*4 + 1)*4 + 4 bytes.
+        int_hdr_off = len(bad_h_payload) - (16 * REWARD_FEATURE_DIM + 4 * 16 + 1) * 4 - 4
+        struct.pack_into("<I", bad_h_payload, int_hdr_off, 999)
+        bad_h = HEADER_STRUCT.pack(m, v, fl, len(bad_h_payload), zlib.crc32(bad_h_payload) & 0xFFFFFFFF) + bytes(bad_h_payload)
+        with self.assertRaises(ValueError):
+            decode_h3_bin(bad_h)
 
 
 if __name__ == "__main__":

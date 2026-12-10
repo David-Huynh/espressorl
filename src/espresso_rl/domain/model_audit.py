@@ -125,6 +125,9 @@ class WorldModelAuditReport:
     regime_breakdown: tuple[WorldModelRegimeBucket, ...] = ()
     low_pressure_command_peak_bar: float | None = None
     low_pressure_command_mean_bar: float | None = None
+    cf_flow_3bar_gs: float | None = None
+    cf_flow_6bar_gs: float | None = None
+    cf_flow_9bar_gs: float | None = None
 
     @property
     def all_gates_passed(self) -> bool:
@@ -150,6 +153,9 @@ class WorldModelAuditReport:
             "regime_breakdown": [r.to_dict() for r in self.regime_breakdown],
             "low_pressure_command_peak_bar": self.low_pressure_command_peak_bar,
             "low_pressure_command_mean_bar": self.low_pressure_command_mean_bar,
+            "cf_flow_3bar_gs": self.cf_flow_3bar_gs,
+            "cf_flow_6bar_gs": self.cf_flow_6bar_gs,
+            "cf_flow_9bar_gs": self.cf_flow_9bar_gs,
             "cpu_parity": self.cpu_parity.to_dict(),
             "gates": [g.to_dict() for g in self.gates],
         }
@@ -334,6 +340,10 @@ def evaluate_world_model_gates(
     counterfactual_dp_bar: float | None,
     cpu_parity: CpuParityAudit,
     regime_breakdown: Sequence[WorldModelRegimeBucket] = (),
+    counterfactual_dq_bev_gs: float | None = None,
+    cf_flow_3bar_gs: float | None = None,
+    cf_flow_6bar_gs: float | None = None,
+    cf_flow_9bar_gs: float | None = None,
 ) -> tuple[AuditGateResult, ...]:
     gates = [
         AuditGateResult("zero_nans", nan_count == 0, f"Non-finite rollout predictions = {nan_count} (must be 0)"),
@@ -360,6 +370,34 @@ def evaluate_world_model_gates(
             f"CPU rollout latency = {cpu_parity.inference_ms:.1f} ms (must be <= 250 ms)",
         ),
     ]
+    if cf_flow_3bar_gs is not None and cf_flow_6bar_gs is not None and cf_flow_9bar_gs is not None:
+        q3 = float(cf_flow_3bar_gs)
+        q6 = float(cf_flow_6bar_gs)
+        q9 = float(cf_flow_9bar_gs)
+        dq_ok = counterfactual_dq_bev_gs is None or (
+            math.isfinite(float(counterfactual_dq_bev_gs)) and float(counterfactual_dq_bev_gs) <= -0.15
+        )
+        sweep_ok = (
+            math.isfinite(q3)
+            and math.isfinite(q6)
+            and math.isfinite(q9)
+            and (q9 > q6 > q3)
+            and ((q9 - q3) >= 0.40)
+            and dq_ok
+        )
+        dq_note = (
+            ""
+            if counterfactual_dq_bev_gs is None
+            else f"; -3.0 bar drop dQ_bev = {float(counterfactual_dq_bev_gs):+.3f} g/s (must be <= -0.150 g/s)"
+        )
+        gates.append(
+            AuditGateResult(
+                "counterfactual_flow_monotonicity",
+                sweep_ok,
+                f"Fixed-puck Pressure-Mode Darcy sweep: 3 bar = {q3:.2f} g/s, 6 bar = {q6:.2f} g/s, 9 bar = {q9:.2f} g/s "
+                f"(must satisfy Q9 > Q6 > Q3 and Q9 - Q3 >= 0.40 g/s{dq_note})",
+            )
+        )
     soup_buckets = [b for b in regime_breakdown if "SOUP" in b.regime_name and b.evaluated_episodes >= 10]
     if soup_buckets:
         worst = max(soup_buckets, key=lambda b: abs(b.pressure_bias_bar))
@@ -517,6 +555,18 @@ def format_world_model_audit_markdown(report: WorldModelAuditReport) -> str:
             f"`Pressure change = {report.counterfactual_dp_bar:+.2f} bar`, `Beverage flow change = {report.counterfactual_dq_bev_gs:+.3f} g/s`"
             if report.counterfactual_dp_bar is not None and report.counterfactual_dq_bev_gs is not None
             else "not available"
+        ),
+        *(
+            [
+                f"- Fixed-puck Pressure-Mode counterfactual Darcy sweep: "
+                f"`3 bar = {report.cf_flow_3bar_gs:.2f} g/s` -> `6 bar = {report.cf_flow_6bar_gs:.2f} g/s` -> `9 bar = {report.cf_flow_9bar_gs:.2f} g/s`"
+            ]
+            if (
+                report.cf_flow_3bar_gs is not None
+                and report.cf_flow_6bar_gs is not None
+                and report.cf_flow_9bar_gs is not None
+            )
+            else []
         ),
         *(
             [

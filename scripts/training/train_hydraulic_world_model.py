@@ -245,6 +245,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Regime-stratified loss multiplier for low-pressure SOUP shots (<= 3.5 bar; default: 3.0).",
     )
     parser.add_argument("--legacy-single-limit", action="store_true", help="Disable dual-limit + mass-continuity physics head.")
+    parser.add_argument(
+        "--legacy-uncausal-puck",
+        action="store_true",
+        help="Disable causal G_0-pinned puck-permeability sub-network (legacy v1 behavior).",
+    )
+    parser.add_argument(
+        "--puck-hidden-dim",
+        type=int,
+        default=16,
+        help="Hidden width of the causal G_0-pinned puck-permeability MLP (default: 16).",
+    )
     parser.add_argument("--device", type=str, default="auto", help="Torch device: auto, cuda, or cpu (default: auto).")
     parser.add_argument("--max-episodes", type=int, default=None, help="Optional deterministic episode subsample cap.")
     parser.add_argument("--lr", type=float, default=3e-3)
@@ -332,6 +343,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         scheduled_sampling_prob=args.scheduled_sampling_prob,
         max_episode_steps=args.max_episode_steps,
         dual_limit_physics=not args.legacy_single_limit,
+        causal_puck_permeability=not args.legacy_uncausal_puck,
+        puck_hidden_dim=args.puck_hidden_dim,
         low_pressure_loss_boost=args.low_pressure_loss_boost,
         device=args.device,
         seed=args.seed,

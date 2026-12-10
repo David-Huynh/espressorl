@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import unittest
 
 import numpy as np
@@ -374,6 +375,50 @@ class TestNeubayMultishotBag(unittest.TestCase):
             self.assertEqual(len(bg.shot_rewards), 4)
             self.assertEqual(bg.final_next_obs0.shape, (actor_pt.base_obs_dim,))
             self.assertTrue(bool(np.all(np.isfinite(bg.final_next_obs0))))
+
+    def test_advance_stationary_history_matches_calibrated_compare_probability(self) -> None:
+        """Simulated BT feedback must not divide already temperature-calibrated H3 scores by T twice."""
+        d = REWARD_FEATURE_DIM
+        g_lin = [0.0] * d
+        g_lin[0] = 4.0  # score_raw diff = 4.0 * delta_ratio
+        base = _dummy_h3()
+        h3 = PreferenceRewardArtifact(
+            feature_median=base.feature_median,
+            feature_scale=base.feature_scale,
+            g_lin=tuple(g_lin),
+            g_quad=tuple([0.0] * d),
+            g_rel_quad=tuple([0.0] * d),
+            phi_fc1_weight=base.phi_fc1_weight,
+            phi_fc1_bias=base.phi_fc1_bias,
+            phi_ln_weight=base.phi_ln_weight,
+            phi_ln_bias=base.phi_ln_bias,
+            phi_fc2_weight=base.phi_fc2_weight,
+            phi_fc2_bias=base.phi_fc2_bias,
+            log_lengthscale=base.log_lengthscale,
+            kernel_weight=0.0,
+            temperature=4.0,
+            max_history_pairs=10,
+            use_local_override=False,
+            prior_strength=1.0,
+            local_prior_decay=0.0,
+        )
+        # Standardized ratio difference = 2.0 -> score_raw diff = 8.0 -> calibrated logit = 8.0 / 4.0 = 2.0.
+        f_inc = _shot_feat(ratio=1.5, peak_p=8.0, mean_p=6.0)
+        f_new = _shot_feat(ratio=3.5, peak_p=8.0, mean_p=6.0)
+        hist0 = BeanPreferenceHistory(comparisons=(), prior_shot_features=(f_inc,))
+        expected_p = h3.compare_probability(f_new, f_inc, hist0)
+        self.assertAlmostEqual(expected_p, 1.0 / (1.0 + math.exp(-2.0)), places=6)
+
+        rng = np.random.default_rng(123)
+        wins = 0
+        trials = 400
+        for _ in range(trials):
+            h_next = advance_stationary_history(hist0, f_new, reward_artifact=h3, rng=rng)
+            if h_next.comparisons[-1].winner_features == f_new:
+                wins += 1
+        emp_p = wins / trials
+        # Expected ~0.881; buggy double-T division would give ~0.622.
+        self.assertAlmostEqual(emp_p, expected_p, delta=0.05)
 
 
 if __name__ == "__main__":

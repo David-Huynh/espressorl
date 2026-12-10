@@ -448,6 +448,10 @@ class BeanPreferencePair:
     z_margin: float
     timestamp: int
     trust_weight: float = 0.25
+    grind_observed: bool = False
+    grind_changed: bool = False
+    delta_u_grind: float = 0.0
+    delta_dose_g: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.pair_id.strip():
@@ -468,10 +472,16 @@ class BeanPreferencePair:
         tw = _require_finite(self.trust_weight, "trust_weight")
         if not (0.0 < tw <= 1.0):
             raise ValueError("trust_weight must be in (0.0, 1.0]")
+        du = _require_finite(self.delta_u_grind, "delta_u_grind")
+        dd = _require_finite(self.delta_dose_g, "delta_dose_g")
         object.__setattr__(self, "label", int(self.label))
         object.__setattr__(self, "z_margin", z)
         object.__setattr__(self, "timestamp", int(self.timestamp))
         object.__setattr__(self, "trust_weight", tw)
+        object.__setattr__(self, "grind_observed", bool(self.grind_observed))
+        object.__setattr__(self, "grind_changed", bool(self.grind_changed))
+        object.__setattr__(self, "delta_u_grind", du)
+        object.__setattr__(self, "delta_dose_g", dd)
 
 
 @dataclass(frozen=True)
@@ -649,6 +659,12 @@ class PreferenceRewardArtifact:
     use_local_override: bool = False
     prior_strength: float = 2.0
     local_prior_decay: float = 0.0
+    g_int_fc1_weight: tuple[tuple[float, ...], ...] | None = None  # (H_int, D)
+    g_int_fc1_bias: tuple[float, ...] | None = None                # (H_int,)
+    g_int_ln_weight: tuple[float, ...] | None = None               # (H_int,)
+    g_int_ln_bias: tuple[float, ...] | None = None                 # (H_int,)
+    g_int_fc2_weight: tuple[float, ...] | None = None              # (H_int,)
+    g_int_fc2_bias: float | None = None
     format: str = PREFERENCE_REWARD_FORMAT
 
     def __post_init__(self) -> None:
@@ -711,6 +727,39 @@ class PreferenceRewardArtifact:
         object.__setattr__(self, "prior_strength", ps)
         object.__setattr__(self, "local_prior_decay", lpd)
 
+        int_fields = (
+            self.g_int_fc1_weight,
+            self.g_int_fc1_bias,
+            self.g_int_ln_weight,
+            self.g_int_ln_bias,
+            self.g_int_fc2_weight,
+            self.g_int_fc2_bias,
+        )
+        present_int = sum(v is not None for v in int_fields)
+        if present_int not in (0, len(int_fields)):
+            raise ValueError("g_int interaction prior parameters must be either all provided or all None")
+        if present_int == len(int_fields):
+            iw1 = np.asarray(self.g_int_fc1_weight, dtype=np.float64)
+            ib1 = np.asarray(self.g_int_fc1_bias, dtype=np.float64)
+            iln_w = np.asarray(self.g_int_ln_weight, dtype=np.float64)
+            iln_b = np.asarray(self.g_int_ln_bias, dtype=np.float64)
+            iw2 = np.asarray(self.g_int_fc2_weight, dtype=np.float64)
+            ib2 = _require_finite(float(self.g_int_fc2_bias), "g_int_fc2_bias")  # type: ignore[arg-type]
+            if iw1.ndim != 2 or iw1.shape[1] != REWARD_FEATURE_DIM or iw1.shape[0] < 4 or iw1.shape[0] > 256:
+                raise ValueError(f"g_int_fc1_weight must have shape (4<=H_int<=256, {REWARD_FEATURE_DIM})")
+            h_int = iw1.shape[0]
+            if ib1.shape != (h_int,) or iln_w.shape != (h_int,) or iln_b.shape != (h_int,) or iw2.shape != (h_int,):
+                raise ValueError("g_int layer shapes do not match interaction_hidden_dim")
+            for arr_name, arr in (("g_int_w1", iw1), ("g_int_b1", ib1), ("g_int_ln_w", iln_w), ("g_int_ln_b", iln_b), ("g_int_w2", iw2)):
+                if not np.all(np.isfinite(arr)):
+                    raise ValueError(f"non-finite values in {arr_name}")
+            object.__setattr__(self, "g_int_fc1_weight", tuple(tuple(float(x) for x in row) for row in iw1))
+            object.__setattr__(self, "g_int_fc1_bias", tuple(float(v) for v in ib1))
+            object.__setattr__(self, "g_int_ln_weight", tuple(float(v) for v in iln_w))
+            object.__setattr__(self, "g_int_ln_bias", tuple(float(v) for v in iln_b))
+            object.__setattr__(self, "g_int_fc2_weight", tuple(float(v) for v in iw2))
+            object.__setattr__(self, "g_int_fc2_bias", ib2)
+
     @property
     def hidden_dim(self) -> int:
         return len(self.phi_fc1_bias)
@@ -718,6 +767,26 @@ class PreferenceRewardArtifact:
     @property
     def emb_dim(self) -> int:
         return len(self.phi_fc2_bias)
+
+    @property
+    def has_interaction_prior(self) -> bool:
+        return self.g_int_fc1_weight is not None
+
+    @property
+    def interaction_hidden_dim(self) -> int:
+        return len(self.g_int_fc1_bias) if self.g_int_fc1_bias is not None else 0
+
+    def _interaction_prior_np(self, x_std: np.ndarray) -> float:
+        if not self.has_interaction_prior:
+            return 0.0
+        w1 = np.asarray(self.g_int_fc1_weight, dtype=np.float64)
+        b1 = np.asarray(self.g_int_fc1_bias, dtype=np.float64)
+        ln_w = np.asarray(self.g_int_ln_weight, dtype=np.float64)
+        ln_b = np.asarray(self.g_int_ln_bias, dtype=np.float64)
+        w2 = np.asarray(self.g_int_fc2_weight, dtype=np.float64)
+        b2 = float(self.g_int_fc2_bias or 0.0)
+        h = _silu_np(_layer_norm_np(x_std[None, :] @ w1.T + b1, ln_w, ln_b))[0]
+        return float(np.dot(h, w2) + b2)
 
     def _encode_np(self, x_std: np.ndarray, rel_std: np.ndarray) -> np.ndarray:
         inp = np.concatenate([x_std, rel_std], axis=-1).astype(np.float64)
@@ -765,7 +834,12 @@ class PreferenceRewardArtifact:
         g_lin = np.asarray(self.g_lin, dtype=np.float64)
         g_quad = np.asarray(self.g_quad, dtype=np.float64)
         g_rel_quad = np.asarray(self.g_rel_quad, dtype=np.float64)
-        g_val = float(np.sum(x_s * g_lin) + np.sum((x_s * x_s) * g_quad) + np.sum((rel_s * rel_s) * g_rel_quad))
+        g_val = float(
+            np.sum(x_s * g_lin)
+            + np.sum((x_s * x_s) * g_quad)
+            + np.sum((rel_s * rel_s) * g_rel_quad)
+            + self._interaction_prior_np(x_s)
+        )
 
         if not recent:
             return g_val
@@ -816,7 +890,7 @@ class PreferenceRewardArtifact:
         return 1.0 / (1.0 + math.exp(-logit))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "format": self.format,
             "feature_names": list(REWARD_FEATURE_NAMES),
             "feature_median": list(self.feature_median),
@@ -841,6 +915,22 @@ class PreferenceRewardArtifact:
             "prior_strength": self.prior_strength,
             "local_prior_decay": self.local_prior_decay,
         }
+        if self.has_interaction_prior:
+            assert (
+                self.g_int_fc1_weight is not None
+                and self.g_int_fc1_bias is not None
+                and self.g_int_ln_weight is not None
+                and self.g_int_ln_bias is not None
+                and self.g_int_fc2_weight is not None
+                and self.g_int_fc2_bias is not None
+            )
+            out["g_int_fc1_weight"] = [list(row) for row in self.g_int_fc1_weight]
+            out["g_int_fc1_bias"] = list(self.g_int_fc1_bias)
+            out["g_int_ln_weight"] = list(self.g_int_ln_weight)
+            out["g_int_ln_bias"] = list(self.g_int_ln_bias)
+            out["g_int_fc2_weight"] = list(self.g_int_fc2_weight)
+            out["g_int_fc2_bias"] = float(self.g_int_fc2_bias)
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PreferenceRewardArtifact":
@@ -852,6 +942,17 @@ class PreferenceRewardArtifact:
         if names is not None and tuple(names) != REWARD_FEATURE_NAMES:
             raise ValueError("preference reward artifact feature_names mismatch")
         try:
+            has_int = any(
+                k in data and data[k] is not None
+                for k in (
+                    "g_int_fc1_weight",
+                    "g_int_fc1_bias",
+                    "g_int_ln_weight",
+                    "g_int_ln_bias",
+                    "g_int_fc2_weight",
+                    "g_int_fc2_bias",
+                )
+            )
             return cls(
                 feature_median=tuple(float(v) for v in data["feature_median"]),
                 feature_scale=tuple(float(v) for v in data["feature_scale"]),
@@ -874,6 +975,14 @@ class PreferenceRewardArtifact:
                 use_local_override=bool(data.get("use_local_override", False)),
                 prior_strength=float(data.get("prior_strength", 2.0)),
                 local_prior_decay=float(data.get("local_prior_decay", 0.0)),
+                g_int_fc1_weight=(
+                    tuple(tuple(float(x) for x in row) for row in data["g_int_fc1_weight"]) if has_int else None
+                ),
+                g_int_fc1_bias=(tuple(float(v) for v in data["g_int_fc1_bias"]) if has_int else None),
+                g_int_ln_weight=(tuple(float(v) for v in data["g_int_ln_weight"]) if has_int else None),
+                g_int_ln_bias=(tuple(float(v) for v in data["g_int_ln_bias"]) if has_int else None),
+                g_int_fc2_weight=(tuple(float(v) for v in data["g_int_fc2_weight"]) if has_int else None),
+                g_int_fc2_bias=(float(data["g_int_fc2_bias"]) if has_int else None),
                 format=str(data["format"]),
             )
         except (KeyError, TypeError, ValueError) as exc:

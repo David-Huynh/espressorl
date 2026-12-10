@@ -100,8 +100,44 @@ class ModelAuditTests(unittest.TestCase):
             counterfactual_dp_bar=-2.5,
             cpu_parity=cp_ok,
             regime_breakdown=(soup_ok,),
+            counterfactual_dq_bev_gs=-0.55,
+            cf_flow_3bar_gs=1.10,
+            cf_flow_6bar_gs=1.85,
+            cf_flow_9bar_gs=2.40,
         )
         self.assertTrue(all(g.passed for g in wm_pass))
+        self.assertTrue(any(g.name == "counterfactual_flow_monotonicity" and g.passed for g in wm_pass))
+
+        # Inverted Darcy sweep (higher pressure lowers flow, like legacy WM-v1) MUST fail the release gate!
+        wm_inv_fail = evaluate_world_model_gates(
+            nan_count=0,
+            rollout_pressure_rmse_bar=1.2,
+            rollout_ci95_coverage=0.96,
+            counterfactual_dp_bar=-2.5,
+            cpu_parity=cp_ok,
+            regime_breakdown=(soup_ok,),
+            counterfactual_dq_bev_gs=-0.06,
+            cf_flow_3bar_gs=2.40,
+            cf_flow_6bar_gs=1.80,
+            cf_flow_9bar_gs=1.30,
+        )
+        self.assertFalse(all(g.passed for g in wm_inv_fail))
+        self.assertTrue(any(g.name == "counterfactual_flow_monotonicity" and not g.passed for g in wm_inv_fail))
+
+        # Flat / near-zero flow slope or weak -3 bar drop MUST also fail counterfactual_flow_monotonicity!
+        wm_flat_fail = evaluate_world_model_gates(
+            nan_count=0,
+            rollout_pressure_rmse_bar=1.2,
+            rollout_ci95_coverage=0.96,
+            counterfactual_dp_bar=-2.5,
+            cpu_parity=cp_ok,
+            regime_breakdown=(soup_ok,),
+            counterfactual_dq_bev_gs=-0.07,
+            cf_flow_3bar_gs=1.10,
+            cf_flow_6bar_gs=1.20,
+            cf_flow_9bar_gs=1.30,
+        )
+        self.assertTrue(any(g.name == "counterfactual_flow_monotonicity" and not g.passed for g in wm_flat_fail))
 
         h3_m = PreferenceRewardEvalMetrics(
             total_queries=100,
@@ -259,8 +295,12 @@ class ModelAuditTests(unittest.TestCase):
             wm_md = format_world_model_audit_markdown(wm_rep)
             self.assertIn("Hydraulic World Model Production Audit", wm_md)
             self.assertIn("Shot Style & Pressure Regime Stratification", wm_md)
+            self.assertIn("Fixed-puck Pressure-Mode counterfactual Darcy sweep", wm_md)
             self.assertGreater(len(wm_rep.regime_breakdown), 0)
             self.assertIsNotNone(wm_rep.low_pressure_command_peak_bar)
+            self.assertIsNotNone(wm_rep.cf_flow_3bar_gs)
+            self.assertIsNotNone(wm_rep.cf_flow_6bar_gs)
+            self.assertIsNotNone(wm_rep.cf_flow_9bar_gs)
             self.assertEqual(wm_rep.nan_count, 0)
 
             rew_rep = audit_preference_reward(rew_art, rated_shots=rated_shots, artifact_bytes=rew_path.stat().st_size, load_ms=0.5)
@@ -309,6 +349,9 @@ class ModelAuditTests(unittest.TestCase):
                 wm_audit_json = json.loads(wm_path.with_suffix(".audit.json").read_text(encoding="utf-8"))
                 self.assertIn("regime_breakdown", wm_audit_json)
                 self.assertIn("low_pressure_command_peak_bar", wm_audit_json)
+                self.assertIn("cf_flow_3bar_gs", wm_audit_json)
+                self.assertIn("cf_flow_6bar_gs", wm_audit_json)
+                self.assertIn("cf_flow_9bar_gs", wm_audit_json)
                 rew_audit_json = json.loads(rew_path.with_suffix(".audit.json").read_text(encoding="utf-8"))
                 self.assertIn("local_override_checks", rew_audit_json)
             finally:

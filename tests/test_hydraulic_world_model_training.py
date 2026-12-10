@@ -21,10 +21,13 @@ from espresso_rl.application.hydraulic_world_model_training import (
     split_episodes_group_stratified,
 )
 from espresso_rl.domain.hydraulic_world_model import (
+    WORLD_MODEL_PUCK_LOG_G0_DEFAULT,
+    WORLD_MODEL_PUCK_LOG_G0_RANGE,
     DoseSource,
     HydraulicTrainingEpisode,
     WeightSource,
     build_episode_tensors,
+    estimate_episode_puck_log_conductance,
 )
 from espresso_rl.domain.models import (
     FIXED_CADENCE_SAMPLE_INTERVAL_MS,
@@ -713,7 +716,8 @@ class HydraulicWorldModelTrainingTests(unittest.TestCase):
         assert isinstance(model, VectorizedHydraulicGRUEnsemble)
         # Pruned from pool of 8 -> top 4 members, and early stopping halted before all 30 epochs.
         self.assertEqual(model.ensemble_size, 4)
-        self.assertEqual(tuple(model.in_weight.shape), (4, 14, 16))
+        self.assertEqual(tuple(model.in_weight.shape), (4, 15, 16))
+        self.assertEqual(tuple(model.puck_w1_weight.shape), (4, 4, 16))
         self.assertLess(len(losses), cfg.epochs)
 
         # Invalid member selections must fail zero-trust checks.
@@ -754,11 +758,17 @@ class HydraulicWorldModelTrainingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 HydraulicWorldModelConfig(low_pressure_loss_boost=bad_boost)
 
-        # 1. Verify dual-limit 10-channel physics head:
+        # 1. Verify dual-limit 10-channel legacy physics head (without causal puck_net):
         #    (a) zero-pressure Flow-Mode still produces positive beverage flow via mass continuity c_pass * Q_pump
         #    (b) Flow-Mode active pressure cap suppresses pressure above Ptgt
         #    (c) Pressure-Mode active flow cap limits pump flow near Qtgt
-        wm = VectorizedHydraulicGRUEnsemble(ensemble_size=2, hidden_dim=16, num_layers=1, dual_limit_physics=True).eval()
+        wm = VectorizedHydraulicGRUEnsemble(
+            ensemble_size=2,
+            hidden_dim=16,
+            num_layers=1,
+            dual_limit_physics=True,
+            causal_puck_permeability=False,
+        ).eval()
         with torch.no_grad():
             wm.head_weight.zero_()
             wm.head_bias.zero_()
@@ -815,21 +825,229 @@ class HydraulicWorldModelTrainingTests(unittest.TestCase):
             self.assertLess(float(torch.max(torch.abs(fqp - roll_fl.pump_flow_ml_s)).item()), 1e-5)
             self.assertLess(float(torch.max(torch.abs(fqb - roll_fl.beverage_flow_g_s)).item()), 1e-5)
 
-        # 2. Verify legacy 9-channel v2 checkpoint still loads cleanly with dual_limit_physics=False!
+        # 2. Verify legacy 9-channel v2 checkpoint still loads cleanly with dual_limit_physics=False and causal_puck_permeability=False!
         legacy_cfg = HydraulicWorldModelConfig(
-            hidden_dim=16, ensemble_size=2, dual_limit_physics=False, low_pressure_loss_boost=1.0, device="cpu"
+            hidden_dim=16,
+            ensemble_size=2,
+            dual_limit_physics=False,
+            causal_puck_permeability=False,
+            low_pressure_loss_boost=1.0,
+            device="cpu",
         )
-        wm_leg = VectorizedHydraulicGRUEnsemble(ensemble_size=2, hidden_dim=16, num_layers=1, dual_limit_physics=False)
+        wm_leg = VectorizedHydraulicGRUEnsemble(
+            ensemble_size=2,
+            hidden_dim=16,
+            num_layers=1,
+            dual_limit_physics=False,
+            causal_puck_permeability=False,
+        )
         ckpt_leg = export_world_model_checkpoint(wm_leg, legacy_cfg)
         # Strip new keys to simulate a real pre-upgrade checkpoint file on disk.
         ckpt_leg["config"].pop("dual_limit_physics", None)
+        ckpt_leg["config"].pop("causal_puck_permeability", None)
+        ckpt_leg["config"].pop("puck_hidden_dim", None)
         ckpt_leg["config"].pop("low_pressure_loss_boost", None)
         reloaded_leg, reloaded_leg_cfg = load_world_model_checkpoint(ckpt_leg)
         self.assertIsInstance(reloaded_leg, VectorizedHydraulicGRUEnsemble)
         assert isinstance(reloaded_leg, VectorizedHydraulicGRUEnsemble)
         self.assertFalse(reloaded_leg.dual_limit_physics)
+        self.assertFalse(reloaded_leg.causal_puck_permeability)
         self.assertEqual(reloaded_leg.head_out_dim, 9)
+        self.assertEqual(tuple(reloaded_leg.in_weight.shape), (2, 14, 16))
         self.assertFalse(reloaded_leg_cfg.dual_limit_physics)
+        self.assertFalse(reloaded_leg_cfg.causal_puck_permeability)
+
+    def test_causal_puck_permeability_zero_cmd_leakage_darcy_monotonicity_and_sim_parity(self) -> None:
+        import torch
+        from espresso_rl.domain.neubay_policy import (
+            BrewStylePrior,
+            PolicySafetyConfig,
+            build_bean_taste_context,
+            policy_obs_dim,
+        )
+        from espresso_rl.domain.preference_reward import BeanPreferenceHistory
+        from espresso_rl.optimizers.neubay_actor_critic import (
+            NeubayClosedLoopSimulator,
+            PolicyShotContext,
+            RecurrentTanhGaussianActor,
+        )
+        from test_neubay_actor_critic import _make_dummy_reward_artifact
+
+        # 1. Invalid puck_hidden_dim and invalid puck_log_g0 inputs must fail zero-trust checks.
+        for bad_ph in (0, 2, 256):
+            with self.assertRaises(ValueError):
+                HydraulicWorldModelConfig(puck_hidden_dim=bad_ph)
+            with self.assertRaises(ValueError):
+                VectorizedHydraulicGRUEnsemble(ensemble_size=2, hidden_dim=16, puck_hidden_dim=bad_ph)
+
+        wm_chk = VectorizedHydraulicGRUEnsemble(ensemble_size=2, hidden_dim=16, causal_puck_permeability=True)
+        x_tiny = torch.zeros((2, 6, 14), dtype=torch.float32)
+        with self.assertRaises(ValueError):
+            wm_chk(x_tiny, puck_log_g0=float("nan"))
+        with self.assertRaises(ValueError):
+            wm_chk(x_tiny, puck_log_g0=torch.tensor([0.0, float("inf")]))
+        with self.assertRaises(ValueError):
+            wm_chk(x_tiny, puck_log_g0=torch.zeros((3,)))
+
+        # 2. Pure domain puck log(G_0) estimator: distinguishes coarse vs fine pucks, supports no-scale
+        #    pump fallback, and returns default when unobserved.
+        ep_fine = parse_gaggimate_export_payload(
+            _make_gaggimate_v8_export(shot_id="g0_fine", with_scale=True, puck_conductance=0.40, steady_pressure_bar=9.0),
+            trust_weight=1.0,
+        )
+        ep_coarse = parse_gaggimate_export_payload(
+            _make_gaggimate_v8_export(shot_id="g0_coarse", with_scale=True, puck_conductance=2.40, steady_pressure_bar=2.5),
+            trust_weight=1.0,
+        )
+        ep_noscale = parse_gaggimate_export_payload(
+            _make_gaggimate_v8_export(shot_id="g0_noscale", with_scale=False, puck_conductance=0.70, steady_pressure_bar=8.0),
+            trust_weight=0.25,
+        )
+        g0_fine, obs_fine = estimate_episode_puck_log_conductance(ep_fine)
+        g0_coarse, obs_coarse = estimate_episode_puck_log_conductance(ep_coarse)
+        g0_noscale, obs_noscale = estimate_episode_puck_log_conductance(ep_noscale)
+        self.assertTrue(obs_fine and obs_coarse and obs_noscale)
+        self.assertGreater(g0_coarse, g0_fine + 1.0)
+        self.assertGreaterEqual(g0_fine, WORLD_MODEL_PUCK_LOG_G0_RANGE[0])
+        self.assertLessEqual(g0_coarse, WORLD_MODEL_PUCK_LOG_G0_RANGE[1])
+
+        empty_seq = FixedCadenceShotSequence(
+            sample_interval_ms=FIXED_CADENCE_SAMPLE_INTERVAL_MS,
+            pressure_bar=np.zeros(8, dtype=np.float32),
+            pressure_target_bar=np.zeros(8, dtype=np.float32),
+            pump_flow_ml_s=np.zeros(8, dtype=np.float32),
+            pump_flow_target_ml_s=np.zeros(8, dtype=np.float32),
+            beverage_flow_g_s=np.zeros(8, dtype=np.float32),
+            weight_g=np.zeros(8, dtype=np.float32),
+            temperature_c=np.full(8, 93.0, dtype=np.float32),
+            temperature_target_c=np.full(8, 93.0, dtype=np.float32),
+            pump_target_mode=np.full(8, PUMP_TARGET_MODE_PRESSURE, dtype=np.uint8),
+            valve_open=np.ones(8, dtype=np.uint8),
+        )
+        ep_empty = HydraulicTrainingEpisode(
+            episode_id="empty_cold",
+            source_adapter="test",
+            sequence=empty_seq,
+            water_pumped_ml=np.zeros(8, dtype=np.float32),
+            scale_observed_mask=np.zeros(8, dtype=np.uint8),
+            weight_source=WeightSource.NONE,
+        )
+        g0_empty, obs_empty = estimate_episode_puck_log_conductance(ep_empty)
+        self.assertFalse(obs_empty)
+        self.assertAlmostEqual(g0_empty, WORLD_MODEL_PUCK_LOG_G0_DEFAULT, places=6)
+
+        # 3. Structural zero-leakage proof: in Pressure Mode, g_bev and g_pump have EXACT ZERO dependence
+        #    on cmd_p, cmd_q, and mode (zero gradient w.r.t. command channels in forward)!
+        x_grad = torch.zeros((1, 10, 14), dtype=torch.float32, requires_grad=True)
+        with torch.no_grad():
+            x_grad[:, :, 0] = 0.6
+            x_grad[:, :, 1] = 0.9
+            x_grad[:, :, 4] = 0.8
+            x_grad[:, :, 6] = 1.0
+            x_grad[:, :, 7] = 1.0
+        g0_t = torch.tensor([0.2], dtype=torch.float32)
+        _pp, _pqp, pqb, *_ = wm_chk(x_grad, dt_s=0.25, puck_log_g0=g0_t)
+        # Note: pred_pressure is detached in p_drive inside _decode_physics, so ANY dependence of pqb
+        # on x[..., 1] (cmd_p) or x[..., 3] (cmd_q) would ONLY exist if g_bev leaked command inputs!
+        pqb.sum().backward()
+        assert x_grad.grad is not None
+        self.assertEqual(float(x_grad.grad[:, :, 1].abs().max().item()), 0.0)
+        self.assertEqual(float(x_grad.grad[:, :, 3].abs().max().item()), 0.0)
+
+        # 4. Train on a SEVERELY CONFOUNDED synthetic dataset (coarse pucks ONLY at 2.5 bar, fine pucks ONLY at 9.0 bar)
+        #    and prove WM-v2 STILL preserves strict fixed-puck Darcy monotonicity: Q(9 bar) > Q(6 bar) > Q(3 bar)!
+        conf_eps: list[HydraulicTrainingEpisode] = []
+        conf_pairs = [
+            (2.5, 1.80), (2.5, 2.20), (3.0, 1.50), (3.0, 1.90),
+            (8.5, 0.42), (9.0, 0.38), (9.0, 0.48), (9.5, 0.35),
+        ]
+        for idx, (p_set, cond) in enumerate(conf_pairs):
+            raw = _make_gaggimate_v8_export(
+                shot_id=f"conf_{idx}",
+                with_scale=True,
+                puck_conductance=cond,
+                steady_pressure_bar=p_set,
+                dose_in="18.0",
+                timestamp=1796900000 + idx * 60,
+            )
+            conf_eps.append(parse_gaggimate_export_payload(raw, trust_weight=1.0, context_group_key=f"cg_{idx}"))
+
+        cfg = HydraulicWorldModelConfig(
+            hidden_dim=16,
+            num_layers=1,
+            ensemble_size=4,
+            epochs=25,
+            batch_size=4,
+            learning_rate=8e-3,
+            causal_puck_permeability=True,
+            puck_hidden_dim=12,
+            rollout_prefix_steps=12,
+            scheduled_sampling_prob=0.5,
+            device="cpu",
+            seed=29,
+        )
+        trainer = HydraulicWorldModelTrainer(cfg)
+        model, _losses = trainer.train(conf_eps)
+        assert isinstance(model, VectorizedHydraulicGRUEnsemble)
+        self.assertTrue(model.causal_puck_permeability)
+
+        # Exact parity between forward(x_pf) and rollout_autoregressive(x) with causal puck_net!
+        t_probe = build_episode_tensors(ep_coarse, mask_scale_inputs=True)
+        x_pr = torch.from_numpy(t_probe.inputs[:40]).unsqueeze(0)
+        g0_pr = torch.tensor([t_probe.puck_log_g0], dtype=torch.float32)
+        roll_pr = model.rollout_autoregressive(x_pr, dt_s=0.25, prefix_steps=1, mask_scale_inputs=True, puck_log_g0=g0_pr)
+        x_pf = x_pr.unsqueeze(0).expand(4, 1, 40, 14).clone()
+        x_pf[:, :, 1:, 0] = roll_pr.pressure_bar[:, :, :-1] / 10.0
+        x_pf[:, :, 1:, 2] = roll_pr.pump_flow_ml_s[:, :, :-1] / 6.0
+        wp_base = x_pr[:, 0, 4].view(1, 1, 1) * 60.0
+        wp_inc = torch.cumsum(roll_pr.pump_flow_ml_s[:, :, :-1] * 0.25, dim=2)
+        x_pf[:, :, 1:, 4] = torch.clamp((wp_base + wp_inc) / 60.0, 0.0, 8.5)
+        fp, fqp, fqb, *_ = model.forward(x_pf, dt_s=0.25, puck_log_g0=g0_pr)
+        self.assertLess(float(torch.max(torch.abs(fp - roll_pr.pressure_bar)).item()), 1e-5)
+        self.assertLess(float(torch.max(torch.abs(fqp - roll_pr.pump_flow_ml_s)).item()), 1e-5)
+        self.assertLess(float(torch.max(torch.abs(fqb - roll_pr.beverage_flow_g_s)).item()), 1e-5)
+
+        # Fixed-puck counterfactual pressure sweep at 3 / 6 / 9 bar must be strictly monotonic!
+        x_sw_base = torch.from_numpy(t_probe.inputs[:100]).unsqueeze(0).clone()
+        x_sw_base[..., 3] = 0.0
+        x_sw_base[..., 6] = 1.0
+        x_sw_base[..., 7] = 1.0
+        x_sw_base[..., 8] = 0.0
+        flows_by_p: list[float] = []
+        for p_bar in (3.0, 6.0, 9.0):
+            x_sw = x_sw_base.clone()
+            x_sw[..., 1] = p_bar / 10.0
+            r_sw = model.rollout_autoregressive(x_sw, dt_s=0.25, prefix_steps=0, mask_scale_inputs=True, puck_log_g0=g0_pr)
+            flows_by_p.append(float(r_sw.beverage_flow_g_s[:, :, 24:].mean().item()))
+        self.assertGreater(flows_by_p[1], flows_by_p[0])
+        self.assertGreater(flows_by_p[2], flows_by_p[1])
+
+        # 5. NeubayClosedLoopSimulator integrates WM-v2 cleanly (pins puck_log_g0 inside simulator, hidden from Actor).
+        rew_art = _make_dummy_reward_artifact(emb_dim=8)
+        safety = PolicySafetyConfig()
+        obs_d = policy_obs_dim(8, dual_limit=True)
+        actor = RecurrentTanhGaussianActor(obs_d, rnn_hidden_dim=16, mlp_hidden_dim=16, dual_limit=True).eval()
+        sim = NeubayClosedLoopSimulator(model, rew_art, safety, device=torch.device("cpu"))
+        sp = BrewStylePrior.classic_9bar()
+        b_ctx = build_bean_taste_context(
+            rew_art, BeanPreferenceHistory.empty(), dose_in_g=18.0, target_yield_hint_g=36.0, style_prior=sp
+        )
+        ctxs = [
+            PolicyShotContext("s_fine", "u1", ep_fine, BeanPreferenceHistory.empty(), 0.0, 36.0, b_ctx, 0.0, sp),
+            PolicyShotContext("s_coarse", "u1", ep_coarse, BeanPreferenceHistory.empty(), 0.0, 36.0, b_ctx, 0.0, sp),
+        ]
+        sim_out = sim.rollout_batch(
+            actor,
+            ctxs,
+            rng=np.random.default_rng(7),
+            deterministic=True,
+            seed_prefix_prob=0.0,
+            max_seed_prefix_steps=0,
+            fixed_member_indices=[0, 0],
+        )
+        self.assertEqual(sim_out.safety_violations, 0)
+        # On the exact same actor and same WM member, the coarse puck reaches target yield faster than the fine puck!
+        self.assertLess(float(sim_out.shot_times_s[1]), float(sim_out.shot_times_s[0]))
 
 
 if __name__ == "__main__":

@@ -498,6 +498,161 @@ class PreferenceRewardH3Tests(unittest.TestCase):
             finally:
                 sys.path.remove(str(scripts_dir))
 
+    def test_h3_v2_interaction_prior_factored_grind_nuisance_and_v2_cache_roundtrip(self) -> None:
+        # 1. Zero-trust validation rejects invalid H3-v2 config and partial/corrupt g_int artifact fields.
+        for bad_kwargs in (
+            {"interaction_hidden_dim": 2},
+            {"interaction_hidden_dim": 512},
+            {"nuisance_mode": "unknown_mode"},
+        ):
+            with self.assertRaises(ValueError):
+                PreferenceRewardConfig(**bad_kwargs)  # type: ignore[arg-type]
+
+        # 2. Build synthetic corpus WITH grind metadata (same-grind profile pairs + grind-changed pairs).
+        shots: list[RatedPreferenceShot] = []
+        pairs: list[BeanPreferencePair] = []
+        shot_counter = 0
+        for u_idx in range(6):
+            prefers_turbo = (u_idx % 2 == 0)
+            uid = f"v2_u{u_idx}"
+            bkey = f"v2_bag_{u_idx}"
+            for step in range(6):
+                ts = 50_000 + u_idx * 10_000 + step * 100
+                s_a = f"v2_s_{shot_counter}"; shot_counter += 1
+                s_b = f"v2_s_{shot_counter}"; shot_counter += 1
+                grind_moved = (step % 2 == 1)
+                f_turbo = _synth_features(
+                    ratio=2.6, mean_flow=2.7, peak_p=5.5, conductance=1.15 if not grind_moved else 1.45,
+                    roast_code=1.0, noise_seed=shot_counter * 3,
+                )
+                f_classic = _synth_features(
+                    ratio=1.9, mean_flow=1.1, peak_p=9.0, conductance=0.45,
+                    roast_code=4.0, noise_seed=shot_counter * 3 + 1,
+                )
+                shots.append(RatedPreferenceShot(s_a, uid, bkey, ts - 10, f_turbo, trust_weight=0.5))
+                shots.append(RatedPreferenceShot(s_b, uid, bkey, ts, f_classic, trust_weight=0.5))
+                pairs.append(
+                    BeanPreferencePair(
+                        pair_id=f"v2_p_{u_idx}_{step}",
+                        user_id=uid,
+                        bean_session_key=bkey,
+                        new_shot_id=s_b,
+                        anchor_shot_id=s_a,
+                        label=(-1 if prefers_turbo else 1),
+                        z_margin=2.1,
+                        timestamp=ts,
+                        trust_weight=0.5,
+                        grind_observed=True,
+                        grind_changed=grind_moved,
+                        delta_u_grind=(-0.6 if grind_moved else 0.0),
+                        delta_dose_g=(0.5 if grind_moved else 0.0),
+                    )
+                )
+
+        # 3. Verify schema v2 packed cache round-trip preserves grind metadata identically.
+        with tempfile.TemporaryDirectory() as tmp:
+            c_path = Path(tmp) / "v2_cache.npz"
+            build_packed_preference_cache(shots, pairs, c_path)
+            manifest = json.loads(pref_manifest_path_for(c_path).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema_version"], 2)
+            packed = PackedPreferenceRewardSource(c_path, verify_checksum=True)
+            reloaded_pairs = packed.load_preference_pairs()
+            self.assertEqual(len(reloaded_pairs), len(pairs))
+            self.assertTrue(all(p.grind_observed for p in reloaded_pairs))
+            self.assertTrue(any(p.grind_changed and abs(p.delta_u_grind) > 0.1 for p in reloaded_pairs))
+
+        # 4. Train H3-v2 (interaction MLP + training-only permeability nuisance + learned hist grind weight).
+        cfg = PreferenceRewardConfig(
+            hidden_dim=24,
+            emb_dim=12,
+            dropout=0.05,
+            max_history_pairs=5,
+            epochs=25,
+            batch_size=32,
+            learning_rate=6e-3,
+            cv_folds=3,
+            use_local_override=True,
+            use_interaction_prior=True,
+            interaction_hidden_dim=16,
+            nuisance_mode="permeability",
+            use_hist_grind_weight=True,
+            device="cpu",
+            seed=23,
+        )
+        trainer = PreferenceRewardTrainer(cfg)
+        artifact, metrics = trainer.train_and_evaluate(shots, pairs)
+        self.assertTrue(artifact.has_interaction_prior)
+        self.assertEqual(artifact.interaction_hidden_dim, 16)
+        self.assertEqual(metrics.unseen_user_count, 6)
+
+        # Masked tracking-error feature (idx 20) must have strictly zero column in g_int and zero score effect!
+        track_idx = REWARD_FEATURE_NAMES.index("pressure_tracking_error_bar")
+        assert artifact.g_int_fc1_weight is not None
+        self.assertTrue(all(row[track_idx] == 0.0 for row in artifact.g_int_fc1_weight))
+        base_f = _synth_features(ratio=2.2, mean_flow=1.8, peak_p=7.0, conductance=0.7, roast_code=2.0, noise_seed=777)
+        v_lo = list(base_f.values); v_hi = list(base_f.values)
+        v_lo[track_idx] = 0.0; v_hi[track_idx] = 12.0
+        self.assertEqual(
+            artifact.score(RewardShotFeatures(tuple(v_lo)), BeanPreferenceHistory.empty()),
+            artifact.score(RewardShotFeatures(tuple(v_hi)), BeanPreferenceHistory.empty()),
+        )
+
+        # Exact PyTorch-vs-NumPy parity (cold & warm) and strict antisymmetry with g_int active!
+        pt_mod = NeuralKernelPreferenceGP.from_artifact(artifact, device="cpu")
+        self.assertTrue(pt_mod.use_interaction_prior)
+        self.assertFalse(pt_mod.use_nuisance)  # nuisance head dropped cleanly at export
+        q_a = _synth_features(ratio=2.6, mean_flow=2.6, peak_p=5.5, conductance=1.1, roast_code=1.0, noise_seed=801)
+        q_b = _synth_features(ratio=1.9, mean_flow=1.1, peak_p=9.0, conductance=0.45, roast_code=4.0, noise_seed=802)
+        hist = BeanPreferenceHistory(
+            comparisons=(HistoricalPreferenceObservation(q_a, q_b, confidence=1.1),),
+            prior_shot_features=(q_a, q_b),
+        )
+        med = np.asarray(artifact.feature_median, dtype=np.float32)
+        sc = np.asarray(artifact.feature_scale, dtype=np.float32)
+        xa_s = standardize_reward_features(q_a.as_array()[None, :], med, sc)
+        xb_s = standardize_reward_features(q_b.as_array()[None, :], med, sc)
+        xm_s = 0.5 * (xa_s + xb_s)
+        with torch.no_grad():
+            pt_cold = float(
+                pt_mod.score_batch(
+                    torch.from_numpy(xa_s),
+                    torch.zeros_like(torch.from_numpy(xm_s)),
+                    torch.zeros(1),
+                    torch.zeros((1, 1, REWARD_FEATURE_DIM)),
+                    torch.zeros((1, 1, REWARD_FEATURE_DIM)),
+                    torch.zeros((1, 1)),
+                    torch.zeros((1, 1)),
+                ).item()
+                / artifact.temperature
+            )
+            pt_warm = float(
+                pt_mod.score_batch(
+                    torch.from_numpy(xa_s),
+                    torch.from_numpy(xm_s),
+                    torch.ones(1),
+                    torch.from_numpy(xa_s[None, ...]),
+                    torch.from_numpy(xb_s[None, ...]),
+                    torch.full((1, 1), 1.1),
+                    torch.ones((1, 1)),
+                ).item()
+                / artifact.temperature
+            )
+        self.assertAlmostEqual(pt_cold, artifact.score(q_a, BeanPreferenceHistory.empty()), places=4)
+        self.assertAlmostEqual(pt_warm, artifact.score(q_a, hist), places=4)
+        p_ab = artifact.compare_probability(q_a, q_b, hist)
+        p_ba = artifact.compare_probability(q_b, q_a, hist)
+        self.assertAlmostEqual(p_ab + p_ba, 1.0, places=7)
+
+        # JSON round-trip preserves g_int identically, and partial g_int payload is rejected.
+        d_v2 = json.loads(json.dumps(artifact.to_dict()))
+        rel_v2 = PreferenceRewardArtifact.from_dict(d_v2)
+        self.assertTrue(rel_v2.has_interaction_prior)
+        self.assertAlmostEqual(rel_v2.score(q_a, hist), artifact.score(q_a, hist), places=7)
+        d_partial = dict(d_v2)
+        d_partial.pop("g_int_fc2_bias")
+        with self.assertRaises(ValueError):
+            PreferenceRewardArtifact.from_dict(d_partial)
+
 
 if __name__ == "__main__":
     unittest.main()

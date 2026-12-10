@@ -64,6 +64,7 @@ ACTOR_FLAG_DEEPSETS = 0x0010
 ACTOR_FLAG_DEEPSETS_H3_ONLY = 0x0020
 ACTOR_FLAG_INT8_PER_CHANNEL = 0x0040
 H3_FLAG_USE_LOCAL_OVERRIDE = 0x0002
+H3_FLAG_HAS_INTERACTION_PRIOR = 0x0004
 
 ACTOR_QUANT_FP32 = "fp32"
 ACTOR_QUANT_INT8_PER_CHANNEL = "int8_per_channel"
@@ -73,6 +74,7 @@ MAX_INT8_ROW_SCALE = 1.0e6
 ACTOR_META_STRUCT = struct.Struct("<6I10f4I")  # 80 bytes
 ACTOR_DEEPSETS_META_STRUCT = struct.Struct("<2I")  # 8 bytes: history_set_hidden_dim, history_set_out_dim
 H3_META_STRUCT = struct.Struct("<4I5f")        # 36 bytes
+H3_INT_META_STRUCT = struct.Struct("<I")       # 4 bytes: interaction_hidden_dim
 
 MAX_ACTOR_BIN_BYTES = 2 * 1024 * 1024  # 2 MiB hard zero-trust ceiling
 MAX_H3_BIN_BYTES = 512 * 1024          # 512 KiB hard zero-trust ceiling
@@ -480,6 +482,8 @@ def encode_h3_bin(
 ) -> bytes:
     """Serialize a validated `PreferenceRewardArtifact` into compact little-endian `H3R1` binary."""
     flags = H3_FLAG_USE_LOCAL_OVERRIDE if artifact.use_local_override else 0
+    if artifact.has_interaction_prior:
+        flags |= H3_FLAG_HAS_INTERACTION_PRIOR
     d = REWARD_FEATURE_DIM
     h = artifact.hidden_dim
     e = artifact.emb_dim
@@ -508,6 +512,19 @@ def encode_h3_bin(
         _pack_f32(np.asarray(artifact.phi_fc2_weight, dtype=np.float32), (e, h), "phi_fc2_weight"),
         _pack_f32(np.asarray(artifact.phi_fc2_bias, dtype=np.float32), (e,), "phi_fc2_bias"),
     ]
+    if artifact.has_interaction_prior:
+        h_int = artifact.interaction_hidden_dim
+        chunks.extend(
+            [
+                H3_INT_META_STRUCT.pack(int(h_int)),
+                _pack_f32(np.asarray(artifact.g_int_fc1_weight, dtype=np.float32), (h_int, d), "g_int_fc1_weight"),
+                _pack_f32(np.asarray(artifact.g_int_fc1_bias, dtype=np.float32), (h_int,), "g_int_fc1_bias"),
+                _pack_f32(np.asarray(artifact.g_int_ln_weight, dtype=np.float32), (h_int,), "g_int_ln_weight"),
+                _pack_f32(np.asarray(artifact.g_int_ln_bias, dtype=np.float32), (h_int,), "g_int_ln_bias"),
+                _pack_f32(np.asarray(artifact.g_int_fc2_weight, dtype=np.float32), (h_int,), "g_int_fc2_weight"),
+                _pack_f32(np.asarray([float(artifact.g_int_fc2_bias or 0.0)], dtype=np.float32), (1,), "g_int_fc2_bias"),
+            ]
+        )
     payload = b"".join(chunks)
     if HEADER_SIZE + len(payload) + ED25519_SIGNATURE_BYTES > MAX_H3_BIN_BYTES:
         raise ValueError("H3 binary exceeds ESP32 size budget")
@@ -528,7 +545,7 @@ def decode_h3_bin(
         public_key=public_key,
         require_signature=require_signature,
     )
-    known_flags = FLAG_SIGNED | H3_FLAG_USE_LOCAL_OVERRIDE
+    known_flags = FLAG_SIGNED | H3_FLAG_USE_LOCAL_OVERRIDE | H3_FLAG_HAS_INTERACTION_PRIOR
     if flags & ~known_flags:
         raise ValueError(f"unsupported H3R1 flags: 0x{flags:x}")
     if len(payload) < H3_META_STRUCT.size:
@@ -551,6 +568,22 @@ def decode_h3_bin(
     ln_b, offset = _unpack_f32(payload, offset, (h,), "phi_ln_bias")
     w2, offset = _unpack_f32(payload, offset, (e, h), "phi_fc2_weight")
     b2, offset = _unpack_f32(payload, offset, (e,), "phi_fc2_bias")
+    iw1 = ib1 = iln_w = iln_b = iw2 = None
+    ib2: float | None = None
+    if flags & H3_FLAG_HAS_INTERACTION_PRIOR:
+        if offset + H3_INT_META_STRUCT.size > len(payload):
+            raise ValueError("H3R1 payload truncated before interaction prior header")
+        (h_int,) = H3_INT_META_STRUCT.unpack_from(payload, offset)
+        offset += H3_INT_META_STRUCT.size
+        if int(h_int) < 4 or int(h_int) > 256:
+            raise ValueError("H3R1 interaction_hidden_dim out of bounds")
+        iw1, offset = _unpack_f32(payload, offset, (int(h_int), d), "g_int_fc1_weight")
+        ib1, offset = _unpack_f32(payload, offset, (int(h_int),), "g_int_fc1_bias")
+        iln_w, offset = _unpack_f32(payload, offset, (int(h_int),), "g_int_ln_weight")
+        iln_b, offset = _unpack_f32(payload, offset, (int(h_int),), "g_int_ln_bias")
+        iw2, offset = _unpack_f32(payload, offset, (int(h_int),), "g_int_fc2_weight")
+        ib2_arr, offset = _unpack_f32(payload, offset, (1,), "g_int_fc2_bias")
+        ib2 = float(ib2_arr[0])
     if offset != len(payload):
         raise ValueError("H3R1 payload has trailing unread bytes")
 
@@ -573,6 +606,12 @@ def decode_h3_bin(
         use_local_override=bool(flags & H3_FLAG_USE_LOCAL_OVERRIDE),
         prior_strength=float(ps),
         local_prior_decay=float(lpd),
+        g_int_fc1_weight=(tuple(tuple(float(x) for x in row) for row in iw1) if iw1 is not None else None),
+        g_int_fc1_bias=(tuple(float(v) for v in ib1) if ib1 is not None else None),
+        g_int_ln_weight=(tuple(float(v) for v in iln_w) if iln_w is not None else None),
+        g_int_ln_bias=(tuple(float(v) for v in iln_b) if iln_b is not None else None),
+        g_int_fc2_weight=(tuple(float(v) for v in iw2) if iw2 is not None else None),
+        g_int_fc2_bias=ib2,
     )
 
 
