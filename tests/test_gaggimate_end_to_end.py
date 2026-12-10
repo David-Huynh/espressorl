@@ -11,7 +11,6 @@ from espresso_rl.adapters.sqlite_repositories import (
     SQLiteRecommendationRepository,
     SQLiteShotRepository,
     SQLiteStore,
-    SQLiteUploadQueueRepository,
 )
 from espresso_rl.application.cpbo_runtime import CPBORuntimeBridge, strict_context_from_shot
 from espresso_rl.application.preference_optimization import ConsecutivePreferenceOptimizationService
@@ -137,11 +136,9 @@ class GaggimateEndToEndTests(unittest.TestCase):
 
                 shots = SQLiteShotRepository(store)
                 recommendations = SQLiteRecommendationRepository(store)
-                uploads = SQLiteUploadQueueRepository(store)
                 service = EspressoRLService(
                     shots,
                     recommendations,
-                    upload_queue=uploads,
                     clock=clock,
                 )
                 cpbo_repository = SQLitePreferentialOptimizationRepository(store)
@@ -158,7 +155,6 @@ class GaggimateEndToEndTests(unittest.TestCase):
                     shots,
                     service.persist_generated_recommendation,
                     strict_context_from_shot,
-                    service.enqueue_comparison_upload,
                     comparison_mode=ComparisonMode.BEST_INCUMBENT,
                 )
                 transport = FakeTransport()
@@ -193,7 +189,6 @@ class GaggimateEndToEndTests(unittest.TestCase):
                     Config(mqtt_host="localhost", data_dir=Path(tmp), install_id="install_1"),
                     on_shot=coordinator.handle_shot,
                     on_correction=lambda event: None,
-                    on_upload_maintenance=lambda event: None,
                     on_decision=lambda event: None,
                     on_apply=lambda event: None,
                     on_machine_state=coordinator.handle_machine_state,
@@ -201,11 +196,7 @@ class GaggimateEndToEndTests(unittest.TestCase):
                 )
                 client._client = transport  # type: ignore[assignment]
 
-                candidate = _shot_payload(
-                    "shot_2",
-                    grind=3.0,
-                    community_upload_enabled=True,
-                )
+                candidate = _shot_payload("shot_2", grind=3.0)
                 candidate.pop("dose_in_g")
                 candidate["dose_observed"] = False
                 candidate["dose_target_confirmed"] = True
@@ -214,7 +205,7 @@ class GaggimateEndToEndTests(unittest.TestCase):
                 )
                 self.assertTrue(historical_candidate.stored)
 
-                baseline = _shot_payload("shot_1", grind=2.0, community_upload_enabled=True)
+                baseline = _shot_payload("shot_1", grind=2.0)
                 baseline.pop("dose_in_g")
                 baseline["dose_observed"] = False
                 baseline["dose_target_confirmed"] = True
@@ -330,9 +321,6 @@ class GaggimateEndToEndTests(unittest.TestCase):
                 comparisons = cpbo_repository.list_comparisons(first.optimization_run_id)  # type: ignore[union-attr]
                 self.assertEqual(len(comparisons), 1)
                 self.assertEqual(comparisons[0].label.value, "new_better")
-                from espresso_rl.domain.models import UploadQueueStatus
-
-                self.assertEqual(uploads.count_by_status().get(UploadQueueStatus.PENDING), 5)
                 recommendation_payloads = [
                     json.loads(payload)
                     for topic, payload, _, _ in transport.published

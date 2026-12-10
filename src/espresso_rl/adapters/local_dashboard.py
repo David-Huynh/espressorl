@@ -5,7 +5,6 @@ import threading
 from typing import Any
 
 from espresso_rl.application.local_data import LocalDataService
-from espresso_rl.application.upload_maintenance import UploadQueueMaintenanceService
 from espresso_rl.ports.grinder_catalog import GrinderCatalogPort
 
 
@@ -27,7 +26,6 @@ SECURITY_HEADERS = {
 
 def create_local_dashboard_app(
     service: LocalDataService,
-    upload_maintenance: UploadQueueMaintenanceService,
     local_token: str,
     *,
     grinder_catalog: GrinderCatalogPort | None = None,
@@ -106,33 +104,11 @@ def create_local_dashboard_app(
     def delete_shot(shot_id: str, payload: dict[str, Any] | None = None) -> dict:
         return service.delete_shot(shot_id, dry_run=_dry_run(payload)).to_dict()
 
-    @app.post("/api/upload/rejected/purge", dependencies=[Depends(require_local)])
-    def purge_rejected_uploads(payload: dict[str, Any] | None = None) -> dict:
-        result = upload_maintenance.purge_rejected(
-            limit=_limit(payload, default=100, maximum=500),
-            local_record_id=_optional_string(payload, "local_record_id"),
-        )
-        return {
-            "action": "purge_rejected_upload_queue",
-            "result": result.__dict__,
-        }
-
-    @app.post("/api/upload/rejected/requeue", dependencies=[Depends(require_local)])
-    def requeue_rejected_uploads(payload: dict[str, Any] | None = None) -> dict:
-        result = upload_maintenance.requeue_valid_rejected(
-            limit=_limit(payload, default=25, maximum=500),
-        )
-        return {
-            "action": "requeue_valid_rejected_uploads",
-            "result": result.__dict__,
-        }
-
     return app
 
 
 def start_local_dashboard(
     service: LocalDataService,
-    upload_maintenance: UploadQueueMaintenanceService,
     *,
     local_token: str,
     host: str,
@@ -144,7 +120,6 @@ def start_local_dashboard(
 
     app = create_local_dashboard_app(
         service,
-        upload_maintenance,
         local_token,
         grinder_catalog=grinder_catalog,
     )
@@ -271,12 +246,6 @@ _DASHBOARD_HTML = """
       <p class="muted">Reset BO keeps history but excludes this context from local optimization. Purge useless deletes only shots already excluded from BO or classified as non-espresso.</p>
     </section>
     <section>
-      <h2>Upload Queue</h2>
-      <button onclick="uploadAction('/api/upload/rejected/requeue')">Retry Valid Rejected Uploads</button>
-      <button onclick="uploadAction('/api/upload/rejected/purge')">Clean Rejected Upload Queue</button>
-      <p class="muted">Cleaning rejected uploads may delete linked local shots only when those shots are already useless for local optimization.</p>
-    </section>
-    <section>
       <h2>Contexts</h2>
       <div id="contexts" class="grid"></div>
     </section>
@@ -340,9 +309,6 @@ _DASHBOARD_HTML = """
     function purgeAll(dryRun) {
       postJson('/api/purge-useless', {dry_run: dryRun, limit: 1000});
     }
-    function uploadAction(path) {
-      postJson(path, {limit: 500});
-    }
     function renderStatus(data) {
       const contexts = data.contexts || [];
       document.getElementById('contextSelect').innerHTML = contexts
@@ -360,7 +326,6 @@ _DASHBOARD_HTML = """
           <div class="muted">latest ${formatTime(c.latest_shot_at)}</div>
           <span class="pill">shots ${c.shot_count}</span>
           <span class="pill ${c.eligible_shot_count ? 'good' : 'warn'}">eligible ${c.eligible_shot_count}</span>
-          <span class="pill ${c.rejected_upload_count ? 'bad' : ''}">rejected uploads ${c.rejected_upload_count}</span>
         </div>`).join('');
       const rows = (data.recent_shots || []).map(s => `
         <tr>
@@ -368,7 +333,6 @@ _DASHBOARD_HTML = """
           <td>${escapeHtml(s.bean_context_id || '')}<br><span class="muted">${escapeHtml(s.grinder_context_id || '')}</span></td>
           <td>${escapeHtml(s.shot_type || '')}<br>${num(s.shot_time_s)}s ${num(s.beverage_out_g)}g</td>
           <td><span class="pill ${s.included_in_optimizer ? 'good' : 'warn'}">${s.included_in_optimizer ? 'BO included' : 'not BO'}</span>
-              ${s.rejected_upload ? '<span class="pill bad">rejected upload</span>' : ''}
               ${s.profile_flow_masked ? '<span class="pill warn">flow masked</span>' : ''}</td>
           <td>
             <button data-shot-action="exclude" data-shot-id="${escapeAttr(s.shot_id)}">Exclude</button>

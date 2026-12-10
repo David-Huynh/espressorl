@@ -11,19 +11,14 @@ from espresso_rl.adapters.sqlite_repositories import (
     SQLiteRecommendationRepository,
     SQLiteShotRepository,
     SQLiteStore,
-    SQLiteUploadQueueRepository,
     _shot_to_row,
 )
-from espresso_rl.config import Config
 from espresso_rl.domain.models import (
     Recommendation,
     RecommendationMode,
     RecommendationStatus,
     ShotRecord,
-    UploadQueueItem,
-    UploadQueueStatus,
 )
-from espresso_rl.main import upload_queue_for_service
 from espresso_rl.domain.taste_goal import TasteGoal
 
 
@@ -79,53 +74,23 @@ class SQLiteAndBoundaryTests(unittest.TestCase):
         self.assertNotIn("human_rating", row)
         self.assertNotIn("reward", row)
 
-    def test_upload_queue_tracks_retry_state(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            with SQLiteStore(Path(tmp) / "espresso.db") as store:
-                queue = SQLiteUploadQueueRepository(store)
-                queue.enqueue(_upload())
-                ready = queue.list_ready(now=10, limit=10)
-                self.assertEqual([item.upload_id for item in ready], ["upload_1"])
-                queue.update_status(
-                    "upload_1",
-                    UploadQueueStatus.FAILED,
-                    now=10,
-                    next_retry_at=30,
-                    error_message="offline",
-                )
-                self.assertEqual(queue.count_by_status(), {UploadQueueStatus.FAILED: 1})
-                self.assertEqual(queue.list_ready(now=20, limit=10), [])
-                self.assertEqual(len(queue.list_ready(now=30, limit=10)), 1)
+    def test_sqlite_drops_legacy_upload_queue_table_on_startup(self) -> None:
+        import sqlite3
 
-    def test_admin_role_never_pushes_to_public_upload_queue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            with SQLiteStore(Path(tmp) / "espresso.db") as store:
-                queue = SQLiteUploadQueueRepository(store)
-                config = Config(
-                    mqtt_host="localhost",
-                    deployment_role="admin",
-                    storage_backend="postgres",
-                    postgres_dsn="postgresql://example.invalid/db",
-                    data_dir=Path(tmp),
-                )
-                self.assertIsNone(upload_queue_for_service(config, queue))
-
-    def test_postgres_schema_is_preference_only_and_algorithm_neutral(self) -> None:
-        schema = (
-            Path(__file__).parents[1]
-            / "src"
-            / "espresso_rl"
-            / "adapters"
-            / "postgres_schema.sql"
-        ).read_text(encoding="utf-8")
-        self.assertIn("CREATE TABLE IF NOT EXISTS community_validated_shots", schema)
-        self.assertIn("CREATE TABLE IF NOT EXISTS community_comparisons", schema)
-        self.assertIn("CREATE TABLE IF NOT EXISTS cpbo_comparisons", schema)
-        self.assertIn("dose_target_g DOUBLE PRECISION", schema)
-        self.assertNotIn("human_rating", schema)
-        self.assertNotIn("taste_tags_json", schema)
-        self.assertNotIn("dreamer_shadow", schema)
-        self.assertNotIn("training_dataset", schema)
+            db_path = Path(tmp) / "espresso.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("CREATE TABLE upload_queue (upload_id TEXT PRIMARY KEY)")
+            conn.commit()
+            conn.close()
+            with SQLiteStore(db_path) as store:
+                tables = {
+                    row["name"]
+                    for row in store.conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                self.assertNotIn("upload_queue", tables)
 
     def test_core_layers_do_not_import_adapters_or_infrastructure(self) -> None:
         package = Path(__file__).parents[1] / "src" / "espresso_rl"
@@ -212,19 +177,6 @@ def _recommendation() -> Recommendation:
         confidence=0.5,
         reason="test",
         status=RecommendationStatus.PENDING,
-    )
-
-
-def _upload() -> UploadQueueItem:
-    return UploadQueueItem(
-        upload_id="upload_1",
-        local_record_type="shot",
-        local_record_id="shot_1",
-        payload_hash="a" * 64,
-        payload_json='{"event_type":"shot_record"}',
-        status=UploadQueueStatus.PENDING,
-        created_at=1,
-        updated_at=1,
     )
 
 

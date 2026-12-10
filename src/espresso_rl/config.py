@@ -34,35 +34,7 @@ class Config:
     initial_target_yield_g: float = 36.0
     optimizer_mode: str = DEFAULT_OPTIMIZER_MODE
     cpbo: CPBOConfig = field(default_factory=application_cpbo_config)
-    community_upload_enabled: bool = False
-    supabase_registration_url: str = ""
-    supabase_ingest_url: str = ""
-    upload_secret: str = ""
-    upload_token_id: str = ""
-    upload_auth_scheme: str = "hmac"
-    upload_ed25519_public_key: str = ""
-    upload_ed25519_private_seed: str = ""
-    upload_worker_interval_s: float = 30.0
-    upload_max_payload_bytes: int = 131_072
-    storage_backend: str = "sqlite"
-    postgres_dsn: str = ""
-    deployment_role: str = "public"
-    admin_collector_enabled: bool = False
-    supabase_rest_url: str = ""
-    supabase_service_role_key: str = ""
-    admin_collector_id: str = "espresso-rl-admin"
-    admin_collector_lease_seconds: int = 300
-    admin_collector_interval_s: float = 30.0
-    admin_collector_batch_size: int = 100
-    admin_source_purge_enabled: bool = True
-    admin_source_mirrored_retention_days: int = 1
-    admin_source_rejected_retention_days: int = 30
-    admin_source_failed_retention_days: int = 90
     build_git_sha: str = ""
-    admin_dashboard_enabled: bool = False
-    admin_dashboard_host: str = "0.0.0.0"
-    admin_dashboard_port: int = 8080
-    admin_dashboard_token: str = ""
     local_dashboard_enabled: bool = False
     local_dashboard_host: str = "0.0.0.0"
     local_dashboard_port: int = 8081
@@ -74,19 +46,9 @@ class Config:
 
     def __post_init__(self) -> None:
         self.optimizer_mode = normalize_optimizer_mode(self.optimizer_mode)
-        for field_name in (
-            "admin_source_mirrored_retention_days",
-            "admin_source_rejected_retention_days",
-            "admin_source_failed_retention_days",
-        ):
-            if getattr(self, field_name) < 1:
-                raise ValueError(f"{field_name} must be at least 1")
 
     def now(self) -> int:
         return int(time.time())
-
-    def should_enqueue_community_uploads(self) -> bool:
-        return self.community_upload_enabled and self.deployment_role != "admin"
 
     @classmethod
     def load(cls) -> "Config":
@@ -108,20 +70,6 @@ class Config:
             initial_relative_grind_steps_from_reference = raw_steps
         if initial_relative_grind_um_from_reference == 0.0 and initial_relative_grind_steps_from_reference:
             initial_relative_grind_um_from_reference = initial_relative_grind_steps_from_reference * microns_per_step
-
-        storage_backend = str(
-            opts.get("storage_backend", os.getenv("ESPRESSORL_STORAGE_BACKEND", "sqlite"))
-        ).lower()
-        deployment_role = str(
-            opts.get(
-                "deployment_role",
-                os.getenv("ESPRESSORL_DEPLOYMENT_ROLE", "public"),
-            )
-        ).lower()
-        if storage_backend not in {"postgres", "sqlite"}:
-            raise ValueError("storage_backend must be 'postgres' or 'sqlite'")
-        if deployment_role not in {"public", "admin"}:
-            raise ValueError("deployment_role must be 'public' or 'admin'")
 
         return cls(
             mqtt_host=opts.get("mqtt_host", os.getenv("MQTT_HOST", "localhost")),
@@ -146,118 +94,7 @@ class Config:
                 )
             ),
             cpbo=cpbo_config_from_dict(opts.get("cpbo")),
-            community_upload_enabled=bool(opts.get("community_upload_enabled", False)),
-            supabase_registration_url=_option_string_or_env(
-                opts,
-                "supabase_registration_url",
-                "ESPRESSORL_SUPABASE_REGISTRATION_URL",
-            ),
-            supabase_ingest_url=_option_string_or_env(
-                opts,
-                "supabase_ingest_url",
-                "ESPRESSORL_SUPABASE_INGEST_URL",
-            ),
-            upload_secret=_option_string_or_env(opts, "upload_secret", "ESPRESSORL_UPLOAD_SECRET"),
-            upload_token_id=_option_string_or_env(opts, "upload_token_id", "ESPRESSORL_UPLOAD_TOKEN_ID"),
-            upload_auth_scheme=_option_string_or_env(
-                opts, "upload_auth_scheme", "ESPRESSORL_UPLOAD_AUTH_SCHEME"
-            )
-            or "hmac",
-            upload_ed25519_public_key=_option_string_or_env(
-                opts, "upload_ed25519_public_key", "ESPRESSORL_UPLOAD_ED25519_PUBLIC_KEY"
-            ),
-            upload_ed25519_private_seed=_option_string_or_env(
-                opts, "upload_ed25519_private_seed", "ESPRESSORL_UPLOAD_ED25519_PRIVATE_SEED"
-            ),
-            upload_worker_interval_s=float(opts.get("upload_worker_interval_s", 30.0)),
-            upload_max_payload_bytes=int(opts.get("upload_max_payload_bytes", 131_072)),
-            storage_backend=storage_backend,
-            postgres_dsn=_option_string_or_env(opts, "postgres_dsn", "ESPRESSORL_POSTGRES_DSN"),
-            deployment_role=deployment_role,
-            admin_collector_enabled=bool(
-                opts.get(
-                    "admin_collector_enabled",
-                    os.getenv("ESPRESSORL_ADMIN_COLLECTOR_ENABLED", "").lower()
-                    in {"1", "true", "yes"},
-                )
-            ),
-            supabase_rest_url=_option_string_or_env(
-                opts,
-                "supabase_rest_url",
-                "ESPRESSORL_SUPABASE_REST_URL",
-            ),
-            supabase_service_role_key=_option_string_or_env(
-                opts,
-                "supabase_service_role_key",
-                "ESPRESSORL_SUPABASE_SERVICE_ROLE_KEY",
-            ),
-            admin_collector_id=opts.get(
-                "admin_collector_id",
-                os.getenv("ESPRESSORL_ADMIN_COLLECTOR_ID", "espresso-rl-admin"),
-            ),
-            admin_collector_lease_seconds=int(
-                opts.get(
-                    "admin_collector_lease_seconds",
-                    os.getenv("ESPRESSORL_ADMIN_COLLECTOR_LEASE_SECONDS", 300),
-                )
-            ),
-            admin_collector_interval_s=float(
-                opts.get(
-                    "admin_collector_interval_s",
-                    os.getenv("ESPRESSORL_ADMIN_COLLECTOR_INTERVAL_S", 30.0),
-                )
-            ),
-            admin_collector_batch_size=int(
-                opts.get(
-                    "admin_collector_batch_size",
-                    os.getenv("ESPRESSORL_ADMIN_COLLECTOR_BATCH_SIZE", 100),
-                )
-            ),
-            admin_source_purge_enabled=bool(
-                opts.get(
-                    "admin_source_purge_enabled",
-                    os.getenv("ESPRESSORL_ADMIN_SOURCE_PURGE_ENABLED", "true").lower()
-                    in {"1", "true", "yes"},
-                )
-            ),
-            admin_source_mirrored_retention_days=int(
-                opts.get(
-                    "admin_source_mirrored_retention_days",
-                    os.getenv("ESPRESSORL_ADMIN_SOURCE_MIRRORED_RETENTION_DAYS", 1),
-                )
-            ),
-            admin_source_rejected_retention_days=int(
-                opts.get(
-                    "admin_source_rejected_retention_days",
-                    os.getenv("ESPRESSORL_ADMIN_SOURCE_REJECTED_RETENTION_DAYS", 30),
-                )
-            ),
-            admin_source_failed_retention_days=int(
-                opts.get(
-                    "admin_source_failed_retention_days",
-                    os.getenv("ESPRESSORL_ADMIN_SOURCE_FAILED_RETENTION_DAYS", 90),
-                )
-            ),
             build_git_sha=_option_string_or_env(opts, "build_git_sha", "ESPRESSORL_BUILD_GIT_SHA"),
-            admin_dashboard_enabled=bool(
-                opts.get(
-                    "admin_dashboard_enabled",
-                    os.getenv("ESPRESSORL_ADMIN_DASHBOARD_ENABLED", "").lower()
-                    in {"1", "true", "yes"},
-                )
-            ),
-            admin_dashboard_host=opts.get(
-                "admin_dashboard_host",
-                os.getenv("ESPRESSORL_ADMIN_DASHBOARD_HOST", "0.0.0.0"),
-            ),
-            admin_dashboard_port=int(
-                opts.get("admin_dashboard_port", os.getenv("ESPRESSORL_ADMIN_DASHBOARD_PORT", 8080))
-            ),
-            admin_dashboard_token=_option_string_or_env(
-                opts,
-                "admin_dashboard_token",
-                "ESPRESSORL_ADMIN_DASHBOARD_TOKEN",
-            ),
             local_dashboard_enabled=bool(
                 opts.get(
                     "local_dashboard_enabled",

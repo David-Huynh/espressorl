@@ -36,7 +36,6 @@
   "shot_type": "espresso",
   "utility": false,
   "local_optimization_enabled": true,
-  "community_upload_enabled": true,
   "exclude_from_local_optimization": false,
   "optimization_weight": 1.0,
   "rating_prompt_allowed": true,

@@ -29,8 +29,6 @@ from espresso_rl.domain.models import (
     RecommendationStatus,
     ShotRecord,
     ShotType,
-    UploadQueueItem,
-    UploadQueueStatus,
 )
 from espresso_rl.domain.cpbo import (
     OptimizationRun,
@@ -276,24 +274,7 @@ class SQLiteStore:
                 ON actor_taste_comparisons (install_id, machine_id, bean_context_id, created_at);
             """
         )
-        self.conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS upload_queue (
-                upload_id TEXT PRIMARY KEY,
-                local_record_type TEXT NOT NULL,
-                local_record_id TEXT NOT NULL,
-                payload_hash TEXT NOT NULL,
-                payload_json TEXT NOT NULL DEFAULT '{}',
-                status TEXT NOT NULL,
-                attempt_count INTEGER NOT NULL,
-                last_attempt_at INTEGER,
-                next_retry_at INTEGER,
-                error_message TEXT,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )
-            """
-        )
+        self.conn.execute("DROP TABLE IF EXISTS upload_queue")
         self.conn.execute("DROP TABLE IF EXISTS dreamer_shadow_quality_reports")
         self.conn.execute("DROP TABLE IF EXISTS dreamer_shadow_evaluations")
         for legacy_scalar_column in (
@@ -307,7 +288,6 @@ class SQLiteStore:
             "rating_prompt_allowed",
         ):
             self._drop_column_if_exists("shots", legacy_scalar_column)
-        self._ensure_column("upload_queue", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
         self._ensure_column("recommendations", "apply_status", "TEXT NOT NULL DEFAULT 'unknown'")
         self._ensure_column("recommendations", "apply_acknowledged_at", "INTEGER")
         self._ensure_column("recommendations", "applied_fields_json", "TEXT NOT NULL DEFAULT '{}'")
@@ -426,12 +406,6 @@ class SQLiteStore:
                 install_id, machine_id, bean_context_id, grinder_context_id,
                 taste_goal_fingerprint, created_at DESC
             )
-            """
-        )
-        self.conn.execute(
-            """
-            CREATE INDEX IF NOT EXISTS idx_upload_queue_record
-            ON upload_queue (local_record_type, local_record_id)
             """
         )
         self.conn.executescript(
@@ -1526,7 +1500,6 @@ class SQLiteLocalDataRepository:
             (install_id, machine_id, limit),
         ).fetchall()
         shots = list(reversed([_row_to_shot(row) for row in rows]))
-        _mark_rejected_uploads_sqlite(self._store.conn, shots)
         return shots
 
     def delete_shot(
@@ -1546,30 +1519,15 @@ class SQLiteLocalDataRepository:
                 (install_id, machine_id, shot_id),
             ).fetchone()["count"]
         )
-        upload_count = 0
-        if shot_count:
-            upload_count = int(
-                self._store.conn.execute(
-                    """
-                    SELECT COUNT(*) AS count FROM upload_queue
-                    WHERE local_record_type='shot' AND local_record_id=?
-                    """,
-                    (shot_id,),
-                ).fetchone()["count"]
-            )
         if dry_run:
-            return {"shots": shot_count, "upload_queue": upload_count}
+            return {"shots": shot_count}
         if shot_count:
-            self._store.conn.execute(
-                "DELETE FROM upload_queue WHERE local_record_type='shot' AND local_record_id=?",
-                (shot_id,),
-            )
             self._store.conn.execute(
                 "DELETE FROM shots WHERE install_id=? AND machine_id=? AND shot_id=?",
                 (install_id, machine_id, shot_id),
             )
         self._store.conn.commit()
-        return {"shots": shot_count, "upload_queue": upload_count}
+        return {"shots": shot_count}
 
     def exclude_shot_from_optimization(
         self,
@@ -1641,20 +1599,15 @@ class SQLiteLocalDataRepository:
             tuple(params),
         ).fetchall()
         shot_ids = [row["shot_id"] for row in rows]
-        upload_count = _count_upload_queue_for_shots_sqlite(self._store.conn, shot_ids)
         if dry_run:
-            return {"shots": len(shot_ids), "upload_queue": upload_count}
+            return {"shots": len(shot_ids)}
         for shot_id in shot_ids:
-            self._store.conn.execute(
-                "DELETE FROM upload_queue WHERE local_record_type='shot' AND local_record_id=?",
-                (shot_id,),
-            )
             self._store.conn.execute(
                 "DELETE FROM shots WHERE shot_id=? AND install_id=? AND machine_id=?",
                 (shot_id, install_id, machine_id),
             )
         self._store.conn.commit()
-        return {"shots": len(shot_ids), "upload_queue": upload_count}
+        return {"shots": len(shot_ids)}
 
     def reset_optimizer_context(
         self,
@@ -1744,27 +1697,11 @@ class SQLiteLocalDataRepository:
         ).fetchall()
         shot_ids = [row["shot_id"] for row in shot_rows]
         recommendation_ids = [row["recommendation_id"] for row in recommendation_rows]
-        upload_count = _count_upload_queue_for_records_sqlite(
-            self._store.conn,
-            shot_ids=shot_ids,
-            recommendation_ids=recommendation_ids,
-        )
         if dry_run:
             return {
                 "shots": len(shot_ids),
                 "recommendations": len(recommendation_ids),
-                "upload_queue": upload_count,
             }
-        for shot_id in shot_ids:
-            self._store.conn.execute(
-                "DELETE FROM upload_queue WHERE local_record_type='shot' AND local_record_id=?",
-                (shot_id,),
-            )
-        for recommendation_id in recommendation_ids:
-            self._store.conn.execute(
-                "DELETE FROM upload_queue WHERE local_record_type='recommendation' AND local_record_id=?",
-                (recommendation_id,),
-            )
         self._store.conn.execute(
             "DELETE FROM recommendations WHERE install_id=? AND machine_id=?",
             (install_id, machine_id),
@@ -1777,7 +1714,6 @@ class SQLiteLocalDataRepository:
         return {
             "shots": len(shot_ids),
             "recommendations": len(recommendation_ids),
-            "upload_queue": upload_count,
         }
 
 
@@ -1941,280 +1877,6 @@ class SQLiteRecommendationRepository:
             tuple(params),
         )
         self._store.conn.commit()
-
-
-class SQLiteUploadQueueRepository:
-    def __init__(self, store: SQLiteStore) -> None:
-        self._store = store
-
-    def enqueue(self, item: UploadQueueItem, *, only_if_new: bool = False) -> None:
-        conn = self._store.conn
-        # Device backlog must never supersede a record already owned by the container.
-        if only_if_new and conn.execute(
-            "SELECT 1 FROM upload_queue WHERE local_record_type=? AND local_record_id=? LIMIT 1",
-            (item.local_record_type, item.local_record_id),
-        ).fetchone():
-            return
-        # Idempotency: this exact content was already uploaded; nothing to do.
-        if conn.execute(
-            """
-            SELECT 1 FROM upload_queue
-            WHERE local_record_type=? AND local_record_id=? AND payload_hash=? AND status=?
-            LIMIT 1
-            """,
-            (
-                item.local_record_type,
-                item.local_record_id,
-                item.payload_hash,
-                UploadQueueStatus.UPLOADED.value,
-            ),
-        ).fetchone():
-            return
-        # Never clobber an in-flight send of this exact content.
-        if conn.execute(
-            "SELECT 1 FROM upload_queue WHERE upload_id=? AND status=? LIMIT 1",
-            (item.upload_id, UploadQueueStatus.UPLOADING.value),
-        ).fetchone():
-            return
-        # Coalesce: drop superseded unsent versions for this record so the latest
-        # state replaces them. Rejected rows are also rearmed by a new snapshot,
-        # which lets a payload/schema fix drain local data without manual SQL.
-        # UPLOADING rows are left untouched (a worker may be mid-send) and
-        # UPLOADED rows are kept as the "already sent" memory.
-        conn.execute(
-            """
-            DELETE FROM upload_queue
-            WHERE local_record_type=? AND local_record_id=? AND status IN (?, ?, ?)
-            """,
-            (
-                item.local_record_type,
-                item.local_record_id,
-                UploadQueueStatus.PENDING.value,
-                UploadQueueStatus.FAILED.value,
-                UploadQueueStatus.REJECTED.value,
-            ),
-        )
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO upload_queue (
-                upload_id, local_record_type, local_record_id, payload_hash, payload_json,
-                status, attempt_count, last_attempt_at, next_retry_at,
-                error_message, created_at, updated_at
-            ) VALUES (
-                :upload_id, :local_record_type, :local_record_id, :payload_hash, :payload_json,
-                :status, :attempt_count, :last_attempt_at, :next_retry_at,
-                :error_message, :created_at, :updated_at
-            )
-            """,
-            _upload_item_to_row(item),
-        )
-        conn.commit()
-
-    def list_ready(self, now: int, limit: int = 100) -> list[UploadQueueItem]:
-        rows = self._store.conn.execute(
-            """
-            SELECT * FROM upload_queue
-            WHERE status IN ('pending', 'failed')
-              AND (next_retry_at IS NULL OR next_retry_at <= ?)
-            ORDER BY created_at ASC
-            LIMIT ?
-            """,
-            (now, limit),
-        ).fetchall()
-        return [_row_to_upload_item(row) for row in rows]
-
-    def update_status(
-        self,
-        upload_id: str,
-        status: UploadQueueStatus,
-        now: int,
-        error_message: str | None = None,
-        next_retry_at: int | None = None,
-    ) -> None:
-        existing = self._store.conn.execute(
-            "SELECT attempt_count FROM upload_queue WHERE upload_id=?",
-            (upload_id,),
-        ).fetchone()
-        if existing is None:
-            raise ValueError(f"unknown upload_id {upload_id}")
-        attempt_count = int(existing["attempt_count"])
-        last_attempt_at = None
-        # Count one attempt per completed try (FAILED/REJECTED), not for the
-        # transient UPLOADING transition, so a single cycle increments once.
-        if status in {UploadQueueStatus.FAILED, UploadQueueStatus.REJECTED}:
-            attempt_count += 1
-            last_attempt_at = now
-        self._store.conn.execute(
-            """
-            UPDATE upload_queue
-            SET status=?, attempt_count=?, last_attempt_at=COALESCE(?, last_attempt_at),
-                next_retry_at=?, error_message=?, updated_at=?
-            WHERE upload_id=?
-            """,
-            (
-                UploadQueueStatus(status).value,
-                attempt_count,
-                last_attempt_at,
-                next_retry_at,
-                error_message,
-                now,
-                upload_id,
-            ),
-        )
-        self._store.conn.commit()
-
-    def count_by_status(self) -> dict[UploadQueueStatus, int]:
-        rows = self._store.conn.execute(
-            "SELECT status, COUNT(*) AS count FROM upload_queue GROUP BY status"
-        ).fetchall()
-        return {UploadQueueStatus(row["status"]): int(row["count"]) for row in rows}
-
-    def list_by_status(self, status: UploadQueueStatus, limit: int = 100) -> list[UploadQueueItem]:
-        rows = self._store.conn.execute(
-            """
-            SELECT * FROM upload_queue
-            WHERE status=?
-            ORDER BY updated_at DESC, created_at DESC
-            LIMIT ?
-            """,
-            (UploadQueueStatus(status).value, limit),
-        ).fetchall()
-        return [_row_to_upload_item(row) for row in rows]
-
-    def requeue(
-        self,
-        upload_id: str,
-        now: int,
-        error_message: str | None = None,
-    ) -> None:
-        existing = self._store.conn.execute(
-            "SELECT 1 FROM upload_queue WHERE upload_id=? AND status=?",
-            (upload_id, UploadQueueStatus.REJECTED.value),
-        ).fetchone()
-        if existing is None:
-            raise ValueError(f"unknown rejected upload_id {upload_id}")
-        self._store.conn.execute(
-            """
-            UPDATE upload_queue
-            SET status=?, attempt_count=0, last_attempt_at=NULL, next_retry_at=NULL,
-                error_message=?, updated_at=?
-            WHERE upload_id=?
-            """,
-            (
-                UploadQueueStatus.PENDING.value,
-                error_message,
-                now,
-                upload_id,
-            ),
-        )
-        self._store.conn.commit()
-
-    def mark_rejected_preflight_failed(
-        self,
-        upload_id: str,
-        now: int,
-        error_message: str,
-    ) -> None:
-        existing = self._store.conn.execute(
-            "SELECT 1 FROM upload_queue WHERE upload_id=? AND status=?",
-            (upload_id, UploadQueueStatus.REJECTED.value),
-        ).fetchone()
-        if existing is None:
-            raise ValueError(f"unknown rejected upload_id {upload_id}")
-        self._store.conn.execute(
-            """
-            UPDATE upload_queue
-            SET error_message=?, updated_at=?
-            WHERE upload_id=? AND status=?
-            """,
-            (
-                error_message[:500],
-                now,
-                upload_id,
-                UploadQueueStatus.REJECTED.value,
-            ),
-        )
-        self._store.conn.commit()
-
-    def purge_rejected_artifacts(
-        self,
-        now: int,
-        limit: int = 100,
-        local_record_id: str | None = None,
-        delete_linked_records: bool = True,
-    ) -> dict[str, int]:
-        del now
-        conn = self._store.conn
-        params: list[object] = [UploadQueueStatus.REJECTED.value]
-        record_filter = ""
-        if local_record_id:
-            record_filter = "AND local_record_id=?"
-            params.append(local_record_id)
-        params.append(limit)
-        rows = conn.execute(
-            f"""
-            SELECT upload_id, local_record_type, local_record_id
-            FROM upload_queue
-            WHERE status=?
-              {record_filter}
-            ORDER BY updated_at DESC, created_at DESC
-            LIMIT ?
-            """,
-            tuple(params),
-        ).fetchall()
-        inspected = len(rows)
-        purged_uploads = 0
-        purged_shots = 0
-        purged_recommendations = 0
-        kept_linked_records = 0
-
-        for row in rows:
-            record_type = row["local_record_type"]
-            record_id = row["local_record_id"]
-            deleted_linked = False
-            if not delete_linked_records:
-                pass
-            elif record_type == "shot":
-                cursor = conn.execute(
-                    "DELETE FROM shots WHERE shot_id=?",
-                    (record_id,),
-                )
-                if cursor.rowcount:
-                    purged_shots += cursor.rowcount
-                    deleted_linked = True
-            elif record_type == "recommendation":
-                cursor = conn.execute(
-                    """
-                    DELETE FROM recommendations
-                    WHERE recommendation_id=?
-                      AND status IN ('ignored', 'expired', 'superseded')
-                      AND NOT EXISTS (
-                        SELECT 1 FROM shots
-                        WHERE shots.recommendation_id = recommendations.recommendation_id
-                      )
-                    """,
-                    (record_id,),
-                )
-                if cursor.rowcount:
-                    purged_recommendations += cursor.rowcount
-                    deleted_linked = True
-            if record_type in {"shot", "recommendation"} and not deleted_linked:
-                kept_linked_records += 1
-
-            cursor = conn.execute(
-                "DELETE FROM upload_queue WHERE upload_id=? AND status=?",
-                (row["upload_id"], UploadQueueStatus.REJECTED.value),
-            )
-            purged_uploads += cursor.rowcount
-
-        conn.commit()
-        return {
-            "inspected": inspected,
-            "purged_uploads": purged_uploads,
-            "purged_shots": purged_shots,
-            "purged_recommendations": purged_recommendations,
-            "kept_linked_records": kept_linked_records,
-        }
 
 
 def _shot_to_row(shot: ShotRecord) -> dict:
@@ -2655,98 +2317,4 @@ def _row_to_recommendation(row: sqlite3.Row) -> Recommendation:
         current_absolute_step=row["current_absolute_step"],
         absolute_reference_step=row["absolute_reference_step"],
         projected_absolute_step=row["projected_absolute_step"],
-    )
-
-
-def _mark_rejected_uploads_sqlite(conn: sqlite3.Connection, shots: list[ShotRecord]) -> None:
-    shot_ids = [shot.shot_id for shot in shots]
-    if not shot_ids:
-        return
-    placeholders = ",".join("?" for _ in shot_ids)
-    rows = conn.execute(
-        f"""
-        SELECT DISTINCT local_record_id
-        FROM upload_queue
-        WHERE local_record_type='shot'
-          AND status='rejected'
-          AND local_record_id IN ({placeholders})
-        """,
-        tuple(shot_ids),
-    ).fetchall()
-    rejected = {row["local_record_id"] for row in rows}
-    for shot in shots:
-        setattr(shot, "_rejected_upload", shot.shot_id in rejected)
-
-
-def _count_upload_queue_for_shots_sqlite(conn: sqlite3.Connection, shot_ids: list[str]) -> int:
-    if not shot_ids:
-        return 0
-    placeholders = ",".join("?" for _ in shot_ids)
-    return int(
-        conn.execute(
-            f"""
-            SELECT COUNT(*) AS count
-            FROM upload_queue
-            WHERE local_record_type='shot'
-              AND local_record_id IN ({placeholders})
-            """,
-            tuple(shot_ids),
-        ).fetchone()["count"]
-    )
-
-
-def _count_upload_queue_for_records_sqlite(
-    conn: sqlite3.Connection,
-    *,
-    shot_ids: list[str],
-    recommendation_ids: list[str],
-) -> int:
-    total = _count_upload_queue_for_shots_sqlite(conn, shot_ids)
-    if recommendation_ids:
-        placeholders = ",".join("?" for _ in recommendation_ids)
-        total += int(
-            conn.execute(
-                f"""
-                SELECT COUNT(*) AS count
-                FROM upload_queue
-                WHERE local_record_type='recommendation'
-                  AND local_record_id IN ({placeholders})
-                """,
-                tuple(recommendation_ids),
-            ).fetchone()["count"]
-        )
-    return total
-
-
-def _upload_item_to_row(item: UploadQueueItem) -> dict:
-    return {
-        "upload_id": item.upload_id,
-        "local_record_type": item.local_record_type,
-        "local_record_id": item.local_record_id,
-        "payload_hash": item.payload_hash,
-        "payload_json": item.payload_json,
-        "status": item.status.value,
-        "attempt_count": item.attempt_count,
-        "last_attempt_at": item.last_attempt_at,
-        "next_retry_at": item.next_retry_at,
-        "error_message": item.error_message,
-        "created_at": item.created_at,
-        "updated_at": item.updated_at,
-    }
-
-
-def _row_to_upload_item(row: sqlite3.Row) -> UploadQueueItem:
-    return UploadQueueItem(
-        upload_id=row["upload_id"],
-        local_record_type=row["local_record_type"],
-        local_record_id=row["local_record_id"],
-        payload_hash=row["payload_hash"],
-        payload_json=row["payload_json"],
-        status=UploadQueueStatus(row["status"]),
-        attempt_count=row["attempt_count"],
-        last_attempt_at=row["last_attempt_at"],
-        next_retry_at=row["next_retry_at"],
-        error_message=row["error_message"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
     )

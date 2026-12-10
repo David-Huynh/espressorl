@@ -1,7 +1,7 @@
 """Offline Visualizer.coffee grinder+burr extractor and zero-trust physics cross-verifier.
 
-Adapter layer (reads raw Visualizer JSON exports from disk, writes verified static catalog JSON
-and idempotent Supabase seed migration SQL). Never imported by core domain or optimizer modules.
+Adapter layer (reads raw Visualizer JSON exports from disk, writes verified static catalog JSON).
+Never imported by core domain or optimizer modules.
 
 Key zero-trust guarantees:
   - Never stores or shares raw absolute dial settings across users (zero-point & burr-swap safe).
@@ -942,119 +942,9 @@ def write_catalog_json(entries: Sequence[GrinderCatalogEntry], output_path: Path
     output_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def _sql_literal(value: Any) -> str:
-    if value is None:
-        return "NULL"
-    if isinstance(value, bool):
-        return "TRUE" if value else "FALSE"
-    if isinstance(value, (int, float)):
-        return str(value)
-    escaped = str(value).replace("'", "''")
-    return f"'{escaped}'"
-
-
-def render_supabase_catalog_migration_sql(entries: Sequence[GrinderCatalogEntry]) -> str:
-    """Render an idempotent PostgreSQL migration expanding `espressorl_grinder_catalog` + aliases."""
-    lines: list[str] = [
-        "-- Physics-verified grinder & burr catalog generated from offline Visualizer corpus audit.",
-        "--",
-        "-- Zero-point invariant: stores ONLY step direction, adjustment mode, burr geometry,",
-        "-- optional mechanical microns/step, and empirical within-user d(log G) / d(step).",
-        "-- Never stores raw absolute grind settings across users.",
-        "",
-        "WITH catalog_grinders (",
-        "    grinder_id, canonical_name, manufacturer, model, microns_per_step,",
-        "    min_steps, max_steps, step_direction, source, confidence, metadata_json",
-        ") AS (",
-        "    VALUES",
-    ]
-    grinder_rows: list[str] = []
-    alias_seen: dict[str, tuple[str, str, str, float]] = {}
-    for entry in entries:
-        meta = dict(entry.metadata)
-        meta["grinder_adjustment_mode"] = entry.adjustment_mode.value
-        meta["burr_geometry"] = entry.burr_geometry.value
-        if entry.burr_name:
-            meta["burr_name"] = entry.burr_name
-        if entry.burr_size_mm is not None:
-            meta["burr_size_mm"] = entry.burr_size_mm
-        if entry.empirical_hydraulic_slope_per_step is not None:
-            meta["empirical_hydraulic_slope_per_step"] = entry.empirical_hydraulic_slope_per_step
-            meta["empirical_pair_count"] = entry.empirical_pair_count
-            meta["empirical_user_count"] = entry.empirical_user_count
-            meta["physics_verified_direction"] = entry.physics_verified_direction
-        if entry.empirical_slope_iqr is not None:
-            meta["empirical_slope_iqr"] = list(entry.empirical_slope_iqr)
-        if entry.notes:
-            meta["notes"] = entry.notes
-        meta_json = json.dumps(meta, separators=(",", ":"), ensure_ascii=False)
-        eff_um = entry.effective_microns_per_step()
-        grinder_rows.append(
-            "        ("
-            f"{_sql_literal(entry.grinder_id)}, {_sql_literal(entry.canonical_name)}, "
-            f"{_sql_literal(entry.manufacturer)}, {_sql_literal(entry.model)}, "
-            f"{_sql_literal(eff_um)}, {_sql_literal(entry.min_steps)}, {_sql_literal(entry.max_steps)}, "
-            f"{_sql_literal(entry.step_direction.value)}, {_sql_literal(entry.source)}, "
-            f"{_sql_literal(entry.confidence)}, {_sql_literal(meta_json)}::jsonb)"
-        )
-        for alias in (entry.canonical_name, *entry.aliases):
-            norm = normalize_grinder_text(alias)
-            if norm and norm not in alias_seen:
-                alias_seen[norm] = (entry.grinder_id, alias[:160], entry.source, entry.confidence)
-
-    lines.append(",\n".join(grinder_rows))
-    lines.extend(
-        [
-            ")",
-            "INSERT INTO public.espressorl_grinder_catalog (",
-            "    grinder_id, canonical_name, manufacturer, model, microns_per_step,",
-            "    min_steps, max_steps, step_direction, source, confidence, metadata_json",
-            ")",
-            "SELECT grinder_id, canonical_name, manufacturer, model, microns_per_step,",
-            "       min_steps, max_steps, step_direction, source, confidence, metadata_json",
-            "FROM catalog_grinders",
-            "ON CONFLICT (grinder_id) DO UPDATE SET",
-            "    canonical_name = EXCLUDED.canonical_name,",
-            "    manufacturer = EXCLUDED.manufacturer,",
-            "    model = EXCLUDED.model,",
-            "    microns_per_step = COALESCE(EXCLUDED.microns_per_step, public.espressorl_grinder_catalog.microns_per_step),",
-            "    min_steps = COALESCE(EXCLUDED.min_steps, public.espressorl_grinder_catalog.min_steps),",
-            "    max_steps = COALESCE(EXCLUDED.max_steps, public.espressorl_grinder_catalog.max_steps),",
-            "    step_direction = COALESCE(EXCLUDED.step_direction, public.espressorl_grinder_catalog.step_direction),",
-            "    source = EXCLUDED.source,",
-            "    confidence = GREATEST(public.espressorl_grinder_catalog.confidence, EXCLUDED.confidence),",
-            "    metadata_json = public.espressorl_grinder_catalog.metadata_json || EXCLUDED.metadata_json,",
-            "    updated_at = now();",
-            "",
-            "WITH catalog_aliases (grinder_id, alias_name, normalized_alias, source, confidence) AS (",
-            "    VALUES",
-        ]
-    )
-    alias_rows = [
-        f"        ({_sql_literal(gid)}, {_sql_literal(alias)}, {_sql_literal(norm)}, {_sql_literal(src)}, {_sql_literal(conf)})"
-        for norm, (gid, alias, src, conf) in sorted(alias_seen.items())
-    ]
-    lines.append(",\n".join(alias_rows))
-    lines.extend(
-        [
-            ")",
-            "INSERT INTO public.espressorl_grinder_aliases (grinder_id, alias_name, normalized_alias, source, confidence)",
-            "SELECT grinder_id, alias_name, normalized_alias, source, confidence",
-            "FROM catalog_aliases",
-            "ON CONFLICT (normalized_alias) DO UPDATE SET",
-            "    grinder_id = EXCLUDED.grinder_id,",
-            "    alias_name = EXCLUDED.alias_name,",
-            "    source = EXCLUDED.source,",
-            "    confidence = GREATEST(public.espressorl_grinder_aliases.confidence, EXCLUDED.confidence);",
-            "",
-        ]
-    )
-    return "\n".join(lines)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Extract physics-verified grinder catalog JSON and Supabase migration from Visualizer JSON dumps."
+        description="Extract physics-verified grinder catalog JSON from Visualizer JSON dumps."
     )
     parser.add_argument(
         "--dir",
@@ -1070,21 +960,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=Path("src/espresso_rl/models/grinder_catalog.json"),
         help="Output path for bundled grinder_catalog.json.",
     )
-    parser.add_argument(
-        "--out-sql",
-        type=Path,
-        default=Path("supabase/migrations/202612090001_espressorl_grinder_catalog_visualizer.sql"),
-        help="Output path for idempotent Supabase seed migration SQL.",
-    )
     parser.add_argument("--workers", type=int, default=12)
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     dirs = args.dirs or [Path("data/visualizer_rated_shots"), Path("data/visualizer_shots")]
     entries, summary = extract_grinder_catalog_from_visualizer_dirs(dirs, max_workers=args.workers)
     write_catalog_json(entries, args.out_json)
-    if args.out_sql is not None:
-        args.out_sql.parent.mkdir(parents=True, exist_ok=True)
-        args.out_sql.write_text(render_supabase_catalog_migration_sql(entries), encoding="utf-8")
 
     print(
         f"Scanned {summary.files_scanned} files -> {summary.unique_shots} unique shots, "

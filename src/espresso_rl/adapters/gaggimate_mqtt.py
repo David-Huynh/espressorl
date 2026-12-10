@@ -23,7 +23,6 @@ from espresso_rl.domain.events import (
     RecommendationDecisionEvent,
     ShotCorrectionEvent,
     ShotProfileEvent,
-    UploadQueueMaintenanceEvent,
 )
 from espresso_rl.domain.live_telemetry import (
     LiveControlCommandEvent,
@@ -43,7 +42,6 @@ logger = logging.getLogger(__name__)
 SHOT_TOPIC = "gaggimate/+/shot/profile"
 PREFERENCE_TOPIC = "gaggimate/+/rl/preference"
 CORRECTION_TOPIC = "gaggimate/+/rl/shot/correction"
-UPLOAD_REQUEUE_TOPIC = "gaggimate/+/rl/upload/requeue"
 DECISION_TOPIC = "gaggimate/+/rl/recommendation/decision"
 APPLY_TOPIC = "gaggimate/+/rl/recommendation/apply"
 MACHINE_STATE_TOPIC = "gaggimate/+/machine/state"
@@ -187,7 +185,6 @@ class GaggimateMQTTClient:
         config: Config,
         on_shot: Callable[[ShotProfileEvent], object | None],
         on_correction: Callable[[ShotCorrectionEvent], None],
-        on_upload_maintenance: Callable[[UploadQueueMaintenanceEvent], None],
         on_decision: Callable[[RecommendationDecisionEvent], None],
         on_apply: Callable[[RecommendationApplyEvent], None],
         on_machine_state: Callable[[MachineStateEvent], None],
@@ -202,7 +199,6 @@ class GaggimateMQTTClient:
         self._config = config
         self._on_shot = on_shot
         self._on_correction = on_correction
-        self._on_upload_maintenance = on_upload_maintenance
         self._on_decision = on_decision
         self._on_apply = on_apply
         self._on_machine_state = on_machine_state
@@ -330,7 +326,6 @@ class GaggimateMQTTClient:
             client.subscribe(SHOT_TOPIC, qos=1)
             client.subscribe(PREFERENCE_TOPIC, qos=1)
             client.subscribe(CORRECTION_TOPIC, qos=1)
-            client.subscribe(UPLOAD_REQUEUE_TOPIC, qos=1)
             client.subscribe(DECISION_TOPIC, qos=1)
             client.subscribe(APPLY_TOPIC, qos=1)
             client.subscribe(MACHINE_STATE_TOPIC, qos=1)
@@ -339,11 +334,10 @@ class GaggimateMQTTClient:
             client.subscribe(LOCAL_RESET_TOPIC, qos=1)
             client.subscribe(LIVE_SHOT_TOPIC, qos=0)
             logger.info(
-                "Subscribed to %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s",
+                "Subscribed to %s, %s, %s, %s, %s, %s, %s, %s, %s, %s",
                 SHOT_TOPIC,
                 PREFERENCE_TOPIC,
                 CORRECTION_TOPIC,
-                UPLOAD_REQUEUE_TOPIC,
                 DECISION_TOPIC,
                 APPLY_TOPIC,
                 MACHINE_STATE_TOPIC,
@@ -381,7 +375,6 @@ class GaggimateMQTTClient:
                 routes = {
                     "rl/preference": (self.translate_preference_payload, self._on_preference),
                     "rl/shot/correction": (self.translate_correction_payload, self._on_correction),
-                    "rl/upload/requeue": (self.translate_upload_maintenance_payload, self._on_upload_maintenance),
                     "rl/recommendation/decision": (self.translate_decision_payload, self._on_decision),
                     "rl/recommendation/apply": (self.translate_apply_payload, self._on_apply),
                     "machine/state": (self.translate_machine_state_payload, self._on_machine_state),
@@ -644,7 +637,6 @@ class GaggimateMQTTClient:
             utility=bool(payload.get("utility", False)),
             exclude_from_local_optimization=bool(payload.get("exclude_from_local_optimization", False)),
             local_optimization_enabled=bool(payload.get("local_optimization_enabled", True)),
-            community_upload_enabled=_optional_bool(payload.get("community_upload_enabled")),
             optimization_weight=_optional_float(payload.get("optimization_weight")),
             weight_source=_optional_string(payload.get("weight_source")),
             flow_source=_optional_string(payload.get("flow_source")),
@@ -819,24 +811,6 @@ class GaggimateMQTTClient:
             schema_version=schema_version,
         )
 
-    def translate_upload_maintenance_payload(
-        self,
-        payload: dict[str, Any],
-        mac: str,
-    ) -> UploadQueueMaintenanceEvent:
-        return UploadQueueMaintenanceEvent(
-            install_id=str(payload.get("install_id") or self._config.install_id),
-            machine_id=str(payload.get("machine_id") or f"gaggimate:{mac}"),
-            timestamp=int(payload.get("timestamp", self._config.now())),
-            action=payload.get("action", "requeue_valid_rejected"),
-            limit=int(payload.get("limit", 25)),
-            bean_context_id=payload.get("bean_context_id", self._config.bean_context_id),
-            grinder_context_id=payload.get("grinder_context_id", self._config.grinder_context_id),
-            taste_goal=TasteGoal.from_dict(payload.get("taste_goal")),
-            local_record_id=_optional_string(payload.get("local_record_id")),
-            source=payload.get("source", "gaggimate_mqtt"),
-        )
-
     def translate_decision_payload(self, payload: dict[str, Any], mac: str) -> RecommendationDecisionEvent:
         return RecommendationDecisionEvent(
             recommendation_id=str(payload.get("recommendation_id") or ""),
@@ -889,7 +863,6 @@ class GaggimateMQTTClient:
             profile_id=_optional_string(payload.get("profile_id")),
             profile_label=_optional_string(payload.get("profile_label")),
             raw_profile_hash=_optional_string(payload.get("raw_profile_hash")),
-            community_upload_enabled=_optional_bool(payload.get("community_upload_enabled")),
             source=payload.get("source", "gaggimate_mqtt"),
         )
 

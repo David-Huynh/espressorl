@@ -21,7 +21,6 @@ from espresso_rl.adapters.gaggimate_mqtt import (
     SHOT_ACK_TOPIC_SUFFIX,
     STATUS_PAYLOAD_MAX_BYTES,
     STATUS_RECENT_SHOTS_MAX_BYTES,
-    UPLOAD_REQUEUE_TOPIC,
     GaggimateMQTTClient,
 )
 from espresso_rl.config import Config
@@ -89,7 +88,6 @@ class GaggimateAdapterTests(unittest.TestCase):
             config=Config(mqtt_host="localhost", data_dir=Path(".")),
             on_shot=lambda event: None,
             on_correction=lambda event: None,
-            on_upload_maintenance=lambda event: None,
             on_decision=lambda event: None,
             on_apply=lambda event: None,
             on_machine_state=lambda event: None,
@@ -334,7 +332,6 @@ class GaggimateAdapterTests(unittest.TestCase):
                 SHOT_TOPIC,
                 PREFERENCE_TOPIC,
                 CORRECTION_TOPIC,
-                UPLOAD_REQUEUE_TOPIC,
                 DECISION_TOPIC,
                 APPLY_TOPIC,
                 MACHINE_STATE_TOPIC,

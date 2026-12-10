@@ -17,7 +17,7 @@ class LocalDashboardTests(unittest.TestCase):
 
         from espresso_rl.adapters.local_dashboard import create_local_dashboard_app
 
-        client = TestClient(create_local_dashboard_app(FakeLocalService(), FakeUploadMaintenance(), "a" * 32))
+        client = TestClient(create_local_dashboard_app(FakeLocalService(), "a" * 32))
 
         self.assertEqual(client.get("/api/status").status_code, 401)
         response = client.get("/api/status", headers={"Authorization": f"Bearer {'a' * 32}"})
@@ -25,8 +25,6 @@ class LocalDashboardTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertNotIn("local_dashboard_token", body)
-        self.assertNotIn("service_role_key", body)
-        self.assertNotIn("upload_secret", body)
         self.assertNotIn("profile_resampled", body)
         self.assertEqual(response.headers["x-content-type-options"], "nosniff")
         self.assertEqual(response.headers["x-frame-options"], "DENY")
@@ -37,7 +35,7 @@ class LocalDashboardTests(unittest.TestCase):
 
         from espresso_rl.adapters.local_dashboard import create_local_dashboard_app
 
-        client = TestClient(create_local_dashboard_app(FakeLocalService(), FakeUploadMaintenance(), "a" * 32))
+        client = TestClient(create_local_dashboard_app(FakeLocalService(), "a" * 32))
 
         response = client.post(
             "/api/purge-useless",
@@ -57,10 +55,6 @@ class FakeLocalService:
             contexts=[],
             recent_shots=[],
         )
-
-
-class FakeUploadMaintenance:
-    pass
 
 
 if __name__ == "__main__":

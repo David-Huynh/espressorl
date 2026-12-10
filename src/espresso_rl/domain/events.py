@@ -169,7 +169,6 @@ class ShotProfileEvent:
     utility: bool = False
     exclude_from_local_optimization: bool = False
     local_optimization_enabled: bool = True
-    community_upload_enabled: bool | None = None
     optimization_weight: float | None = None
     weight_source: str | None = None
     flow_source: str | None = None
@@ -295,8 +294,6 @@ class ShotProfileEvent:
             object.__setattr__(self, "taste_goal", TasteGoal.from_dict(self.taste_goal))
         if self.optimization_weight is not None:
             object.__setattr__(self, "optimization_weight", _number(self.optimization_weight, "optimization_weight"))
-        if self.community_upload_enabled is not None and not isinstance(self.community_upload_enabled, bool):
-            raise ValueError("community_upload_enabled must be boolean")
         object.__setattr__(self, "weight_source", _optional_string(self.weight_source, "weight_source", 80))
         object.__setattr__(self, "flow_source", _optional_string(self.flow_source, "flow_source", 80))
         object.__setattr__(self, "flow_units", _optional_string(self.flow_units, "flow_units", 40))
@@ -546,33 +543,6 @@ class ShotCorrectionEvent:
 
 
 @dataclass(frozen=True)
-class UploadQueueMaintenanceEvent:
-    install_id: str
-    machine_id: str
-    timestamp: int
-    action: str = "requeue_valid_rejected"
-    limit: int = 25
-    bean_context_id: str | None = None
-    grinder_context_id: str | None = None
-    local_record_id: str | None = None
-    source: str = "unknown"
-    schema_version: int = 1
-
-    event_type: str = field(default="upload_queue_maintenance", init=False)
-
-    def __post_init__(self) -> None:
-        if self.schema_version != 1:
-            raise ValueError("unsupported upload maintenance schema_version")
-        if self.action not in {"requeue_valid_rejected", "purge_rejected"}:
-            raise ValueError("unsupported upload maintenance action")
-        if not 1 <= int(self.limit) <= 500:
-            raise ValueError("upload maintenance limit must be between 1 and 500")
-        object.__setattr__(self, "limit", int(self.limit))
-        object.__setattr__(self, "grinder_context_id", _optional_string(self.grinder_context_id, "grinder_context_id"))
-        object.__setattr__(self, "local_record_id", _optional_string(self.local_record_id, "local_record_id", 160))
-
-
-@dataclass(frozen=True)
 class LocalResetEvent:
     install_id: str
     machine_id: str
@@ -689,7 +659,6 @@ class MachineStateEvent:
     profile_id: str | None = None
     profile_label: str | None = None
     raw_profile_hash: str | None = None
-    community_upload_enabled: bool | None = None
     source: str = "unknown"
 
     event_type: str = field(default="machine_state", init=False)
@@ -741,8 +710,6 @@ class MachineStateEvent:
             raise ValueError("dose_in_g must be positive when present")
         if self.target_yield_g is not None and self.target_yield_g <= 0:
             raise ValueError("target_yield_g must be positive when present")
-        if self.community_upload_enabled is not None and not isinstance(self.community_upload_enabled, bool):
-            raise ValueError("community_upload_enabled must be boolean")
         object.__setattr__(self, "profile_id", _optional_string(self.profile_id, "profile_id", 120))
         object.__setattr__(self, "profile_label", _optional_string(self.profile_label, "profile_label", 160))
         object.__setattr__(self, "raw_profile_hash", _optional_sha256(self.raw_profile_hash, "raw_profile_hash"))

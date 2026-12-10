@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from espresso_rl.domain.models import Recommendation, ShotRecord, UploadQueueItem, UploadQueueStatus
+from espresso_rl.domain.models import Recommendation, ShotRecord
 
 
 class ShotRepository(Protocol):
@@ -75,55 +75,6 @@ class RecommendationRepository(Protocol):
         raw_profile_hash: str | None = None,
         taste_goal_fingerprint: str | None = None,
     ) -> None:
-        ...
-
-
-class UploadQueueRepository(Protocol):
-    def enqueue(self, item: UploadQueueItem, *, only_if_new: bool = False) -> None:
-        ...
-
-    def list_ready(self, now: int, limit: int = 100) -> list[UploadQueueItem]:
-        ...
-
-    def update_status(
-        self,
-        upload_id: str,
-        status: UploadQueueStatus,
-        now: int,
-        error_message: str | None = None,
-        next_retry_at: int | None = None,
-    ) -> None:
-        ...
-
-    def count_by_status(self) -> dict[UploadQueueStatus, int]:
-        ...
-
-    def list_by_status(self, status: UploadQueueStatus, limit: int = 100) -> list[UploadQueueItem]:
-        ...
-
-    def requeue(
-        self,
-        upload_id: str,
-        now: int,
-        error_message: str | None = None,
-    ) -> None:
-        ...
-
-    def mark_rejected_preflight_failed(
-        self,
-        upload_id: str,
-        now: int,
-        error_message: str,
-    ) -> None:
-        ...
-
-    def purge_rejected_artifacts(
-        self,
-        now: int,
-        limit: int = 100,
-        local_record_id: str | None = None,
-        delete_linked_records: bool = True,
-    ) -> dict[str, int]:
         ...
 
 

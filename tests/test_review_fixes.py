@@ -22,8 +22,7 @@ class ReviewRuntimeTests(unittest.TestCase):
         self.addCleanup(self.fixture.tearDown)
 
     def prepare(self, mode=ComparisonMode.BEST_INCUMBENT):
-        comparisons = []
-        bridge = self.fixture.bridge([6., 7., 8.], comparisons.append)
+        bridge = self.fixture.bridge([6., 7., 8.])
         bridge._comparison_mode = mode
         baseline = _shot("baseline", grind=5.)
         baseline.profile_label = "Morning espresso"
@@ -38,10 +37,10 @@ class ReviewRuntimeTests(unittest.TestCase):
             label=None, abstained=True, install_id=baseline.install_id,
             machine_id=baseline.machine_id, timestamp=200, comparison_mode=mode,
         )
-        return bridge, event, outcome, comparisons
+        return bridge, event, outcome
 
     def test_abstention_keeps_physical_shot_without_label_or_trust_region_update(self):
-        bridge, event, outcome, uploads = self.prepare()
+        bridge, event, outcome = self.prepare()
         before = bridge._optimizer.get_state(event.optimization_run_id)
         recommendation = bridge.handle_preference(event)
         after = bridge._optimizer.get_state(event.optimization_run_id)
@@ -51,7 +50,6 @@ class ReviewRuntimeTests(unittest.TestCase):
         self.assertIsNone(after.pending_shot_id)
         self.assertEqual(recommendation.comparison_anchor_shot_id, "baseline")
         self.assertEqual(self.fixture.repository.list_comparisons(event.optimization_run_id), [])
-        self.assertEqual(uploads, [])
         stored = self.fixture.repository.get_shot("candidate")
         self.assertEqual(stored.status.value, "valid")
         self.assertEqual(stored.metadata["preference_abstention"]["anchor_shot_id"], "baseline")
@@ -64,7 +62,7 @@ class ReviewRuntimeTests(unittest.TestCase):
         self.assertIsNone(bridge.handle_shot(self.fixture.shots.rows["candidate"]).preference_request)
 
     def test_global_previous_abstention_keeps_last_comparable_anchor(self):
-        bridge, event, _, _ = self.prepare(ComparisonMode.GLOBAL_PREVIOUS)
+        bridge, event, _ = self.prepare(ComparisonMode.GLOBAL_PREVIOUS)
         recommendation = bridge.handle_preference(event)
         self.assertEqual(recommendation.comparison_anchor_shot_id, "baseline")
         next_shot = _shot("next", grind=7.)
@@ -72,7 +70,7 @@ class ReviewRuntimeTests(unittest.TestCase):
         self.assertEqual(bridge.handle_shot(next_shot).preference_request.anchor_shot_id, "baseline")
 
     def test_abstention_rejects_wrong_owner_anchor_and_label(self):
-        bridge, event, _, _ = self.prepare()
+        bridge, event, _ = self.prepare()
         for changes in ({"install_id": "another"}, {"machine_id": "another"}, {"anchor_shot_id": "unknown"}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 bridge.handle_preference(replace(event, **changes))
@@ -82,7 +80,7 @@ class ReviewRuntimeTests(unittest.TestCase):
         self.assertEqual(bridge._optimizer.get_state(event.optimization_run_id).pending_shot_id, "candidate")
 
     def test_abstention_retry_recovers_after_suggestion_failure(self):
-        bridge, event, _, _ = self.prepare()
+        bridge, event, _ = self.prepare()
         with patch.object(bridge._optimizer._optimizer, "suggest", side_effect=RuntimeError("fit failed")):
             with self.assertRaises(RuntimeError):
                 bridge.handle_preference(event)
@@ -91,7 +89,7 @@ class ReviewRuntimeTests(unittest.TestCase):
         self.assertEqual(self.fixture.repository.list_comparisons(event.optimization_run_id), [])
 
     def test_labeled_feedback_retry_recovers_without_duplicate_comparison(self):
-        bridge, event, _, _ = self.prepare()
+        bridge, event, _ = self.prepare()
         event = replace(event, abstained=False, label=PreferenceLabel.NEW_BETTER)
         with patch.object(bridge._optimizer._optimizer, "suggest", side_effect=RuntimeError("fit failed")):
             with self.assertRaises(RuntimeError):
@@ -101,7 +99,7 @@ class ReviewRuntimeTests(unittest.TestCase):
         self.assertEqual(len(self.fixture.repository.list_comparisons(event.optimization_run_id)), 1)
 
     def test_correction_after_abstention_does_not_reopen_comparison(self):
-        bridge, event, _, _ = self.prepare()
+        bridge, event, _ = self.prepare()
         bridge.handle_preference(event)
         corrected = _shot("candidate", grind=7.)
         self.fixture.shots.rows[corrected.shot_id] = corrected
@@ -117,7 +115,7 @@ class ReviewRuntimeTests(unittest.TestCase):
         self.assertEqual(strict_context_from_shot(first), strict_context_from_shot(warmer))
 
     def test_anchor_details_describe_stored_physical_shot(self):
-        _, _, outcome, _ = self.prepare()
+        _, _, outcome = self.prepare()
         anchor = outcome.preference_request.anchor
         self.assertEqual(anchor.timestamp, 100)
         self.assertEqual(anchor.relative_grind_steps_from_reference, 5.)
@@ -130,7 +128,7 @@ class ReviewRuntimeTests(unittest.TestCase):
                 replace(anchor, **changes)
 
     def test_synthetic_basket_migration_preserves_run_and_evidence(self):
-        bridge, event, _, _ = self.prepare()
+        bridge, event, _ = self.prepare()
         original = bridge._optimizer.get_run(event.optimization_run_id)
         old = replace(original, context=replace(original.context, basket_id="basket_ml:18"))
         with self.fixture.store.conn:
@@ -164,4 +162,3 @@ class ReviewWireTests(unittest.TestCase):
         self.assertIsNone(event.label)
         with self.assertRaises(ValueError):
             fixture.client.translate_preference_payload({**payload, "label": "skip_maybe"}, "AA_BB")
-

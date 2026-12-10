@@ -97,15 +97,6 @@ class ShotType(str, Enum):
     UNKNOWN = "unknown"
 
 
-class UploadQueueStatus(str, Enum):
-    PENDING = "pending"
-    UPLOADING = "uploading"
-    UPLOADED = "uploaded"
-    FAILED = "failed"
-    REJECTED = "rejected"
-    DISABLED = "disabled"
-
-
 class GrinderCalibrationMode(str, Enum):
     UNCALIBRATED = "uncalibrated"
     RELATIVE_CALIBRATED = "relative_calibrated"
@@ -310,35 +301,6 @@ class FollowThroughResult:
 class StaleCheck:
     stale: bool
     reason: str | None = None
-
-
-@dataclass
-class UploadQueueItem:
-    upload_id: str
-    local_record_type: str
-    local_record_id: str
-    payload_hash: str
-    payload_json: str
-    status: UploadQueueStatus
-    attempt_count: int = 0
-    last_attempt_at: int | None = None
-    next_retry_at: int | None = None
-    error_message: str | None = None
-    created_at: int = field(default_factory=now_ts)
-    updated_at: int = field(default_factory=now_ts)
-
-    def __post_init__(self) -> None:
-        self.status = UploadQueueStatus(self.status)
-        if not self.upload_id:
-            raise ValueError("upload_id is required")
-        if not self.local_record_type:
-            raise ValueError("local_record_type is required")
-        if not self.local_record_id:
-            raise ValueError("local_record_id is required")
-        if not self.payload_hash:
-            raise ValueError("payload_hash is required")
-        if not self.payload_json:
-            raise ValueError("payload_json is required")
 
 
 @dataclass(frozen=True)

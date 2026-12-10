@@ -5,13 +5,11 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 
-from espresso_rl.adapters.postgres_repositories import PostgresLiveShotSessionRepository
 from espresso_rl.adapters.sqlite_repositories import SQLiteLiveShotSessionRepository, SQLiteStore
 from espresso_rl.application.live_telemetry import LIVE_SESSION_RETENTION_MS, LiveShotTelemetryService
 from espresso_rl.domain.live_telemetry import (
     LiveShotEndedEvent,
     LiveShotSampleEvent,
-    LiveShotSession,
     LiveShotSessionStatus,
     LiveShotStartedEvent,
 )
@@ -133,37 +131,6 @@ class LiveShotTelemetryTests(unittest.TestCase):
             self.assertEqual(session.status, LiveShotSessionStatus.EXPIRED)
             self.assertIsNone(repository.get_sample("shot_live_1", 0))
 
-    def test_postgres_sample_and_session_progress_share_one_transaction(self) -> None:
-        connection = _FakePostgresConnection()
-        repository = PostgresLiveShotSessionRepository(_FakePostgresStore(connection))
-        session = LiveShotSession(
-            shot_id="shot_live_1",
-            install_id="install_1",
-            machine_id="gaggimate:AA_BB",
-            started_at_ms=1_800_000_000_000,
-            sample_interval_ms=250,
-            weight_source="hardware_scale",
-            flow_source="hardware_scale",
-            last_sequence=0,
-            sample_count=1,
-            updated_at_ms=1_800_000_100_000,
-        )
-
-        repository.append_sample(_sample(0, 250), session)
-
-        self.assertEqual(connection.commits, 1)
-        self.assertEqual(connection.rollbacks, 0)
-        self.assertEqual(len(connection.statements), 2)
-
-        failing_connection = _FakePostgresConnection(fail_on_session=True)
-        failing_repository = PostgresLiveShotSessionRepository(
-            _FakePostgresStore(failing_connection)
-        )
-        with self.assertRaisesRegex(RuntimeError, "simulated Postgres failure"):
-            failing_repository.append_sample(_sample(0, 250), session)
-        self.assertEqual(failing_connection.commits, 0)
-        self.assertEqual(failing_connection.rollbacks, 1)
-
 
 def _started() -> LiveShotStartedEvent:
     return LiveShotStartedEvent(
@@ -208,30 +175,3 @@ def _ended(final_sequence: int, elapsed_ms: int) -> LiveShotEndedEvent:
         elapsed_ms=elapsed_ms,
         end_state="finished",
     )
-
-
-class _FakePostgresConnection:
-    def __init__(self, *, fail_on_session: bool = False) -> None:
-        self.fail_on_session = fail_on_session
-        self.statements: list[str] = []
-        self.commits = 0
-        self.rollbacks = 0
-
-    def execute(self, statement: str, parameters: object = None) -> "_FakePostgresConnection":
-        del parameters
-        normalized = " ".join(statement.split())
-        self.statements.append(normalized)
-        if self.fail_on_session and "INSERT INTO live_shot_sessions" in normalized:
-            raise RuntimeError("simulated Postgres failure")
-        return self
-
-    def commit(self) -> None:
-        self.commits += 1
-
-    def rollback(self) -> None:
-        self.rollbacks += 1
-
-
-class _FakePostgresStore:
-    def __init__(self, connection: _FakePostgresConnection) -> None:
-        self.conn = connection

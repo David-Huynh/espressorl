@@ -6,12 +6,6 @@ import math
 from dataclasses import dataclass
 from typing import Callable
 
-from espresso_rl.application.upload_payloads import (
-    make_comparison_upload_item,
-    make_recommendation_upload_item,
-    make_shot_upload_item,
-)
-from espresso_rl.domain.community import PairwiseShotComparison
 from espresso_rl.domain.cpbo import PendingPreferenceRequest
 from espresso_rl.domain.events import (
     MachineStateEvent,
@@ -43,7 +37,6 @@ from espresso_rl.domain.utility import classify_shot_profile_event
 from espresso_rl.ports.repositories import (
     RecommendationRepository,
     ShotRepository,
-    UploadQueueRepository,
 )
 
 
@@ -103,33 +96,22 @@ class EspressoRLService:
         self,
         shots: ShotRepository,
         recommendations: RecommendationRepository,
-        upload_queue: UploadQueueRepository | None = None,
         clock: Callable[[], int] = now_ts,
-        community_upload_enabled_default: bool = False,
     ) -> None:
         self._shots = shots
         self._recommendations = recommendations
-        self._upload_queue = upload_queue
         self._clock = clock
-        self._community_upload_enabled_default = bool(community_upload_enabled_default)
-        self._community_upload_enabled_by_machine: dict[tuple[str, str], bool] = {}
 
     def ingest_shot_profile(self, event: ShotProfileEvent) -> IngestResult:
         now = self._clock()
         classification = classify_shot_profile_event(event)
-        community_upload_requested = (
-            event.community_upload_enabled
-            if event.community_upload_enabled is not None
-            else self.community_upload_enabled_for(event.install_id, event.machine_id)
-        )
         if not classification.locally_optimizable:
             reason = (
                 "local_optimization_disabled"
                 if not event.local_optimization_enabled or event.exclude_from_local_optimization
                 else f"not_locally_optimizable:{classification.shot_type.value}"
             )
-            if not community_upload_requested:
-                return IngestResult(shot=None, recommendation=None, dropped_reason=reason)
+            return IngestResult(shot=None, recommendation=None, dropped_reason=reason)
 
         profile_quality = resample_profile_with_quality(event)
         shot_metadata = resample_shot_metadata(event)
@@ -139,8 +121,6 @@ class EspressoRLService:
         if existing is not None:
             if not _same_immutable_shot_event(existing, event, effective_profile_hash):
                 raise ValueError(f"shot_id {event.shot_id} conflicts with an existing immutable shot")
-            # A prior attempt may have saved the shot before upload enqueue failed.
-            self._store_shot(existing, now, community_upload_enabled=event.community_upload_enabled)
             return IngestResult(shot=existing, recommendation=None, replayed=True)
         recommendation = (
             self._recommendation_for_event(
@@ -247,11 +227,7 @@ class EspressoRLService:
             shot.recommendation_attribution_weight = followed.attribution_weight
             self._mark_recommendation_used_if_followed(recommendation, followed.state, now)
 
-        self._store_shot(
-            shot,
-            now,
-            community_upload_enabled=event.community_upload_enabled,
-        )
+        self._store_shot(shot)
         return IngestResult(shot=shot, recommendation=None)
 
     def record_shot_correction(
@@ -411,7 +387,7 @@ class EspressoRLService:
                 )
 
         shot.updated_at = now
-        self._store_shot(shot, now)
+        self._store_shot(shot)
         return shot
 
     def record_recommendation_decision(
@@ -439,7 +415,7 @@ class EspressoRLService:
         else:
             updated.status = RecommendationStatus.SHOWN
             updated.shown_count += 1
-        self._store_recommendation(updated, now)
+        self._store_recommendation(updated)
         return updated
 
     def record_recommendation_apply(self, event: RecommendationApplyEvent) -> Recommendation:
@@ -456,7 +432,7 @@ class EspressoRLService:
         updated.applied_fields = dict(event.applied_fields)
         updated.manual_fields = list(event.manual_fields)
         updated.apply_error = event.message if event.status == RecommendationApplyStatus.FAILED else None
-        self._store_recommendation(updated, now)
+        self._store_recommendation(updated)
         return updated
 
     def get_current_recommendation(
@@ -495,12 +471,6 @@ class EspressoRLService:
         )
 
     def handle_machine_state(self, event: MachineStateEvent) -> Recommendation | None:
-        if event.community_upload_enabled is not None:
-            self.set_community_upload_enabled(
-                event.install_id,
-                event.machine_id,
-                event.community_upload_enabled,
-            )
         if event.state not in {MachineState.WAKE, MachineState.IDLE, MachineState.STANDBY}:
             return None
         if not event.bean_context_id:
@@ -533,14 +503,6 @@ class EspressoRLService:
             return current
         return self._mark_recommendation_shown(current, now)
 
-    def set_community_upload_enabled(
-        self,
-        install_id: str,
-        machine_id: str,
-        enabled: bool,
-    ) -> None:
-        self._community_upload_enabled_by_machine[(install_id, machine_id)] = bool(enabled)
-
     def persist_generated_recommendation(self, recommendation: Recommendation) -> None:
         now = self._clock()
         recommendation.updated_at = now
@@ -559,7 +521,7 @@ class EspressoRLService:
             ),
             taste_goal_fingerprint=recommendation.taste_goal.fingerprint,
         )
-        self._store_recommendation(recommendation, now)
+        self._store_recommendation(recommendation)
 
     def supersede_active_recommendation(
         self,
@@ -580,27 +542,6 @@ class EspressoRLService:
             taste_goal_fingerprint=taste_goal_fingerprint,
             now=self._clock(),
         )
-
-    def community_upload_enabled_for(self, install_id: str, machine_id: str) -> bool:
-        return self._community_upload_enabled_by_machine.get(
-            (install_id, machine_id),
-            self._community_upload_enabled_default,
-        )
-
-    def enqueue_comparison_upload(self, comparison: PairwiseShotComparison) -> None:
-        if self._upload_queue is None:
-            return
-        if not self.community_upload_enabled_for(comparison.install_id, comparison.machine_id):
-            return
-        try:
-            self._upload_queue.enqueue(make_comparison_upload_item(comparison, self._clock()))
-        except Exception as exc:
-            logger.warning(
-                "Community upload enqueue failed for comparison %s; local comparison was retained: %s",
-                comparison.comparison_id,
-                exc,
-            )
-            raise
 
     def _recommendation_for_event(
         self,
@@ -677,7 +618,7 @@ class EspressoRLService:
         updated.status = RecommendationStatus.USED
         updated.used_at = now
         updated.updated_at = now
-        self._store_recommendation(updated, now)
+        self._store_recommendation(updated)
 
     def _mark_recommendation_shown(
         self,
@@ -688,14 +629,14 @@ class EspressoRLService:
         updated.status = RecommendationStatus.SHOWN
         updated.shown_count += 1
         updated.updated_at = now
-        self._store_recommendation(updated, now)
+        self._store_recommendation(updated)
         return updated
 
     def _expire_recommendation(self, recommendation: Recommendation, now: int) -> None:
         updated = copy.copy(recommendation)
         updated.status = RecommendationStatus.EXPIRED
         updated.updated_at = now
-        self._store_recommendation(updated, now)
+        self._store_recommendation(updated)
 
     def _apply_edits(self, recommendation: Recommendation, edited_fields: dict) -> None:
         if "projected_relative_step_from_reference" in edited_fields:
@@ -717,50 +658,11 @@ class EspressoRLService:
             recommendation.target_yield_g = float(edited_fields["target_yield_g"])
         recommendation.target_ratio = recommendation.target_yield_g / recommendation.next_dose_g
 
-    def _store_shot(
-        self,
-        shot: ShotRecord,
-        now: int,
-        *,
-        community_upload_enabled: bool | None = None,
-    ) -> None:
-        if community_upload_enabled is not None:
-            self.set_community_upload_enabled(
-                shot.install_id,
-                shot.machine_id,
-                community_upload_enabled,
-            )
+    def _store_shot(self, shot: ShotRecord) -> None:
         self._shots.upsert(shot)
-        if (
-            self._upload_queue is not None
-            and self.community_upload_enabled_for(shot.install_id, shot.machine_id)
-            and _shot_is_community_uploadable(shot)
-        ):
-            try:
-                self._upload_queue.enqueue(make_shot_upload_item(shot, now))
-            except Exception as exc:
-                logger.warning(
-                    "Community upload enqueue failed for shot %s; local shot was retained: %s",
-                    shot.shot_id,
-                    exc,
-                )
-                raise
 
-    def _store_recommendation(self, recommendation: Recommendation, now: int) -> None:
+    def _store_recommendation(self, recommendation: Recommendation) -> None:
         self._recommendations.upsert(recommendation)
-        if self._upload_queue is None:
-            return
-        if not self.community_upload_enabled_for(recommendation.install_id, recommendation.machine_id):
-            return
-        try:
-            self._upload_queue.enqueue(make_recommendation_upload_item(recommendation, now))
-        except Exception as exc:
-            logger.warning(
-                "Community upload enqueue failed for recommendation %s; local recommendation was retained: %s",
-                recommendation.recommendation_id,
-                exc,
-            )
-            raise
 
     @staticmethod
     def _require_recommendation_owner(
@@ -772,10 +674,6 @@ class EspressoRLService:
             raise ValueError("recommendation event does not match the stored install owner")
         if machine_id is not None and recommendation.machine_id != machine_id:
             raise ValueError("recommendation event does not match the stored machine owner")
-
-
-def _shot_is_community_uploadable(shot: ShotRecord) -> bool:
-    return shot.shot_type == ShotType.ESPRESSO
 
 
 def _same_immutable_shot_event(

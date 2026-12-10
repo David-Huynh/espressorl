@@ -15,8 +15,6 @@ from espresso_rl.application.cpbo_runtime import CPBORuntimeBridge, strict_conte
 from espresso_rl.application.preference_optimization import (
     ConsecutivePreferenceOptimizationService,
 )
-from espresso_rl.application.upload_payloads import recommendation_upload_payload
-from espresso_rl.application.upload_validation import validate_upload_payload
 from espresso_rl.domain.cpbo import (
     AcquisitionDiagnostics,
     ComparisonMode,
@@ -159,7 +157,7 @@ class CPBORuntimeBridgeTests(unittest.TestCase):
         self.store.close()
         self.temp.cleanup()
 
-    def bridge(self, grinds: list[float], comparison_sink=None) -> CPBORuntimeBridge:
+    def bridge(self, grinds: list[float]) -> CPBORuntimeBridge:
         service = ConsecutivePreferenceOptimizationService(
             self.repository,
             _Engine(grinds),
@@ -172,7 +170,6 @@ class CPBORuntimeBridgeTests(unittest.TestCase):
             self.shots,
             self.recommendations.append,
             strict_context_from_shot,
-            comparison_sink,
             comparison_mode=ComparisonMode.BEST_INCUMBENT,
         )
 
@@ -181,8 +178,7 @@ class CPBORuntimeBridgeTests(unittest.TestCase):
         return self.clock_value
 
     def test_baseline_candidate_and_preference_advance_without_numeric_rating(self) -> None:
-        uploaded_comparisons = []
-        bridge = self.bridge([6.0, 7.0], uploaded_comparisons.append)
+        bridge = self.bridge([6.0, 7.0])
         baseline = _shot("baseline", grind=5.0)
         self.shots.rows[baseline.shot_id] = baseline
 
@@ -193,7 +189,6 @@ class CPBORuntimeBridgeTests(unittest.TestCase):
         self.assertTrue(first.preference_feedback_required)
         self.assertEqual(first.comparison_anchor_shot_id, "baseline")
         self.assertEqual(first.projected_relative_step_from_reference, 6.0)
-        self.assertTrue(validate_upload_payload(recommendation_upload_payload(first)).ok)
 
         candidate = _shot("candidate", grind=6.0)
         self.shots.rows[candidate.shot_id] = candidate
@@ -229,11 +224,6 @@ class CPBORuntimeBridgeTests(unittest.TestCase):
 
         comparisons = self.repository.list_comparisons(first.optimization_run_id)
         self.assertEqual([row.label for row in comparisons], [PreferenceLabel.ANCHOR_BETTER])
-        self.assertEqual(len(uploaded_comparisons), 1)
-        self.assertEqual(uploaded_comparisons[0].new_shot_id, "candidate")
-        self.assertEqual(uploaded_comparisons[0].anchor_shot_id, "baseline")
-        self.assertEqual(uploaded_comparisons[0].label, "anchor_better")
-        self.assertEqual(uploaded_comparisons[0].taste_goal, TasteGoal.balanced())
         self.assertEqual(next_recommendation.comparison_anchor_shot_id, "baseline")
         self.assertEqual(next_recommendation.projected_relative_step_from_reference, 7.0)
 
@@ -848,8 +838,7 @@ class CPBORuntimeBridgeTests(unittest.TestCase):
         self.assertFalse(self.repository.get_state(control.optimization_run_id).stopped_by_user)
 
     def test_actor_only_taste_learning_records_comparisons_without_recommendations(self) -> None:
-        uploaded_comparisons = []
-        bridge = self.bridge([6.0, 7.0], uploaded_comparisons.append)
+        bridge = self.bridge([6.0, 7.0])
         bridge.set_emit_recommendations(False)
 
         s1 = _shot("manual_1", grind=5.0)
@@ -882,9 +871,10 @@ class CPBORuntimeBridgeTests(unittest.TestCase):
         )
         self.assertIsNone(pref_rec)
         self.assertEqual(len(self.recommendations), 0)
-        self.assertEqual(len(uploaded_comparisons), 1)
-        self.assertEqual(uploaded_comparisons[0].new_shot_id, "manual_2")
-        self.assertEqual(uploaded_comparisons[0].label, PreferenceLabel.NEW_BETTER.value)
+        comparisons = self.repository.list_comparisons(out2.preference_request.optimization_run_id)
+        self.assertEqual(len(comparisons), 1)
+        self.assertEqual(comparisons[0].new_shot_id, "manual_2")
+        self.assertEqual(comparisons[0].label, PreferenceLabel.NEW_BETTER)
 
 
 def _recipe_space(recipe: Recipe, _recipe_domain: object) -> RecipeSpace:

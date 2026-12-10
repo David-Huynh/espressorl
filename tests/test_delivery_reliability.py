@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import test_cpbo_runtime_bridge as runtime
 import test_gaggimate_adapter as mqtt
 from espresso_rl.adapters.delivery_receipts import DatabaseDeliveryReceipts
-from espresso_rl.adapters.sqlite_repositories import SQLiteStore, SQLiteUploadQueueRepository
+from espresso_rl.adapters.sqlite_repositories import SQLiteStore
 from espresso_rl.application.cpbo_runtime import _physical_status
 from espresso_rl.domain.cpbo import PhysicalShotStatus
 
@@ -67,26 +67,6 @@ class DeliveryReliabilityTests(unittest.TestCase):
         self.client._delivery_receipts = Mock(get=Mock(return_value=None), record=Mock(side_effect=OSError("disk full")))
         self.deliver(self.preference())
         self.assertEqual(self.broker.published, [])
-
-    def test_queue_failure_retains_saved_shot_for_retry(self):
-        import test_application_service as application
-        from espresso_rl.application.services import EspressoRLService
-        from espresso_rl.adapters.sqlite_repositories import SQLiteShotRepository, SQLiteRecommendationRepository
-        shots = SQLiteShotRepository(self.store)
-        queue = SQLiteUploadQueueRepository(self.store)
-        failing_queue = Mock(wraps=queue)
-        failing_queue.enqueue.side_effect = OSError("disk full")
-        service = EspressoRLService(shots, SQLiteRecommendationRepository(self.store),
-                                   upload_queue=failing_queue, clock=lambda: 200)
-        event = application._shot_event(community_upload_enabled=True)
-        with self.assertRaises(OSError):
-            service.ingest_shot_profile(event)
-        self.assertIsNotNone(shots.get(event.shot_id))
-        self.assertEqual(queue.list_ready(200), [])
-        failing_queue.enqueue.side_effect = None
-        result = service.ingest_shot_profile(event)
-        self.assertTrue(result.replayed)
-        self.assertEqual(len(queue.list_ready(200)), 1)
 
     def test_persisted_preference_recovers_after_model_failure_and_restart(self):
         fixture = runtime.CPBORuntimeBridgeTests()

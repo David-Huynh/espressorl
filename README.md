@@ -25,32 +25,28 @@ machine failure as a taste tie.
 
 The code follows ports and adapters:
 
-- `domain`: canonical espresso and CPBO models
-- `application`: shot, recommendation, preference, upload, and admin use cases
+- `domain`: canonical espresso, CPBO, and NEUBAY policy models
+- `application`: shot, recommendation, preference, live-assist, and local-data use cases
 - `ports`: interfaces required by the core
-- `adapters`: MQTT, SQLite, Postgres, Supabase, dashboard, and file adapters
-- `optimizers`: machine-independent CPBO inference and acquisition
-- `supabase`: signed public ingress, grinder search, and queue migrations
+- `adapters`: MQTT, SQLite, local dashboard, Visualizer/Sprofiler/Gaggiuino export, and model-loader adapters
+- `optimizers`: machine-independent CPBO inference, acquisition, and offline model trainers
 
 ## Installing
 
-Create `data/options.json` from the example and set the MQTT and database
-connection:
+Create `data/options.json` from the example and set the MQTT connection:
 
 ```bash
 mkdir -p data
 cp data/options.example.json data/options.json
 ```
 
-Minimum public-container configuration:
+Minimum container configuration (state is stored locally in `/data/espresso_rl/espresso_rl.db` via SQLite):
 
 ```json
 {
   "mqtt_host": "192.168.1.85",
   "machine_id": "gaggimate:YOUR_TOPIC_ID",
-  "optimizer_mode": "cpbo",
-  "storage_backend": "postgres",
-  "postgres_dsn": "postgresql://espresso_rl:espresso_rl@postgres:5432/espresso_rl"
+  "optimizer_mode": "cpbo"
 }
 ```
 
@@ -130,33 +126,10 @@ conditional models.
 Apply acknowledgement records only what the adapter accepted. Actual next-shot
 data determine whether grind, dose, and output were followed.
 
-## Community Data
-
-Community upload is optional and best-effort. Shot trajectories and pairwise
-comparisons are separate signed records. Local optimization does not wait for
-Supabase, and upload failure does not delete local evidence.
-
-Supabase is a short-lived ingress queue. An admin deployment leases rows,
-mirrors them into its Postgres warehouse, validates them, and routinely removes
-completed source rows. The admin Postgres database is the durable source for
-offline exports.
-
-Export the optimizer-neutral preference dataset with:
-
-```bash
-uv run espresso-rl-export-offline-dataset \
-  --postgres-dsn "$ESPRESSORL_POSTGRES_DSN" \
-  --output-dir offline_dataset
-```
-
-The export is deterministic UTF-8 JSONL plus a SHA-256 manifest. It contains no
-executable or opaque model files.
-
 ## Documentation
 
 - [CPBO mathematics and persistence](docs/cpbo.md)
-- [Operations and admin retention](docs/operations.md)
-- [Offline dataset format](docs/offline-dataset.md)
+- [Operations](docs/operations.md)
 
 ## Development
 

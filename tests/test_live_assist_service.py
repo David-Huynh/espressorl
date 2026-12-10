@@ -554,7 +554,6 @@ def test_gaggimate_mqtt_adapter_live_assist_translations_and_publish() -> None:
         config=cfg,
         on_shot=noop,
         on_correction=noop,
-        on_upload_maintenance=noop,
         on_decision=noop,
         on_apply=noop,
         on_machine_state=noop,

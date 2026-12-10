@@ -11,7 +11,6 @@ from espresso_rl.adapters.sqlite_repositories import (
     SQLiteRecommendationRepository,
     SQLiteShotRepository,
     SQLiteStore,
-    SQLiteUploadQueueRepository,
 )
 from espresso_rl.application.local_data import LocalDataService
 from espresso_rl.domain.models import (
@@ -20,8 +19,6 @@ from espresso_rl.domain.models import (
     RecommendationStatus,
     ShotRecord,
     ShotType,
-    UploadQueueItem,
-    UploadQueueStatus,
 )
 
 
@@ -31,10 +28,8 @@ class LocalDataManagementTests(unittest.TestCase):
             with SQLiteStore(Path(tmp) / "espresso.db") as store:
                 shots = SQLiteShotRepository(store)
                 local = SQLiteLocalDataRepository(store)
-                queue = SQLiteUploadQueueRepository(store)
                 shots.upsert(_shot("espresso_1", shot_type=ShotType.ESPRESSO, optimization_weight=1.0))
                 shots.upsert(_shot("flush_1", shot_type=ShotType.UTILITY_FLUSH, exclude=True))
-                queue.enqueue(_upload("flush_upload", "flush_1"))
                 service = LocalDataService(local, install_id="install_1", machine_id="machine_1", clock=lambda: 20)
 
                 status = service.status(limit=10).to_dict()
@@ -42,7 +37,6 @@ class LocalDataManagementTests(unittest.TestCase):
                 recent = {shot["shot_id"]: shot for shot in status["recent_shots"]}
                 self.assertTrue(recent["espresso_1"]["included_in_optimizer"])
                 self.assertFalse(recent["flush_1"]["included_in_optimizer"])
-                self.assertTrue(recent["flush_1"]["rejected_upload"])
                 self.assertEqual(status["contexts"][0]["eligible_shot_count"], 1)
 
     def test_purge_useless_shots_keeps_optimizer_evidence(self) -> None:
@@ -50,11 +44,9 @@ class LocalDataManagementTests(unittest.TestCase):
             with SQLiteStore(Path(tmp) / "espresso.db") as store:
                 shots = SQLiteShotRepository(store)
                 local = SQLiteLocalDataRepository(store)
-                queue = SQLiteUploadQueueRepository(store)
                 shots.upsert(_shot("espresso_1", shot_type=ShotType.ESPRESSO, optimization_weight=1.0))
                 shots.upsert(_shot("excluded_1", shot_type=ShotType.ESPRESSO, exclude=True))
                 shots.upsert(_shot("flush_1", shot_type=ShotType.UTILITY_FLUSH, exclude=True))
-                queue.enqueue(_upload("flush_upload", "flush_1"))
                 service = LocalDataService(local, install_id="install_1", machine_id="machine_1", clock=lambda: 20)
 
                 dry_run = service.purge_useless_shots(dry_run=True).to_dict()
@@ -65,7 +57,6 @@ class LocalDataManagementTests(unittest.TestCase):
                 self.assertIsNotNone(shots.get("espresso_1"))
                 self.assertIsNone(shots.get("excluded_1"))
                 self.assertIsNone(shots.get("flush_1"))
-                self.assertEqual(store.conn.execute("SELECT COUNT(*) AS count FROM upload_queue").fetchone()["count"], 0)
 
     def test_reset_optimizer_context_excludes_shots_and_supersedes_active_recommendations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -87,17 +78,14 @@ class LocalDataManagementTests(unittest.TestCase):
                 self.assertEqual(shot.optimization_weight, 0.0)  # type: ignore[union-attr]
                 self.assertEqual(rec.status, RecommendationStatus.SUPERSEDED)  # type: ignore[union-attr]
 
-    def test_reset_all_deletes_machine_local_data_and_queued_uploads(self) -> None:
+    def test_reset_all_deletes_machine_local_data(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with SQLiteStore(Path(tmp) / "espresso.db") as store:
                 shots = SQLiteShotRepository(store)
                 recommendations = SQLiteRecommendationRepository(store)
                 local = SQLiteLocalDataRepository(store)
-                queue = SQLiteUploadQueueRepository(store)
                 shots.upsert(_shot("espresso_1", shot_type=ShotType.ESPRESSO, optimization_weight=1.0))
                 recommendations.upsert(_recommendation("rec_1"))
-                queue.enqueue(_upload("shot_upload", "espresso_1", local_record_type="shot"))
-                queue.enqueue(_upload("rec_upload", "rec_1", local_record_type="recommendation"))
                 service = LocalDataService(local, install_id="install_1", machine_id="machine_1", clock=lambda: 20)
 
                 dry_run = service.reset_all(dry_run=True).to_dict()
@@ -105,11 +93,9 @@ class LocalDataManagementTests(unittest.TestCase):
 
                 self.assertEqual(dry_run["counts"]["shots"], 1)
                 self.assertEqual(dry_run["counts"]["recommendations"], 1)
-                self.assertEqual(dry_run["counts"]["upload_queue"], 2)
                 self.assertEqual(result["counts"], dry_run["counts"])
                 self.assertIsNone(shots.get("espresso_1"))
                 self.assertIsNone(recommendations.get("rec_1"))
-                self.assertEqual(store.conn.execute("SELECT COUNT(*) AS count FROM upload_queue").fetchone()["count"], 0)
 
 
 def _shot(
@@ -158,21 +144,6 @@ def _recommendation(recommendation_id: str) -> Recommendation:
         confidence=0.5,
         reason="test",
         status=RecommendationStatus.PENDING,
-    )
-
-
-def _upload(upload_id: str, local_record_id: str, *, local_record_type: str = "shot") -> UploadQueueItem:
-    return UploadQueueItem(
-        upload_id=upload_id,
-        local_record_type=local_record_type,
-        local_record_id=local_record_id,
-        payload_hash=f"{upload_id}_hash",
-        payload_json='{"event_type":"shot_record"}',
-        status=UploadQueueStatus.REJECTED,
-        attempt_count=1,
-        error_message="preflight failed",
-        created_at=10,
-        updated_at=10,
     )
 
 

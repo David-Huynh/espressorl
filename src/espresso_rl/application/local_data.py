@@ -13,7 +13,6 @@ class LocalContextSummary:
     grinder_context_id: str | None
     shot_count: int
     eligible_shot_count: int
-    rejected_upload_count: int
     latest_shot_at: int | None
 
 
@@ -157,7 +156,7 @@ class LocalDataService:
             dry_run=dry_run,
             counts=counts,
             warnings=[
-                "deletes all local shots, recommendations, preference runs, and queued uploads for this machine"
+                "deletes all local shots, recommendations, and preference runs for this machine"
             ],
         )
 
@@ -174,7 +173,6 @@ def _context_summaries(shots: list[ShotRecord]) -> list[LocalContextSummary]:
                 grinder_context_id=grinder_context_id,
                 shot_count=len(context_shots),
                 eligible_shot_count=sum(1 for shot in context_shots if _included_in_optimizer(shot)),
-                rejected_upload_count=sum(1 for shot in context_shots if getattr(shot, "_rejected_upload", False)),
                 latest_shot_at=max((shot.timestamp for shot in context_shots), default=None),
             )
         )
@@ -199,7 +197,6 @@ def _shot_summary(shot: ShotRecord) -> dict:
         "included_in_optimizer": _included_in_optimizer(shot),
         "profile_flow_valid": shot.profile_flow_valid,
         "profile_flow_masked": shot.profile_flow_masked,
-        "rejected_upload": bool(getattr(shot, "_rejected_upload", False)),
     }
 
 

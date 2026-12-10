@@ -18,25 +18,7 @@
     "comparison_mode": "best_incumbent",
     "random_seed": 17
   },
-  "storage_backend": "postgres",
-  "postgres_dsn": "postgresql://espresso_rl:espresso_rl@postgres:5432/espresso_rl",
-  "deployment_role": "public",
-  "community_upload_enabled": true,
-  "supabase_registration_url": "https://xibzsqyrcphktxtuhwng.supabase.co/functions/v1/espresso-rl-register",
-  "supabase_ingest_url": "https://xibzsqyrcphktxtuhwng.supabase.co/functions/v1/espresso-rl-ingest",
-  "upload_secret": "",
-  "upload_token_id": "",
-  "upload_worker_interval_s": 30.0,
-  "upload_max_payload_bytes": 2000000,
-  "admin_collector_enabled": false,
-  "supabase_rest_url": "",
-  "supabase_service_role_key": "",
-  "admin_collector_id": "espresso-rl-admin",
-  "admin_collector_lease_seconds": 300,
-  "admin_collector_interval_s": 30.0,
-  "admin_collector_batch_size": 100,
-  "admin_source_purge_enabled": true,
-  "admin_source_mirrored_retention_days": 1,
-  "admin_source_rejected_retention_days": 30,
-  "admin_source_failed_retention_days": 90
+  "local_dashboard_enabled": false,
+  "local_dashboard_port": 8081,
+  "local_dashboard_token": ""
 }

@@ -25,14 +25,12 @@ from espresso_rl.domain.events import (
     OptimizerSettingsEvent,
     PreferenceFeedbackEvent,
 )
-from espresso_rl.domain.community import PairwiseShotComparison
 from espresso_rl.domain.models import Recipe, Recommendation, RecommendationMode, ShotRecord, ShotType
 from espresso_rl.ports.repositories import ShotRepository
 
 
 RunContextFactory = Callable[[ShotRecord], OptimizationRunContext]
 RecommendationSink = Callable[[Recommendation], None]
-ComparisonSink = Callable[[PairwiseShotComparison], None]
 
 
 @dataclass(frozen=True)
@@ -65,7 +63,6 @@ class CPBORuntimeBridge:
         shots: ShotRepository,
         recommendation_sink: RecommendationSink,
         context_factory: RunContextFactory,
-        comparison_sink: ComparisonSink | None = None,
         *,
         comparison_mode: ComparisonMode,
         emit_recommendations: bool = True,
@@ -75,7 +72,6 @@ class CPBORuntimeBridge:
         self._shots = shots
         self._recommendation_sink = recommendation_sink
         self._context_factory = context_factory
-        self._comparison_sink = comparison_sink
         self._comparison_mode = ComparisonMode(comparison_mode)
         self._emit_recommendations = bool(emit_recommendations)
         self._grinder_warm_start = grinder_warm_start
@@ -326,38 +322,12 @@ class CPBORuntimeBridge:
             updated_state = self._optimizer.record_preference(
                 event.optimization_run_id, event.new_shot_id, event.anchor_shot_id, event.label,
             )
-        comparison = None if event.abstained else self._optimizer.get_comparison(
-            event.optimization_run_id,
-            event.new_shot_id,
-            event.anchor_shot_id,
-        )
         shot = self._shots.get(event.new_shot_id)
         if shot is None:
             raise ValueError("canonical shot for CPBO preference is missing")
         current_recipe = _known_recipe(shot)
         if current_recipe is None:
             raise ValueError("CPBO preference shot no longer has complete recipe controls")
-        if self._comparison_sink is not None and comparison is not None:
-            self._comparison_sink(
-                PairwiseShotComparison(
-                    comparison_id=comparison.comparison_id,
-                    optimization_run_id=comparison.optimization_run_id,
-                    new_shot_id=comparison.new_shot_id,
-                    anchor_shot_id=comparison.anchor_shot_id,
-                    label=comparison.label.value,
-                    comparison_mode=comparison.comparison_mode.value,
-                    created_at=comparison.created_at,
-                    install_id=run.context.install_id,
-                    machine_id=run.context.machine_id,
-                    machine_adapter=shot.machine_adapter,
-                    recommendation_id=shot.recommendation_id,
-                    bean_context_id=run.context.bean_context_id,
-                    grinder_context_id=run.context.grinder_context_id,
-                    profile_id=run.context.profile_id,
-                    raw_profile_hash=run.context.raw_profile_hash,
-                    taste_goal=run.context.taste_goal,
-                )
-            )
         if updated_state.stopped_by_user or updated_state.trust_region_state.locally_converged:
             return None
         if updated_state.pending_shot_id is not None:

@@ -1,28 +1,13 @@
-"""Hypothesis property-based security, privacy, Ed25519, Byzantine, and ETP1 tests."""
+"""Hypothesis property-based security, Ed25519, and signed ESP32 binary tests."""
 
 from __future__ import annotations
 
-import json
 import unittest
 
 import numpy as np
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from espresso_rl.application.upload_payloads import (
-    DISALLOWED_FREE_TEXT_FIELDS,
-    coarsen_upload_timestamp,
-    comparison_upload_payload,
-    pseudonymize_upload_identifier,
-    recommendation_upload_payload,
-    shot_upload_payload,
-)
-from espresso_rl.application.upload_validation import (
-    MAX_UPLOAD_PAYLOAD_BYTES,
-    sanitize_upload_payload,
-    validate_upload_payload,
-)
-from espresso_rl.domain.community import PairwiseShotComparison
 from espresso_rl.domain.ed25519 import (
     _L,
     public_key_from_seed,
@@ -30,13 +15,6 @@ from espresso_rl.domain.ed25519 import (
     solve_registration_pow,
     verify as ed25519_verify,
     verify_registration_pow,
-)
-from espresso_rl.domain.models import (
-    Recommendation,
-    RecommendationMode,
-    RecommendationStatus,
-    ShotRecord,
-    ShotType,
 )
 from espresso_rl.domain.esp32_binary_codec import (
     decode_actor_bin,
@@ -49,7 +27,6 @@ from espresso_rl.domain.preference_reward import (
     REWARD_FEATURE_DIM,
     PreferenceRewardArtifact,
 )
-from espresso_rl.domain.taste_goal import TasteGoal
 
 
 class Ed25519AndPowSecurityTests(unittest.TestCase):
@@ -131,150 +108,6 @@ class Ed25519AndPowSecurityTests(unittest.TestCase):
             verify_registration_pow(public_key_hex=pub_hex, timestamp=ts + 1, nonce=nonce, difficulty_bits=16)
             and verify_registration_pow(public_key_hex=pub_hex, timestamp=ts + 2, nonce=nonce, difficulty_bits=16)
         )
-
-
-class EdgePrivacyMinimizationPropertyTests(unittest.TestCase):
-    @settings(max_examples=40, deadline=None)
-    @given(
-        pii_token=st.text(
-            alphabet=st.characters(min_codepoint=65, max_codepoint=122),
-            min_size=8,
-            max_size=24,
-        ),
-        ts=st.integers(min_value=1_700_000_000, max_value=1_790_000_000),
-        delta_s=st.integers(min_value=0, max_value=7200),
-    )
-    def test_privacy_non_interference_strips_freetext_pseudonymizes_ids_and_coarsens_timestamps(
-        self,
-        pii_token: str,
-        ts: int,
-        delta_s: int,
-    ) -> None:
-        marker = f"PII_{pii_token}_SECRET"
-        raw_machine = f"host-{marker}-AA:BB"
-        raw_bean = f"bean-{marker}-home"
-        raw_grinder = f"grinder-{marker}-kitchen"
-        raw_profile_label = f"profile-{marker}<script>"
-        raw_phase_name = f"phase-{marker}"
-        raw_ref_label = f"ref-{marker}"
-        raw_reason = f"reason-{marker}"
-
-        profile = np.zeros((5, 100), dtype=np.float32)
-        profile[0, :] = 9.0
-        profile[1, :] = 9.0
-        profile[2, :] = 1.8
-        profile[3, :] = 1.8
-        profile[4, :] = np.linspace(0.0, 36.0, 100, dtype=np.float32)
-
-        shot = ShotRecord(
-            shot_id="shot_priv_1",
-            timestamp=ts,
-            install_id="install_alpha",
-            machine_id=raw_machine,
-            machine_adapter="gaggimate",
-            bean_context_id=raw_bean,
-            grinder_context_id=raw_grinder,
-            profile=profile,
-            microns_per_step=12.5,
-            dose_in_g=18.0,
-            dose_target_g=18.0,
-            beverage_out_g=36.0,
-            brew_ratio=2.0,
-            target_yield_g=36.0,
-            target_ratio=2.0,
-            shot_time_s=28.0,
-            profile_temperature_c=93.0,
-            final_phase_temperature_c=93.0,
-            profile_label=raw_profile_label,
-            final_phase_name=raw_phase_name,
-            grinder_reference_label=raw_ref_label,
-            shot_type=ShotType.ESPRESSO,
-            created_at=ts,
-            updated_at=ts + delta_s,
-        )
-        rec = Recommendation(
-            recommendation_id="rec_priv_1",
-            created_at=ts,
-            updated_at=ts + delta_s,
-            expires_at=ts + delta_s + 3600,
-            install_id="install_alpha",
-            machine_id=raw_machine,
-            bean_context_id=raw_bean,
-            grinder_context_id=raw_grinder,
-            grind_delta_steps_from_current=1.0,
-            grind_delta_um_from_current=12.5,
-            projected_relative_step_from_reference=1.0,
-            projected_relative_grind_um_from_reference=12.5,
-            next_dose_g=18.0,
-            target_yield_g=36.0,
-            target_ratio=2.0,
-            mode=RecommendationMode.CPBO_BEST_INCUMBENT,
-            confidence=0.8,
-            reason=raw_reason,
-            status=RecommendationStatus.SHOWN,
-            shown_count=1,
-            source_shot_id="shot_priv_1",
-            optimization_run_id="run_1",
-            comparison_anchor_shot_id="shot_anchor",
-            comparison_mode="best_incumbent",
-            preference_feedback_required=True,
-            grinder_reference_label=raw_ref_label,
-            apply_error=f"err-{marker}",
-        )
-        comp = PairwiseShotComparison(
-            comparison_id="cmp_priv_1",
-            optimization_run_id="run_1",
-            new_shot_id="shot_priv_1",
-            anchor_shot_id="shot_anchor",
-            label="new_better",
-            comparison_mode="best_incumbent",
-            created_at=ts + delta_s,
-            install_id="install_alpha",
-            machine_id=raw_machine,
-            bean_context_id=raw_bean,
-            grinder_context_id=raw_grinder,
-        )
-
-        shot_out = shot_upload_payload(shot)
-        rec_out = recommendation_upload_payload(rec)
-        cmp_out = comparison_upload_payload(comp)
-
-        for payload in (shot_out, rec_out, cmp_out):
-            # 1. Zero forbidden free-text keys present.
-            for forbidden in DISALLOWED_FREE_TEXT_FIELDS:
-                self.assertNotIn(forbidden, payload)
-            # 2. Raw PII token never appears anywhere in serialized JSON.
-            serialized = json.dumps(payload, sort_keys=True)
-            self.assertNotIn(marker, serialized)
-            self.assertLessEqual(len(serialized.encode("utf-8")), MAX_UPLOAD_PAYLOAD_BYTES)
-            # 3. Passes strict minimized upload validation.
-            val = validate_upload_payload(payload)
-            self.assertTrue(val.ok, val.errors)
-            # 4. Sanitizer preserves zero free-text fields.
-            sanitized = sanitize_upload_payload(payload)
-            for forbidden in DISALLOWED_FREE_TEXT_FIELDS:
-                self.assertNotIn(forbidden, sanitized)
-
-        # 5. Deterministic within install (joins preserved), unlinkable across installs.
-        self.assertEqual(shot_out["machine_id"], cmp_out["machine_id"])
-        self.assertEqual(shot_out["bean_context_id"], cmp_out["bean_context_id"])
-        self.assertEqual(shot_out["grinder_context_id"], rec_out["grinder_context_id"])
-        self.assertTrue(shot_out["machine_id"].startswith("ps_m_"))
-        self.assertNotEqual(
-            shot_out["machine_id"],
-            pseudonymize_upload_identifier("install_beta", "m", raw_machine),
-        )
-        # Idempotent pseudonymization.
-        self.assertEqual(
-            pseudonymize_upload_identifier("install_alpha", "m", shot_out["machine_id"]),
-            shot_out["machine_id"],
-        )
-
-        # 6. Timestamps coarsened to UTC hour boundaries and order-preserving.
-        self.assertEqual(shot_out["timestamp"] % 3600, 0)
-        self.assertEqual(rec_out["created_at"] % 3600, 0)
-        self.assertLessEqual(rec_out["created_at"], rec_out["updated_at"])
-        self.assertEqual(coarsen_upload_timestamp(ts), (ts // 3600) * 3600)
 
 
 class SignedEsp32BinaryPropertyTests(unittest.TestCase):

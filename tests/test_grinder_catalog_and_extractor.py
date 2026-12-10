@@ -15,7 +15,6 @@ from espresso_rl.adapters.json_grinder_catalog import BUNDLED_GRINDER_CATALOG_PA
 from espresso_rl.adapters.visualizer_grinder_extractor import (
     classify_grinder_and_burr,
     extract_grinder_catalog_from_visualizer_dirs,
-    render_supabase_catalog_migration_sql,
     write_catalog_json,
 )
 from espresso_rl.application.grinder_warm_start import LocalGrinderWarmStartService
@@ -48,7 +47,6 @@ from espresso_rl.domain.models import (
     ShotRecord,
     ShotType,
 )
-from espresso_rl.main import grinder_catalog_search_url
 
 
 class _InMemoryShotRepo:
@@ -361,20 +359,16 @@ class VisualizerExtractorAndCatalogAdapterTests(unittest.TestCase):
             self.assertEqual(p64.empirical_user_count, 2)
             self.assertEqual(summary.flagged_direction_mismatches, ())
 
-            # Round-trip JSON + SQL must contain zero raw dial settings (like 3.7 or 120.0).
+            # Round-trip JSON must contain zero raw dial settings (like 3.7 or 120.0).
             out_json = root / "catalog.json"
             write_catalog_json(entries, out_json)
+            raw_json = out_json.read_text(encoding="utf-8")
+            self.assertNotIn("3.7", raw_json)
             loaded = JsonGrinderCatalog.load(out_json)
             self.assertEqual(len(loaded.list_entries()), len(entries))
             resolved = loaded.resolve_by_name("Lagom P64")
             self.assertIsNotNone(resolved)
             self.assertAlmostEqual(resolved.empirical_hydraulic_slope_per_step, 1.35, delta=0.10)  # type: ignore[union-attr]
-
-            sql = render_supabase_catalog_migration_sql(entries)
-            self.assertIn("INSERT INTO public.espressorl_grinder_catalog", sql)
-            self.assertIn("ON CONFLICT (grinder_id) DO UPDATE", sql)
-            self.assertIn("option_o_lagom_p64", sql)
-            self.assertNotIn("3.7", sql)
 
     def test_extractor_flags_inverted_direction_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -528,7 +522,6 @@ class BlankMicronsAndWarmStartIntegrationTests(unittest.TestCase):
             config=cfg,
             on_shot=noop,
             on_correction=noop,
-            on_upload_maintenance=noop,
             on_decision=noop,
             on_apply=noop,
             on_machine_state=noop,
@@ -578,35 +571,6 @@ class BlankMicronsAndWarmStartIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(recipe)
         self.assertAlmostEqual(recipe.relative_grind_steps_from_reference, 1.5)  # type: ignore[union-attr]
 
-    def test_grinder_catalog_search_url_prefers_supabase_and_falls_back_to_lan_dashboard(self) -> None:
-        cfg_supa = Config(
-            mqtt_host="localhost",
-            supabase_ingest_url="https://demo.supabase.co/functions/v1/espresso-rl-ingest",
-            local_dashboard_enabled=True,
-            local_dashboard_host="192.168.1.50",
-            local_dashboard_port=8123,
-        )
-        self.assertEqual(
-            grinder_catalog_search_url(cfg_supa),
-            "https://demo.supabase.co/functions/v1/espresso-rl-grinder-search",
-        )
-
-        cfg_lan = Config(
-            mqtt_host="localhost",
-            local_dashboard_enabled=True,
-            local_dashboard_host="192.168.1.50",
-            local_dashboard_port=8123,
-        )
-        self.assertEqual(grinder_catalog_search_url(cfg_lan), "http://192.168.1.50:8123/api/grinders/search")
-
-        cfg_loopback = Config(
-            mqtt_host="localhost",
-            local_dashboard_enabled=True,
-            local_dashboard_host="127.0.0.1",
-            local_dashboard_port=8123,
-        )
-        self.assertEqual(grinder_catalog_search_url(cfg_loopback), "")
-
     @unittest.skipUnless(
         importlib.util.find_spec("fastapi") and importlib.util.find_spec("httpx"),
         "FastAPI TestClient dependencies are not installed",
@@ -621,12 +585,9 @@ class BlankMicronsAndWarmStartIntegrationTests(unittest.TestCase):
             def status(self, limit: int = 500) -> LocalDataStatus:
                 return LocalDataStatus("i", "m", [], [])
 
-        class _FakeUpload:
-            pass
-
         catalog = JsonGrinderCatalog.load()
         client = TestClient(
-            create_local_dashboard_app(_FakeLocal(), _FakeUpload(), "a" * 32, grinder_catalog=catalog)
+            create_local_dashboard_app(_FakeLocal(), "a" * 32, grinder_catalog=catalog)
         )
         # Too short -> empty suggestions
         r_short = client.get("/api/grinders/search?q=z")

@@ -69,7 +69,7 @@ class ParsedGrinderSetting:
 
 
 def normalize_grinder_text(value: str) -> str:
-    """Canonical lowercase ASCII search key matching Supabase `espressorl_grinder_aliases`."""
+    """Canonical lowercase ASCII search key for grinder alias matching."""
     decomposed = unicodedata.normalize("NFKD", str(value or "").lower())
     stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
     cleaned = _SEARCH_NON_ALNUM_RE.sub(" ", stripped)

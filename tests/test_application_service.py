@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +8,6 @@ from espresso_rl.adapters.sqlite_repositories import (
     SQLiteRecommendationRepository,
     SQLiteShotRepository,
     SQLiteStore,
-    SQLiteUploadQueueRepository,
 )
 from espresso_rl.application.services import EspressoRLService
 from espresso_rl.domain.events import RecommendationApplyEvent, ShotCorrectionEvent, ShotProfileEvent
@@ -18,7 +16,6 @@ from espresso_rl.domain.models import (
     RecommendationApplyStatus,
     RecommendationMode,
     RecommendationStatus,
-    UploadQueueStatus,
 )
 
 
@@ -43,15 +40,13 @@ class ApplicationServiceTests(unittest.TestCase):
                 self.assertFalse(hasattr(stored, "human_rating"))
                 self.assertFalse(hasattr(stored, "reward"))
 
-    def test_local_optimization_disabled_drops_without_upload_consent(self) -> None:
+    def test_local_optimization_disabled_drops_shot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with SQLiteStore(Path(tmp) / "espresso.db") as store:
                 shots = SQLiteShotRepository(store)
-                queue = SQLiteUploadQueueRepository(store)
                 service = EspressoRLService(
                     shots,
                     SQLiteRecommendationRepository(store),
-                    upload_queue=queue,
                     clock=lambda: 200,
                 )
 
@@ -62,65 +57,22 @@ class ApplicationServiceTests(unittest.TestCase):
                 self.assertFalse(result.stored)
                 self.assertEqual(result.dropped_reason, "local_optimization_disabled")
                 self.assertIsNone(shots.get("shot_1"))
-                self.assertEqual(queue.count_by_status(), {})
 
-    def test_local_optimization_disabled_can_still_queue_community_upload(self) -> None:
+    def test_exact_shot_replay_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with SQLiteStore(Path(tmp) / "espresso.db") as store:
-                shots = SQLiteShotRepository(store)
-                queue = SQLiteUploadQueueRepository(store)
-                service = EspressoRLService(
-                    shots,
-                    SQLiteRecommendationRepository(store),
-                    upload_queue=queue,
-                    clock=lambda: 200,
-                    community_upload_enabled_default=True,
-                )
-
-                result = service.ingest_shot_profile(
-                    _shot_event(local_optimization_enabled=False)
-                )
-
-                self.assertTrue(result.stored)
-                stored = shots.get("shot_1")
-                self.assertIsNotNone(stored)
-                self.assertTrue(stored.exclude_from_local_optimization)  # type: ignore[union-attr]
-                self.assertEqual(queue.count_by_status().get(UploadQueueStatus.PENDING), 1)
-
-    def test_community_upload_is_independent_and_requires_explicit_consent(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            with SQLiteStore(Path(tmp) / "espresso.db") as store:
-                queue = SQLiteUploadQueueRepository(store)
                 service = EspressoRLService(
                     SQLiteShotRepository(store),
                     SQLiteRecommendationRepository(store),
-                    upload_queue=queue,
                     clock=lambda: 200,
                 )
-
-                service.ingest_shot_profile(_shot_event(community_upload_enabled=True))
-
-                counts = queue.count_by_status()
-                self.assertEqual(counts.get(UploadQueueStatus.PENDING), 1)
-
-    def test_exact_shot_replay_is_idempotent_and_does_not_requeue_upload(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            with SQLiteStore(Path(tmp) / "espresso.db") as store:
-                queue = SQLiteUploadQueueRepository(store)
-                service = EspressoRLService(
-                    SQLiteShotRepository(store),
-                    SQLiteRecommendationRepository(store),
-                    upload_queue=queue,
-                    clock=lambda: 200,
-                )
-                event = _shot_event(community_upload_enabled=True)
+                event = _shot_event()
 
                 first = service.ingest_shot_profile(event)
                 replay = service.ingest_shot_profile(event)
 
                 self.assertFalse(first.replayed)
                 self.assertTrue(replay.replayed)
-                self.assertEqual(queue.count_by_status().get(UploadQueueStatus.PENDING), 1)
 
     def test_conflicting_shot_replay_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -184,24 +136,16 @@ class ApplicationServiceTests(unittest.TestCase):
                         )
                     )
 
-    def test_shot_parameter_correction_recomputes_recipe_and_replaces_upload(self) -> None:
+    def test_shot_parameter_correction_recomputes_recipe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with SQLiteStore(Path(tmp) / "espresso.db") as store:
                 shots = SQLiteShotRepository(store)
-                queue = SQLiteUploadQueueRepository(store)
                 service = EspressoRLService(
                     shots,
                     SQLiteRecommendationRepository(store),
-                    upload_queue=queue,
                     clock=lambda: 250,
                 )
-                service.ingest_shot_profile(_shot_event(community_upload_enabled=True))
-                original_upload = queue.list_by_status(UploadQueueStatus.PENDING)[0]
-                queue.update_status(
-                    original_upload.upload_id,
-                    UploadQueueStatus.UPLOADED,
-                    now=210,
-                )
+                service.ingest_shot_profile(_shot_event())
 
                 corrected = service.record_shot_correction(
                     ShotCorrectionEvent(
@@ -224,15 +168,6 @@ class ApplicationServiceTests(unittest.TestCase):
                 self.assertAlmostEqual(corrected.target_ratio, 42.0 / 17.5)
                 self.assertAlmostEqual(corrected.brew_ratio, 41.5 / 17.5)
                 self.assertEqual(corrected.beverage_out_observation, "user_corrected")
-                pending = queue.list_by_status(UploadQueueStatus.PENDING)
-                self.assertEqual(len(pending), 1)
-                self.assertEqual(
-                    len(queue.list_by_status(UploadQueueStatus.UPLOADED)),
-                    1,
-                )
-                payload = json.loads(pending[0].payload_json)
-                self.assertEqual(payload["dose_in_g"], 17.5)
-                self.assertEqual(payload["target_yield_g"], 42.0)
 
     def test_cross_owner_correction_does_not_mutate_canonical_shot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
