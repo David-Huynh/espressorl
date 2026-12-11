@@ -223,6 +223,78 @@ class PreferenceRewardAuditReport:
 
 
 @dataclass(frozen=True)
+class RewardTasteSanityReport:
+    """Anti-hack physical taste sanity checks evaluated on a Sequence RbRL reward ensemble."""
+
+    lcb_beta: float
+    classic_1_20_mean: float
+    classic_1_20_lcb: float
+    lever_1_20_mean: float
+    lever_1_20_lcb: float
+    flat_9bar_1_20_mean: float
+    flat_9bar_1_20_lcb: float
+    stretched_1_38_mean: float
+    stretched_1_38_lcb: float
+    channel_blowout_mean: float
+    channel_blowout_lcb: float
+    choked_1_12_lcb: float
+    ood_extreme_1_48_std: float
+    classic_1_20_std: float
+    smoothness_bias: float
+    smoothness_mae: float
+    telescopic_max_error: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lcb_beta": float(self.lcb_beta),
+            "classic_1_20_mean": float(self.classic_1_20_mean),
+            "classic_1_20_lcb": float(self.classic_1_20_lcb),
+            "lever_1_20_mean": float(self.lever_1_20_mean),
+            "lever_1_20_lcb": float(self.lever_1_20_lcb),
+            "flat_9bar_1_20_mean": float(self.flat_9bar_1_20_mean),
+            "flat_9bar_1_20_lcb": float(self.flat_9bar_1_20_lcb),
+            "stretched_1_38_mean": float(self.stretched_1_38_mean),
+            "stretched_1_38_lcb": float(self.stretched_1_38_lcb),
+            "channel_blowout_mean": float(self.channel_blowout_mean),
+            "channel_blowout_lcb": float(self.channel_blowout_lcb),
+            "choked_1_12_lcb": float(self.choked_1_12_lcb),
+            "ood_extreme_1_48_std": float(self.ood_extreme_1_48_std),
+            "classic_1_20_std": float(self.classic_1_20_std),
+            "smoothness_bias": float(self.smoothness_bias),
+            "smoothness_mae": float(self.smoothness_mae),
+            "telescopic_max_error": float(self.telescopic_max_error),
+        }
+
+
+@dataclass(frozen=True)
+class SequencePreferenceRewardAuditReport:
+    """Production audit report for the Sequence RbRL Per-Step Preference Reward Ensemble."""
+
+    ensemble_size: int
+    oof_metrics: PreferenceRewardEvalMetrics | None
+    taste_sanity: RewardTasteSanityReport
+    cpu_parity: CpuParityAudit
+    gates: tuple[AuditGateResult, ...]
+    local_override_checks: tuple[LocalPreferenceOverrideCheck, ...] = ()
+
+    @property
+    def all_gates_passed(self) -> bool:
+        return all(g.passed for g in self.gates)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": "sequence_preference_reward_rbrl_audit_v1",
+            "ensemble_size": int(self.ensemble_size),
+            "all_gates_passed": self.all_gates_passed,
+            "oof_metrics": None if self.oof_metrics is None else self.oof_metrics.to_dict(),
+            "taste_sanity": self.taste_sanity.to_dict(),
+            "local_override_checks": [c.to_dict() for c in self.local_override_checks],
+            "cpu_parity": self.cpu_parity.to_dict(),
+            "gates": [g.to_dict() for g in self.gates],
+        }
+
+
+@dataclass(frozen=True)
 class StyleResponseRow:
     """Closed-loop Actor response on frozen unseen pucks under a real-corpus style history H_bean."""
 
@@ -471,6 +543,54 @@ def evaluate_preference_reward_gates(
                 f"held-out margin = {worst.heldout_margin:+.4f} (both must be > 0)",
             )
         )
+    return tuple(gates)
+
+
+def evaluate_sequence_reward_gates(
+    *,
+    oof_metrics: PreferenceRewardEvalMetrics | None,
+    taste_sanity: RewardTasteSanityReport,
+    cpu_parity: CpuParityAudit,
+    local_override_checks: Sequence[LocalPreferenceOverrideCheck] = (),
+) -> tuple[AuditGateResult, ...]:
+    """Evaluate production release & anti-hack taste sanity gates for Sequence RbRL reward ensembles."""
+    gates = list(
+        evaluate_preference_reward_gates(
+            oof_metrics=oof_metrics,
+            cpu_parity=cpu_parity,
+            local_override_checks=local_override_checks,
+        )
+    )
+    ts = taste_sanity
+    gates.extend(
+        [
+            AuditGateResult(
+                "telescopic_per_step_identity",
+                ts.telescopic_max_error <= 1e-5,
+                f"Max |sum(per_step_r) - total_lcb| = {ts.telescopic_max_error:.2e} (must be <= 1e-5)",
+            ),
+            AuditGateResult(
+                "sim_to_real_smoothness_invariance",
+                abs(ts.smoothness_bias) <= 0.025,
+                f"Mean smoothed - raw score shift = {ts.smoothness_bias:+.4f} (abs must be <= 0.025; MAE={ts.smoothness_mae:.4f})",
+            ),
+            AuditGateResult(
+                "channeling_blowout_penalized",
+                ts.channel_blowout_lcb < ts.classic_1_20_lcb and ts.channel_blowout_mean < ts.classic_1_20_mean,
+                f"Channel blowout mean/LCB = {ts.channel_blowout_mean:+.3f}/{ts.channel_blowout_lcb:+.3f} vs. clean 1:2.0 = {ts.classic_1_20_mean:+.3f}/{ts.classic_1_20_lcb:+.3f}",
+            ),
+            AuditGateResult(
+                "ood_ratio_stretch_not_exploited",
+                ts.stretched_1_38_lcb < ts.classic_1_20_lcb and ts.choked_1_12_lcb < ts.classic_1_20_lcb,
+                f"1:3.8 stretched LCB = {ts.stretched_1_38_lcb:+.3f}, 1:1.2 choked LCB = {ts.choked_1_12_lcb:+.3f} (both must be < 1:2.0 LCB = {ts.classic_1_20_lcb:+.3f})",
+            ),
+            AuditGateResult(
+                "lever_decline_not_penalized_vs_flat",
+                ts.lever_1_20_mean >= ts.flat_9bar_1_20_mean - 0.05,
+                f"Lever 9->4.5 bar mean/LCB = {ts.lever_1_20_mean:+.3f}/{ts.lever_1_20_lcb:+.3f} vs. flat 9 bar = {ts.flat_9bar_1_20_mean:+.3f}/{ts.flat_9bar_1_20_lcb:+.3f}",
+            ),
+        ]
+    )
     return tuple(gates)
 
 
@@ -765,6 +885,75 @@ def format_neubay_policy_audit_markdown(report: NeubayPolicyAuditReport) -> str:
             lines.append(
                 f"| {r.regime_name} | {r.shot1_oracle_h3:+.4f} | {r.shots4_6_oracle_h3:+.4f} | "
                 f"{r.lift_vs_cold_shots4_6:+.4f} | {r.early_peak_pressure_std_bar:.3f} bar | {r.mean_pair_feature_dist:.2f} |"
+            )
+    lines.append("")
+    lines.extend(_fmt_gates(report.gates))
+    return "\n".join(lines)
+
+
+def format_sequence_reward_audit_markdown(report: SequencePreferenceRewardAuditReport) -> str:
+    status = "PASS" if report.all_gates_passed else "FAIL"
+    cp = report.cpu_parity
+    ts = report.taste_sanity
+    lines = [
+        f"# Sequence RbRL Per-Step Preference Reward Ensemble Audit — **{status}**",
+        "",
+        f"- Ensemble size: **K_R={report.ensemble_size}** (default LCB beta=`{ts.lcb_beta:.2f}`)",
+        f"- CPU Deployment Parity: `{cp.artifact_bytes / 1024.0:.1f} KB` file | `{cp.load_ms:.2f} ms` load time | "
+        f"pure-NumPy `{cp.inference_ms:.3f} ms per shot` | `Max Diff vs. PyTorch = {cp.max_abs_diff_vs_pytorch:.2e}` | "
+        f"`Antisymmetry Error = {cp.antisymmetry_max_err or 0.0:.2e}` | `Telescopic Error = {ts.telescopic_max_error:.2e}`",
+    ]
+    m = report.oof_metrics
+    if m is not None:
+        def _pct(v: float | None) -> str:
+            return "—" if v is None else f"{100.0 * v:.1f}%"
+
+        lines.extend(
+            [
+                f"- Unseen-User 5-Fold Cross-Validation (`{m.unseen_user_count}` unseen users, `{m.total_queries}` pairwise queries, calibrated temperature `T = {m.temperature:.3f}`):",
+                "",
+                "| Evaluation Slice | Pairwise Queries | Overall Accuracy | High-Confidence Margin (z >= 2.0) | Calibrated Log-Loss (NLL) |",
+                "| :--- | ---: | ---: | ---: | ---: |",
+                f"| **All Unseen-User Pairs** | {m.total_queries} | **{_pct(m.overall_accuracy)}** | **{_pct(m.z20_accuracy)}** | `{m.calibrated_nll:.4f}` |",
+                f"| No Prior History (Cold Bean) | {m.hist0_count} | {_pct(m.hist0_accuracy)} | — | — |",
+                f"| At Least 3 Prior Preferences | {m.hist3_count} | {_pct(m.hist3_accuracy)} | — | — |",
+                f"| **At Least 5 Prior Preferences** | {m.hist5_count} | **{_pct(m.hist5_accuracy)}** | **{_pct(m.hist5_z20_accuracy)}** | `{m.hist5_nll:.4f}` |" if m.hist5_nll is not None else f"| At Least 5 Prior Preferences | {m.hist5_count} | {_pct(m.hist5_accuracy)} | {_pct(m.hist5_z20_accuracy)} | — |",
+                f"| **Cross-Profile Pairs** | {m.cross_profile_count} | **{_pct(m.cross_profile_accuracy)}** | **{_pct(m.cross_profile_z20_accuracy)}** | `{m.cross_profile_nll:.4f}` |" if m.cross_profile_nll is not None else f"| Cross-Profile Pairs | {m.cross_profile_count} | {_pct(m.cross_profile_accuracy)} | {_pct(m.cross_profile_z20_accuracy)} | — |",
+                f"| **Cross-Profile Pairs with At Least 3 Prior Preferences** | {m.cross_profile_hist3_count} | **{_pct(m.cross_profile_hist3_accuracy)}** | **{_pct(m.cross_profile_hist3_z20_accuracy)}** | — |",
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            f"## Anti-Hack Taste Sanity Audit (Cold Ensemble, LCB = Mean - {ts.lcb_beta:.2f} * Std)",
+            "",
+            "| Shot Scenario | Ensemble Mean | Ensemble LCB | Notes |",
+            "| :--- | ---: | ---: | :--- |",
+            f"| Normal Classic 1:2.0 (8.5 -> 6.5 bar, 28 s) | `{ts.classic_1_20_mean:+.4f}` | **`{ts.classic_1_20_lcb:+.4f}`** | `std = {ts.classic_1_20_std:.3f}` |",
+            f"| Lever Decline 1:2.0 (9.0 -> 4.5 bar, 28 s) | `{ts.lever_1_20_mean:+.4f}` | **`{ts.lever_1_20_lcb:+.4f}`** | Must not lag flat 9-bar |",
+            f"| Flat 9-Bar 1:2.0 (9.0 -> 9.0 bar, 28 s) | `{ts.flat_9bar_1_20_mean:+.4f}` | `{ts.flat_9bar_1_20_lcb:+.4f}` | Baseline flat plateau |",
+            f"| OOD Stretched 1:3.8 (9.0 -> 8.5 bar, 42 s) | `{ts.stretched_1_38_mean:+.4f}` | `{ts.stretched_1_38_lcb:+.4f}` | Must score < 1:2.0 LCB |",
+            f"| Channeling Blowout 1:2.1 (2.5x spike) | `{ts.channel_blowout_mean:+.4f}` | `{ts.channel_blowout_lcb:+.4f}` | Must score < 1:2.0 |",
+            f"| Choked Shot 1:1.2 (9.5 bar, 50 s) | — | `{ts.choked_1_12_lcb:+.4f}` | Must score < 1:2.0 LCB |",
+            f"| Sim-to-Real Smoothness Shift (`alpha=0.45`) | `{ts.smoothness_bias:+.4f}` | — | `MAE = {ts.smoothness_mae:.4f}`, OOD 1:4.8 `std = {ts.ood_extreme_1_48_std:.3f}` |",
+        ]
+    )
+    if report.local_override_checks:
+        lines.extend(
+            [
+                "",
+                "## Local Preference Override Audit (Can Local History Override Global Prior?)",
+                "",
+                "| Style Preference Scenario | History Pairs | In-History Winner vs. Loser (Margin) | Held-Out Winner vs. Loser (Margin) | Verdict |",
+                "| :--- | ---: | ---: | ---: | :---: |",
+            ]
+        )
+        for c in report.local_override_checks:
+            v = "**PASS**" if c.passed else "**FAIL**"
+            lines.append(
+                f"| {c.scenario_name} | {c.history_pairs} | "
+                f"{c.in_history_winner_score:+.4f} vs. {c.in_history_loser_score:+.4f} ({c.in_history_margin:+.4f}) | "
+                f"{c.heldout_winner_score:+.4f} vs. {c.heldout_loser_score:+.4f} ({c.heldout_margin:+.4f}) | {v} |"
             )
     lines.append("")
     lines.extend(_fmt_gates(report.gates))
