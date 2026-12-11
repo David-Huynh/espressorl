@@ -197,6 +197,7 @@ def run_public(config: Config) -> None:
     live_assist = LiveAssistPolicyService(
         actor=loaded_models.actor if loaded_models is not None else None,
         h3=loaded_models.h3 if loaded_models is not None else None,
+        seq_encoder=loaded_models.seq_encoder if loaded_models is not None else None,
         shots=shot_repo,
         taste_history=actor_taste_repo,
         publisher=_LateBoundLiveCommandPublisher(),

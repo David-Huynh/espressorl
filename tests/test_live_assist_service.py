@@ -307,6 +307,9 @@ def test_bundled_model_loader_and_corrupt_override_fallback(tmp_path: Path) -> N
     loaded = load_verified_neubay_models()
     assert loaded is not None
     assert loaded.actor.dual_limit is True
+    assert loaded.actor.history_encoder_type == "sequence_rbrl_a3"
+    assert loaded.seq_encoder is not None
+    assert loaded.h3 is None
     assert loaded.actor_bytes == BUNDLED_ACTOR_PATH.stat().st_size
     assert loaded.h3_bytes == BUNDLED_H3_PATH.stat().st_size
 
@@ -315,6 +318,7 @@ def test_bundled_model_loader_and_corrupt_override_fallback(tmp_path: Path) -> N
     fallback = load_verified_neubay_models(actor_override_path=bad_actor)
     assert fallback is not None
     assert fallback.actor_source.startswith("bundled:")
+    assert fallback.seq_encoder is not None
 
     none_loaded = load_verified_neubay_models(
         actor_override_path=bad_actor,
@@ -337,6 +341,7 @@ def test_live_assist_policy_service_4hz_stage1_vs_stage2_and_clear() -> None:
     svc = LiveAssistPolicyService(
         actor=loaded.actor,
         h3=loaded.h3,
+        seq_encoder=loaded.seq_encoder,
         shots=shots,
         taste_history=taste_repo,
         publisher=publisher,
@@ -741,6 +746,7 @@ def test_resolve_initial_live_targets_and_phase0_no_slew_dip() -> None:
     svc = LiveAssistPolicyService(
         actor=loaded.actor,
         h3=loaded.h3,
+        seq_encoder=loaded.seq_encoder,
         shots=_InMemoryShotRepo(),
         taste_history=_InMemoryTasteHistoryRepo(),
         publisher=publisher,

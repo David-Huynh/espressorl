@@ -18,6 +18,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from espresso_rl.domain.hydraulic_world_model import HydraulicTrainingEpisode
+from espresso_rl.domain.preference_reward import SYSTEM_INFO_EXTENDED_RECORDING
 
 SEQ_REWARD_FORMAT = "espresso_rl_sequence_reward_rbrl_v1"
 SEQ_REWARD_ENSEMBLE_FORMAT = "espresso_rl_sequence_reward_ensemble_v1"
@@ -312,6 +313,112 @@ def build_sequence_reward_trajectory(
     )
     nuis = np.asarray([(dose - 18.0) / 4.0, log_g_med / 2.0, log_g_pk / 2.0], dtype=np.float32)
     return SequenceShotObservation(seq=seq, mass=mass_w, term=term, nuis=nuis)
+
+
+def extract_sequence_reward_observation(
+    *,
+    elapsed_s: Sequence[float] | np.ndarray,
+    pressure_bar: Sequence[float] | np.ndarray,
+    beverage_flow_gs: Sequence[float] | np.ndarray,
+    weight_g: Sequence[float] | np.ndarray,
+    dose_g: float,
+    temperature_c: Sequence[float] | np.ndarray | None = None,
+    valve_open: Sequence[bool | int] | np.ndarray | None = None,
+    system_info: Sequence[int] | np.ndarray | None = None,
+    roast_level_code: float = 0.0,
+) -> SequenceShotObservation:
+    """Build a canonical 2 Hz `SequenceShotObservation` from raw telemetry with zero-trust filtering.
+
+    Matches C++17 `EspressoRL::extractSequenceTrajectory` identically:
+    1. Drops `SYSTEM_INFO_EXTENDED_RECORDING` ticks, non-finite samples, and post-cup-removal weight drops.
+    2. Trims trailing closed-valve ticks after the last open valve (when >= 4 open-valve ticks exist).
+    3. Resamples onto uniform 4 Hz (`0.25 s`) knots via monotonic linear interpolation so jittered firmware
+       sample intervals preserve exact wall-clock shot time and physical derivatives (`dP/dt`, `dQ/dt`).
+    4. Runs `build_sequence_reward_trajectory(..., dt_in_s=0.25)`.
+    """
+    dose = _require_finite(dose_g, "dose_g")
+    if not (4.0 <= dose <= 40.0):
+        raise ValueError(f"dose_g must be in [4.0, 40.0], got {dose}")
+    _require_finite(roast_level_code, "roast_level_code")
+
+    t_in = np.asarray(elapsed_s, dtype=np.float64)
+    p_in = np.asarray(pressure_bar, dtype=np.float64)
+    q_in = np.asarray(beverage_flow_gs, dtype=np.float64)
+    w_in = np.asarray(weight_g, dtype=np.float64)
+    n = len(t_in)
+    if n < 4 or len(p_in) != n or len(q_in) != n or len(w_in) != n:
+        raise ValueError("trajectory arrays must have equal length >= 4")
+
+    temp_in = (
+        np.asarray(temperature_c, dtype=np.float64)
+        if temperature_c is not None and len(temperature_c) == n
+        else np.full(n, 93.0, dtype=np.float64)
+    )
+    valve_in = (
+        np.asarray(valve_open, dtype=bool)
+        if valve_open is not None and len(valve_open) == n
+        else np.ones(n, dtype=bool)
+    )
+    sys_in = (
+        np.asarray(system_info, dtype=np.int64)
+        if system_info is not None and len(system_info) == n
+        else np.zeros(n, dtype=np.int64)
+    )
+
+    valid_idx: list[int] = []
+    max_w = 0.0
+    for i in range(n):
+        if (int(sys_in[i]) & SYSTEM_INFO_EXTENDED_RECORDING) != 0:
+            continue
+        if not (math.isfinite(t_in[i]) and math.isfinite(p_in[i]) and math.isfinite(q_in[i]) and math.isfinite(w_in[i])):
+            continue
+        if w_in[i] + 1.0 < max_w:
+            continue
+        if w_in[i] > max_w:
+            max_w = float(w_in[i])
+        valid_idx.append(i)
+
+    if len(valid_idx) < 4:
+        raise ValueError("insufficient valid trajectory samples after filtering")
+
+    idx = np.asarray(valid_idx, dtype=np.int64)
+    v_f = valve_in[idx]
+    if int(np.sum(v_f)) >= 4:
+        end_v = int(np.flatnonzero(v_f)[-1]) + 1
+        idx = idx[: max(4, end_v)]
+
+    t_v = np.clip(t_in[idx], 0.0, 300.0)
+    p_v = np.clip(p_in[idx], 0.0, 15.0)
+    q_v = np.clip(q_in[idx], 0.0, 12.0)
+    w_v = np.clip(w_in[idx], 0.0, 300.0)
+    temp_raw = temp_in[idx]
+    temp_v = np.where(np.isfinite(temp_raw) & (temp_raw >= 60.0) & (temp_raw <= 110.0), temp_raw, 93.0)
+
+    t_rel = np.maximum.accumulate(np.maximum(0.0, t_v - float(t_v[0])))
+    t_end = float(t_rel[-1])
+    if t_end >= 0.75:
+        n_4hz = max(4, min(SEQ_REWARD_MAX_LEN * 2, int(round(t_end / 0.25)) + 1))
+        grid = np.arange(n_4hz, dtype=np.float64) * 0.25
+        p_u = np.interp(grid, t_rel, p_v)
+        q_u = np.interp(grid, t_rel, q_v)
+        w_u = np.interp(grid, t_rel, w_v)
+        temp_u = np.interp(grid, t_rel, temp_v)
+        valve_u = np.ones(n_4hz, dtype=np.bool_)
+    else:
+        p_u, q_u, w_u, temp_u = p_v, q_v, w_v, temp_v
+        valve_u = np.ones(len(p_v), dtype=np.bool_)
+
+    return build_sequence_reward_trajectory(
+        pressure_bar=p_u,
+        beverage_flow_gs=q_u,
+        weight_g=w_u,
+        temperature_c=temp_u,
+        valve_open=valve_u,
+        dose_g=dose,
+        roast_level_code=roast_level_code,
+        dt_in_s=0.25,
+        ema_alpha=1.0,
+    )
 
 
 def extract_shot_physical_summary_8d_from_sequence(obs: SequenceShotObservation) -> np.ndarray:

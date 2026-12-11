@@ -4,6 +4,7 @@ Produces and verifies compact, pickle-free, CRC32 + optional RFC 8032 Ed25519-si
 artifacts for native C++17 execution inside `gaggiuino-gaggimate/lib/EspressoRLCore`:
   - `ACT1` (`actor.bin`): Closed-loop Recurrent NEUBAY Actor (`~191 KiB` per-channel INT8 or `~717 KiB` FP32)
   - `H3R1` (`h3.bin`): History-Conditioned Distance-Gated H3 Preference Encoder (`~20.4 KiB` FP32)
+  - `A3E1` (`h3.bin`): Extraction-Physics Per-Step Sequence RbRL Trajectory Encoder (`~50.0 KiB` FP32)
 
 All numeric headers, 1D biases, LayerNorm parameters, and row scales are stored little-endian
 IEEE-754 `float32` (`<f4`); 2D Actor weight matrices support both FP32 and per-channel symmetric
@@ -29,6 +30,8 @@ from espresso_rl.domain.ed25519 import (
     verify as ed25519_verify,
 )
 from espresso_rl.domain.neubay_policy import (
+    HISTORY_ENCODER_H3_V2,
+    HISTORY_ENCODER_SEQUENCE_A3,
     HISTORY_ENCODING_DEEPSETS,
     HISTORY_ENCODING_DEEPSETS_H3_ONLY,
     HISTORY_ENCODING_LEGACY,
@@ -48,9 +51,20 @@ from espresso_rl.domain.preference_reward import (
     extract_reward_features_22d,
 )
 from espresso_rl.domain.profile import PUMP_TARGET_MODE_FLOW, PUMP_TARGET_MODE_PRESSURE
+from espresso_rl.domain.sequence_preference_reward import (
+    SEQ_REWARD_IN_DIM,
+    SEQ_REWARD_TERM_DIM,
+    SequenceHistoricalPreferenceObservation,
+    SequencePreferenceHistory,
+    SequencePreferenceRewardArtifact,
+    SequenceShotObservation,
+    extract_sequence_reward_observation,
+    extract_shot_physical_summary_8d_from_sequence,
+)
 
 ACTOR_BIN_MAGIC = 0x31544341  # "ACT1" little-endian
 H3_BIN_MAGIC = 0x31523348     # "H3R1" little-endian
+A3_BIN_MAGIC = 0x31453341     # "A3E1" little-endian
 BIN_FORMAT_VERSION = 1
 
 HEADER_STRUCT = struct.Struct("<5I")  # magic, version, flags, payload_bytes, payload_crc32
@@ -63,6 +77,7 @@ ACTOR_FLAG_WINNER_SUMMARY = 0x0008
 ACTOR_FLAG_DEEPSETS = 0x0010
 ACTOR_FLAG_DEEPSETS_H3_ONLY = 0x0020
 ACTOR_FLAG_INT8_PER_CHANNEL = 0x0040
+ACTOR_FLAG_ENCODER_SEQUENCE_A3 = 0x0080
 H3_FLAG_USE_LOCAL_OVERRIDE = 0x0002
 H3_FLAG_HAS_INTERACTION_PRIOR = 0x0004
 
@@ -75,9 +90,11 @@ ACTOR_META_STRUCT = struct.Struct("<6I10f4I")  # 80 bytes
 ACTOR_DEEPSETS_META_STRUCT = struct.Struct("<2I")  # 8 bytes: history_set_hidden_dim, history_set_out_dim
 H3_META_STRUCT = struct.Struct("<4I5f")        # 36 bytes
 H3_INT_META_STRUCT = struct.Struct("<I")       # 4 bytes: interaction_hidden_dim
+A3_META_STRUCT = struct.Struct("<6I5f")        # 44 bytes: in_dim, term_dim, step_h, emb_d, phi_h, max_hist + 5 floats
 
 MAX_ACTOR_BIN_BYTES = 2 * 1024 * 1024  # 2 MiB hard zero-trust ceiling
 MAX_H3_BIN_BYTES = 512 * 1024          # 512 KiB hard zero-trust ceiling
+MAX_A3_BIN_BYTES = 512 * 1024          # 512 KiB hard zero-trust ceiling
 
 ACTOR_WEIGHT_ORDER: tuple[str, ...] = (
     "enc_in_w",
@@ -270,6 +287,12 @@ def encode_actor_bin(
         )
     if use_int8:
         flags |= ACTOR_FLAG_INT8_PER_CHANNEL
+    if artifact.history_encoder_type == HISTORY_ENCODER_SEQUENCE_A3:
+        flags |= ACTOR_FLAG_ENCODER_SEQUENCE_A3
+    elif artifact.history_encoder_type != HISTORY_ENCODER_H3_V2:
+        raise ValueError(
+            f"history_encoder_type {artifact.history_encoder_type!r} is not supported by ACT1 binary codec"
+        )
     s = artifact.safety_config
     meta = ACTOR_META_STRUCT.pack(
         int(artifact.obs_dim),
@@ -352,10 +375,16 @@ def decode_actor_bin(
         | ACTOR_FLAG_DEEPSETS
         | ACTOR_FLAG_DEEPSETS_H3_ONLY
         | ACTOR_FLAG_INT8_PER_CHANNEL
+        | ACTOR_FLAG_ENCODER_SEQUENCE_A3
     )
     if flags & ~known_flags:
         raise ValueError(f"unsupported ACT1 flags: 0x{flags:x}")
     use_int8 = bool(flags & ACTOR_FLAG_INT8_PER_CHANNEL)
+    enc_type = (
+        HISTORY_ENCODER_SEQUENCE_A3
+        if (flags & ACTOR_FLAG_ENCODER_SEQUENCE_A3)
+        else HISTORY_ENCODER_H3_V2
+    )
     hist_flag_bits = (
         int(bool(flags & ACTOR_FLAG_WINNER_SUMMARY))
         + int(bool(flags & ACTOR_FLAG_DEEPSETS))
@@ -469,6 +498,7 @@ def decode_actor_bin(
         history_encoding_mode=hist_mode,
         history_set_hidden_dim=int(hist_set_h),
         history_set_out_dim=int(hist_set_o),
+        history_encoder_type=enc_type,
     )
     if artifact.action_dim != int(action_dim) or artifact.live_obs_dim != int(live_obs_dim):
         raise ValueError("ACT1 action_dim/live_obs_dim header mismatch")
@@ -612,6 +642,157 @@ def decode_h3_bin(
         g_int_ln_bias=(tuple(float(v) for v in iln_b) if iln_b is not None else None),
         g_int_fc2_weight=(tuple(float(v) for v in iw2) if iw2 is not None else None),
         g_int_fc2_bias=ib2,
+    )
+
+
+def encode_sequence_reward_bin(
+    artifact: SequencePreferenceRewardArtifact,
+    *,
+    signing_seed: bytes | None = None,
+) -> bytes:
+    """Serialize a validated `SequencePreferenceRewardArtifact` (`A3`) into compact little-endian `A3E1` binary."""
+    h = int(artifact.step_hidden_dim)
+    e = int(artifact.emb_dim)
+    p_h = int(artifact.phi_hidden_dim)
+    sum_dim = 2 * h + SEQ_REWARD_TERM_DIM
+    meta = A3_META_STRUCT.pack(
+        int(SEQ_REWARD_IN_DIM),
+        int(SEQ_REWARD_TERM_DIM),
+        h,
+        e,
+        p_h,
+        int(artifact.max_history_pairs),
+        float(artifact.log_lengthscale),
+        float(artifact.kernel_weight),
+        float(artifact.temperature),
+        float(artifact.prior_strength),
+        float(artifact.local_prior_decay),
+    )
+    chunks = [
+        meta,
+        _pack_f32(np.asarray(artifact.step_fc1_weight, dtype=np.float32), (h, SEQ_REWARD_IN_DIM), "step_fc1_weight"),
+        _pack_f32(np.asarray(artifact.step_fc1_bias, dtype=np.float32), (h,), "step_fc1_bias"),
+        _pack_f32(np.asarray(artifact.step_ln1_weight, dtype=np.float32), (h,), "step_ln1_weight"),
+        _pack_f32(np.asarray(artifact.step_ln1_bias, dtype=np.float32), (h,), "step_ln1_bias"),
+        _pack_f32(np.asarray(artifact.step_fc2_weight, dtype=np.float32), (h, h), "step_fc2_weight"),
+        _pack_f32(np.asarray(artifact.step_fc2_bias, dtype=np.float32), (h,), "step_fc2_bias"),
+        _pack_f32(np.asarray(artifact.step_ln2_weight, dtype=np.float32), (h,), "step_ln2_weight"),
+        _pack_f32(np.asarray(artifact.step_ln2_bias, dtype=np.float32), (h,), "step_ln2_bias"),
+        _pack_f32(np.asarray(artifact.step_rew_weight, dtype=np.float32), (h,), "step_rew_weight"),
+        _pack_f32(np.asarray([float(artifact.step_rew_bias)], dtype=np.float32), (1,), "step_rew_bias"),
+        _pack_f32(np.asarray(artifact.term_fc1_weight, dtype=np.float32), (h, sum_dim), "term_fc1_weight"),
+        _pack_f32(np.asarray(artifact.term_fc1_bias, dtype=np.float32), (h,), "term_fc1_bias"),
+        _pack_f32(np.asarray(artifact.term_ln_weight, dtype=np.float32), (h,), "term_ln_weight"),
+        _pack_f32(np.asarray(artifact.term_ln_bias, dtype=np.float32), (h,), "term_ln_bias"),
+        _pack_f32(np.asarray(artifact.term_fc2_weight, dtype=np.float32), (h,), "term_fc2_weight"),
+        _pack_f32(np.asarray([float(artifact.term_fc2_bias)], dtype=np.float32), (1,), "term_fc2_bias"),
+        _pack_f32(np.asarray(artifact.base_fc_weight, dtype=np.float32), (e, sum_dim), "base_fc_weight"),
+        _pack_f32(np.asarray(artifact.base_fc_bias, dtype=np.float32), (e,), "base_fc_bias"),
+        _pack_f32(np.asarray(artifact.base_ln_weight, dtype=np.float32), (e,), "base_ln_weight"),
+        _pack_f32(np.asarray(artifact.base_ln_bias, dtype=np.float32), (e,), "base_ln_bias"),
+        _pack_f32(np.asarray(artifact.phi_fc1_weight, dtype=np.float32), (p_h, 2 * e), "phi_fc1_weight"),
+        _pack_f32(np.asarray(artifact.phi_fc1_bias, dtype=np.float32), (p_h,), "phi_fc1_bias"),
+        _pack_f32(np.asarray(artifact.phi_ln_weight, dtype=np.float32), (p_h,), "phi_ln_weight"),
+        _pack_f32(np.asarray(artifact.phi_ln_bias, dtype=np.float32), (p_h,), "phi_ln_bias"),
+        _pack_f32(np.asarray(artifact.phi_fc2_weight, dtype=np.float32), (e, p_h), "phi_fc2_weight"),
+        _pack_f32(np.asarray(artifact.phi_fc2_bias, dtype=np.float32), (e,), "phi_fc2_bias"),
+    ]
+    payload = b"".join(chunks)
+    if HEADER_SIZE + len(payload) + ED25519_SIGNATURE_BYTES > MAX_A3_BIN_BYTES:
+        raise ValueError("A3E1 binary exceeds ESP32 size budget")
+    return _wrap_envelope(magic=A3_BIN_MAGIC, flags=0, payload=payload, signing_seed=signing_seed)
+
+
+def decode_sequence_reward_bin(
+    raw: bytes | bytearray | memoryview,
+    *,
+    public_key: bytes | None = None,
+    require_signature: bool = False,
+) -> SequencePreferenceRewardArtifact:
+    """Parse and verify an `A3E1` binary artifact into a validated `SequencePreferenceRewardArtifact`."""
+    flags, payload = _unwrap_envelope(
+        raw,
+        expected_magic=A3_BIN_MAGIC,
+        max_bytes=MAX_A3_BIN_BYTES,
+        public_key=public_key,
+        require_signature=require_signature,
+    )
+    if flags & ~FLAG_SIGNED:
+        raise ValueError(f"unsupported A3E1 flags: 0x{flags:x}")
+    if len(payload) < A3_META_STRUCT.size:
+        raise ValueError("A3E1 payload shorter than metadata header")
+    in_dim, term_dim, h, e, p_h, max_hist, log_ls, kw, temp, ps, lpd = A3_META_STRUCT.unpack_from(payload, 0)
+    if int(in_dim) != SEQ_REWARD_IN_DIM or int(term_dim) != SEQ_REWARD_TERM_DIM:
+        raise ValueError(f"A3E1 input/term dim mismatch: got ({in_dim}, {term_dim})")
+    if not (4 <= int(h) <= 256) or not (4 <= int(e) <= 128) or not (4 <= int(p_h) <= 256):
+        raise ValueError(f"A3E1 hidden/emb dimensions out of bounds: ({h}, {e}, {p_h})")
+    if not (1 <= int(max_hist) <= 100):
+        raise ValueError(f"A3E1 max_history_pairs out of bounds: {max_hist}")
+
+    sum_dim = 2 * int(h) + SEQ_REWARD_TERM_DIM
+    offset = A3_META_STRUCT.size
+    step_fc1_w, offset = _unpack_f32(payload, offset, (int(h), SEQ_REWARD_IN_DIM), "step_fc1_weight")
+    step_fc1_b, offset = _unpack_f32(payload, offset, (int(h),), "step_fc1_bias")
+    step_ln1_w, offset = _unpack_f32(payload, offset, (int(h),), "step_ln1_weight")
+    step_ln1_b, offset = _unpack_f32(payload, offset, (int(h),), "step_ln1_bias")
+    step_fc2_w, offset = _unpack_f32(payload, offset, (int(h), int(h)), "step_fc2_weight")
+    step_fc2_b, offset = _unpack_f32(payload, offset, (int(h),), "step_fc2_bias")
+    step_ln2_w, offset = _unpack_f32(payload, offset, (int(h),), "step_ln2_weight")
+    step_ln2_b, offset = _unpack_f32(payload, offset, (int(h),), "step_ln2_bias")
+    step_rew_w, offset = _unpack_f32(payload, offset, (int(h),), "step_rew_weight")
+    step_rew_b, offset = _unpack_f32(payload, offset, (1,), "step_rew_bias")
+    term_fc1_w, offset = _unpack_f32(payload, offset, (int(h), sum_dim), "term_fc1_weight")
+    term_fc1_b, offset = _unpack_f32(payload, offset, (int(h),), "term_fc1_bias")
+    term_ln_w, offset = _unpack_f32(payload, offset, (int(h),), "term_ln_weight")
+    term_ln_b, offset = _unpack_f32(payload, offset, (int(h),), "term_ln_bias")
+    term_fc2_w, offset = _unpack_f32(payload, offset, (int(h),), "term_fc2_weight")
+    term_fc2_b, offset = _unpack_f32(payload, offset, (1,), "term_fc2_bias")
+    base_fc_w, offset = _unpack_f32(payload, offset, (int(e), sum_dim), "base_fc_weight")
+    base_fc_b, offset = _unpack_f32(payload, offset, (int(e),), "base_fc_bias")
+    base_ln_w, offset = _unpack_f32(payload, offset, (int(e),), "base_ln_weight")
+    base_ln_b, offset = _unpack_f32(payload, offset, (int(e),), "base_ln_bias")
+    phi_fc1_w, offset = _unpack_f32(payload, offset, (int(p_h), 2 * int(e)), "phi_fc1_weight")
+    phi_fc1_b, offset = _unpack_f32(payload, offset, (int(p_h),), "phi_fc1_bias")
+    phi_ln_w, offset = _unpack_f32(payload, offset, (int(p_h),), "phi_ln_weight")
+    phi_ln_b, offset = _unpack_f32(payload, offset, (int(p_h),), "phi_ln_bias")
+    phi_fc2_w, offset = _unpack_f32(payload, offset, (int(e), int(p_h)), "phi_fc2_weight")
+    phi_fc2_b, offset = _unpack_f32(payload, offset, (int(e),), "phi_fc2_bias")
+    if offset != len(payload):
+        raise ValueError("A3E1 payload has trailing unread bytes")
+
+    return SequencePreferenceRewardArtifact(
+        step_fc1_weight=tuple(tuple(float(x) for x in row) for row in step_fc1_w),
+        step_fc1_bias=tuple(float(v) for v in step_fc1_b),
+        step_ln1_weight=tuple(float(v) for v in step_ln1_w),
+        step_ln1_bias=tuple(float(v) for v in step_ln1_b),
+        step_fc2_weight=tuple(tuple(float(x) for x in row) for row in step_fc2_w),
+        step_fc2_bias=tuple(float(v) for v in step_fc2_b),
+        step_ln2_weight=tuple(float(v) for v in step_ln2_w),
+        step_ln2_bias=tuple(float(v) for v in step_ln2_b),
+        step_rew_weight=tuple(float(v) for v in step_rew_w),
+        step_rew_bias=float(step_rew_b[0]),
+        term_fc1_weight=tuple(tuple(float(x) for x in row) for row in term_fc1_w),
+        term_fc1_bias=tuple(float(v) for v in term_fc1_b),
+        term_ln_weight=tuple(float(v) for v in term_ln_w),
+        term_ln_bias=tuple(float(v) for v in term_ln_b),
+        term_fc2_weight=tuple(float(v) for v in term_fc2_w),
+        term_fc2_bias=float(term_fc2_b[0]),
+        base_fc_weight=tuple(tuple(float(x) for x in row) for row in base_fc_w),
+        base_fc_bias=tuple(float(v) for v in base_fc_b),
+        base_ln_weight=tuple(float(v) for v in base_ln_w),
+        base_ln_bias=tuple(float(v) for v in base_ln_b),
+        phi_fc1_weight=tuple(tuple(float(x) for x in row) for row in phi_fc1_w),
+        phi_fc1_bias=tuple(float(v) for v in phi_fc1_b),
+        phi_ln_weight=tuple(float(v) for v in phi_ln_w),
+        phi_ln_bias=tuple(float(v) for v in phi_ln_b),
+        phi_fc2_weight=tuple(tuple(float(x) for x in row) for row in phi_fc2_w),
+        phi_fc2_bias=tuple(float(v) for v in phi_fc2_b),
+        log_lengthscale=float(log_ls),
+        kernel_weight=float(kw),
+        temperature=float(temp),
+        prior_strength=float(ps),
+        local_prior_decay=float(lpd),
+        max_history_pairs=int(max_hist),
     )
 
 
@@ -887,4 +1068,366 @@ def build_esp32_golden_parity_fixture(
     if include_binary_b64:
         out["actor_bin_b64"] = base64.b64encode(actor_bytes).decode("ascii")
         out["h3_bin_b64"] = base64.b64encode(h3_bytes).decode("ascii")
+    return out
+
+
+def _make_synthetic_shot_telemetry(
+    *,
+    n_ticks: int,
+    dt_s: float,
+    dose_g: float,
+    peak_p: float,
+    tail_p: float,
+    flow_gs: float,
+    temp_c: float,
+    preinf_ticks: int,
+    roast_level_code: float,
+    include_artifacts: bool = False,
+) -> dict[str, Any]:
+    elapsed: list[float] = []
+    pressure: list[float] = []
+    flow: list[float] = []
+    weight: list[float] = []
+    temp: list[float] = []
+    valve: list[int] = []
+    sys_info: list[int] = []
+    w_acc = 0.0
+    total = n_ticks + (4 if include_artifacts else 0)
+    for i in range(total):
+        t_s = dt_s * i
+        is_ext = include_artifacts and i >= n_ticks + 2
+        is_cup_drop = include_artifacts and i == n_ticks + 1
+        valve_on = 1 if i < n_ticks else 0
+        if not valve_on:
+            p_v = 0.0
+            q_v = 0.0
+        elif i < preinf_ticks:
+            p_v = min(2.0, peak_p * 0.4) * (i + 1) / max(1, preinf_ticks)
+            q_v = 0.0 if i < preinf_ticks - 2 else 0.25 * flow_gs
+        else:
+            frac = float(i - preinf_ticks) / max(1.0, float(n_ticks - preinf_ticks - 1))
+            p_v = max(0.2, peak_p + (tail_p - peak_p) * frac - 0.12 * math.sin(0.3 * i))
+            q_v = max(0.05, flow_gs * (0.85 + 0.30 * frac))
+        if not is_cup_drop and not is_ext:
+            w_acc += dt_s * q_v
+            w_v = w_acc
+        elif is_cup_drop:
+            w_v = max(0.0, w_acc - 5.0)
+        else:
+            w_v = w_acc
+        elapsed.append(round(t_s, 4))
+        pressure.append(round(p_v, 5))
+        flow.append(round(q_v, 5))
+        weight.append(round(w_v, 5))
+        temp.append(round(temp_c + 0.008 * i, 4))
+        valve.append(valve_on)
+        sys_info.append(16 if is_ext else 0)
+    return {
+        "dose_g": float(dose_g),
+        "roast_level_code": float(roast_level_code),
+        "elapsed_s": elapsed,
+        "pressure_bar": pressure,
+        "beverage_flow_gs": flow,
+        "weight_g": weight,
+        "temperature_c": temp,
+        "valve_open": valve,
+        "system_info": sys_info,
+    }
+
+
+def build_esp32_sequence_golden_parity_fixture(
+    actor: NeubayActorArtifact,
+    seq_reward: SequencePreferenceRewardArtifact,
+    *,
+    signing_seed: bytes | None = None,
+    include_binary_b64: bool = False,
+    quantize: str = ACTOR_QUANT_INT8_PER_CHANNEL,
+) -> dict[str, Any]:
+    """Generate deterministic Python-vs-C++17 parity vectors for `ACT1(A3) + A3E1` (`pio test -e native`)."""
+    if actor.history_encoder_type != HISTORY_ENCODER_SEQUENCE_A3:
+        raise ValueError(
+            f"build_esp32_sequence_golden_parity_fixture requires actor.history_encoder_type="
+            f"{HISTORY_ENCODER_SEQUENCE_A3!r}, got {actor.history_encoder_type!r}"
+        )
+    if actor.h3_emb_dim != seq_reward.emb_dim:
+        raise ValueError(f"actor h3_emb_dim ({actor.h3_emb_dim}) != A3 emb_dim ({seq_reward.emb_dim})")
+
+    actor_bytes = encode_actor_bin(actor, signing_seed=signing_seed, quantize=quantize)
+    a3_bytes = encode_sequence_reward_bin(seq_reward, signing_seed=signing_seed)
+    pub_bytes = public_key_from_seed(signing_seed) if signing_seed is not None else None
+    pub_hex = pub_bytes.hex() if pub_bytes is not None else None
+
+    # Decode right back through binary path so golden expectations match float32 / dequantized binary weights bit-for-bit.
+    actor_f32 = decode_actor_bin(actor_bytes, public_key=pub_bytes, require_signature=(signing_seed is not None))
+    a3_f32 = decode_sequence_reward_bin(a3_bytes, public_key=pub_bytes, require_signature=(signing_seed is not None))
+
+    # Build 3 contrasting synthetic trajectories (SOUP, Turbo, Classic 9-bar) with jittered timestamps and artifacts on the first.
+    soup_raw = _make_synthetic_shot_telemetry(
+        n_ticks=88,
+        dt_s=0.275,
+        dose_g=18.0,
+        peak_p=1.9,
+        tail_p=1.1,
+        flow_gs=2.65,
+        temp_c=88.0,
+        preinf_ticks=12,
+        roast_level_code=2.0,
+        include_artifacts=True,
+    )
+    turbo_raw = _make_synthetic_shot_telemetry(
+        n_ticks=76,
+        dt_s=0.25,
+        dose_g=18.0,
+        peak_p=5.8,
+        tail_p=4.6,
+        flow_gs=2.45,
+        temp_c=91.5,
+        preinf_ticks=10,
+        roast_level_code=2.0,
+    )
+    classic_raw = _make_synthetic_shot_telemetry(
+        n_ticks=116,
+        dt_s=0.25,
+        dose_g=18.0,
+        peak_p=9.0,
+        tail_p=7.2,
+        flow_gs=1.35,
+        temp_c=93.0,
+        preinf_ticks=16,
+        roast_level_code=3.0,
+    )
+
+    def _obs_from_raw(raw: Mapping[str, Any]) -> SequenceShotObservation:
+        return extract_sequence_reward_observation(
+            elapsed_s=raw["elapsed_s"],
+            pressure_bar=raw["pressure_bar"],
+            beverage_flow_gs=raw["beverage_flow_gs"],
+            weight_g=raw["weight_g"],
+            temperature_c=raw["temperature_c"],
+            valve_open=[bool(v) for v in raw["valve_open"]],
+            system_info=raw["system_info"],
+            dose_g=float(raw["dose_g"]),
+            roast_level_code=float(raw["roast_level_code"]),
+        )
+
+    obs_soup = _obs_from_raw(soup_raw)
+    obs_turbo = _obs_from_raw(turbo_raw)
+    obs_classic = _obs_from_raw(classic_raw)
+
+    soup_rc, soup_rt, soup_base, _ = a3_f32.encode_trajectory(obs_soup)
+    turbo_rc, turbo_rt, turbo_base, _ = a3_f32.encode_trajectory(obs_turbo)
+    classic_rc, classic_rt, classic_base, _ = a3_f32.encode_trajectory(obs_classic)
+
+    soup_phys = extract_shot_physical_summary_8d_from_sequence(obs_soup)
+    turbo_phys = extract_shot_physical_summary_8d_from_sequence(obs_turbo)
+    classic_phys = extract_shot_physical_summary_8d_from_sequence(obs_classic)
+
+    trajectory_extraction_case = {
+        **soup_raw,
+        "expected_step_count": int(obs_soup.step_count),
+        "expected_term": [float(v) for v in obs_soup.term],
+        "expected_phys_8d": [float(v) for v in soup_phys],
+        "expected_r_curve": float(soup_rc),
+        "expected_r_term": float(soup_rt),
+        "expected_base_emb": [float(v) for v in soup_base],
+    }
+
+    shot_catalog = {
+        "soup": {
+            "telemetry": soup_raw,
+            "base_emb": [float(v) for v in soup_base],
+            "phys_8d": [float(v) for v in soup_phys],
+            "r_curve": float(soup_rc),
+            "r_term": float(soup_rt),
+        },
+        "turbo": {
+            "telemetry": turbo_raw,
+            "base_emb": [float(v) for v in turbo_base],
+            "phys_8d": [float(v) for v in turbo_phys],
+            "r_curve": float(turbo_rc),
+            "r_term": float(turbo_rt),
+        },
+        "classic": {
+            "telemetry": classic_raw,
+            "base_emb": [float(v) for v in classic_base],
+            "phys_8d": [float(v) for v in classic_phys],
+            "r_curve": float(classic_rc),
+            "r_term": float(classic_rt),
+        },
+    }
+
+    hist_soup = SequencePreferenceHistory(
+        comparisons=(
+            SequenceHistoricalPreferenceObservation(obs_soup, obs_classic, confidence=1.2),
+            SequenceHistoricalPreferenceObservation(obs_turbo, obs_classic, confidence=0.85),
+        ),
+        prior_shot_observations=(obs_soup, obs_turbo, obs_classic),
+    )
+    hist_soup_pairs_json = [
+        {"winner": "soup", "loser": "classic", "confidence": 1.2},
+        {"winner": "turbo", "loser": "classic", "confidence": 0.85},
+    ]
+    hist_soup_prior_json = ["soup", "turbo", "classic"]
+
+    a3_cases = [
+        {
+            "name": "cold_soup",
+            "query": "soup",
+            "history_pairs": [],
+            "prior_shots": [],
+            "expected_score": float(a3_f32.score(obs_soup, SequencePreferenceHistory.empty())),
+        },
+        {
+            "name": "warm_soup_given_soup_history",
+            "query": "soup",
+            "history_pairs": hist_soup_pairs_json,
+            "prior_shots": hist_soup_prior_json,
+            "expected_score": float(a3_f32.score(obs_soup, hist_soup)),
+        },
+        {
+            "name": "warm_classic_given_soup_history",
+            "query": "classic",
+            "history_pairs": hist_soup_pairs_json,
+            "prior_shots": hist_soup_prior_json,
+            "expected_score": float(a3_f32.score(obs_classic, hist_soup)),
+        },
+    ]
+
+    scenarios: list[dict[str, Any]] = []
+    for name, sp, hist, hist_pairs_j, hist_prior_j, dose, y_hint, roast in (
+        ("open_adaptive_warm_soup", BrewStylePrior.open_adaptive(), hist_soup, hist_soup_pairs_json, hist_soup_prior_json, 18.0, 58.0, 2.0),
+        ("equipped_soup_cold", BrewStylePrior.soup(), SequencePreferenceHistory.empty(), [], [], 17.0, 54.4, 1.0),
+    ):
+        b_ctx = actor_f32.build_runtime_bean_context_sequence(
+            a3_f32,
+            hist,
+            dose_in_g=dose,
+            target_yield_hint_g=y_hint,
+            roast_level_code=roast,
+            style_prior=sp if actor_f32.dual_limit else None,
+        )
+        h_state = actor_f32.initial_hidden()
+        prev_p = 1.0
+        prev_q = 4.0
+        prev_y = y_hint
+        prev_mode = PUMP_TARGET_MODE_FLOW if sp.primary_pump_mode == PUMP_TARGET_MODE_FLOW else PUMP_TARGET_MODE_PRESSURE
+        ticks: list[dict[str, Any]] = []
+        for idx in range(5):
+            elapsed_s = idx * 0.25
+            p_cur = min(sp.max_pressure_bar, 0.4 + 0.35 * idx)
+            qp_cur = 2.0 + 0.4 * idx
+            qb_cur = 0.0 if idx < 2 else 0.8 * (idx - 1)
+            w_cur = 0.0 if idx < 2 else 0.25 * qb_cur * (idx - 1)
+            wp_cur = 10.0 + 0.7 * idx
+            obs = build_live_policy_obs(
+                pressure_bar=p_cur,
+                pump_flow_ml_s=qp_cur,
+                beverage_flow_g_s=qb_cur,
+                weight_g=w_cur,
+                water_pumped_ml=wp_cur,
+                temperature_c=sp.default_temperature_c,
+                elapsed_s=elapsed_s,
+                prev_pressure_target_bar=prev_p,
+                prev_yield_stop_g=prev_y,
+                target_yield_hint_g=y_hint,
+                bean_context=b_ctx,
+                prev_flow_target_ml_s=prev_q if actor_f32.dual_limit else None,
+                prev_pump_mode=prev_mode,
+            )
+            raw_act, h_state = actor_f32.step_raw_numpy(obs, h_state)
+            cmd = actor_f32.safety_config.decode_safe_dual_action(
+                raw_act,
+                previous_pressure_bar=prev_p,
+                previous_flow_ml_s=prev_q,
+                target_yield_hint_g=y_hint,
+                style_prior=sp,
+                dt_s=0.25,
+            )
+            ticks.append(
+                {
+                    "tick": idx,
+                    "telemetry": {
+                        "pressure_bar": float(p_cur),
+                        "pump_flow_ml_s": float(qp_cur),
+                        "beverage_flow_g_s": float(qb_cur),
+                        "weight_g": float(w_cur),
+                        "water_pumped_ml": float(wp_cur),
+                        "temperature_c": float(sp.default_temperature_c),
+                        "elapsed_s": float(elapsed_s),
+                        "prev_pressure_target_bar": float(prev_p),
+                        "prev_flow_target_ml_s": float(prev_q),
+                        "prev_yield_stop_g": float(prev_y),
+                        "prev_pump_mode": int(prev_mode),
+                    },
+                    "obs": [float(v) for v in obs],
+                    "expected_raw_action": [float(v) for v in raw_act],
+                    "expected_command": {
+                        "pump_target_mode": int(cmd.pump_target_mode),
+                        "pressure_target_bar": float(cmd.pressure_target_bar),
+                        "flow_target_ml_s": float(cmd.flow_target_ml_s),
+                        "yield_stop_g": float(cmd.yield_stop_g),
+                    },
+                }
+            )
+            prev_p = cmd.pressure_target_bar
+            prev_q = cmd.flow_target_ml_s
+            prev_y = cmd.yield_stop_g
+            prev_mode = cmd.pump_target_mode
+        scenarios.append(
+            {
+                "name": name,
+                "style_prior": sp.to_dict(),
+                "history_pairs": hist_pairs_j,
+                "prior_shots": hist_prior_j,
+                "dose_in_g": dose,
+                "target_yield_hint_g": y_hint,
+                "roast_level_code": roast,
+                "bean_context_vector": [float(v) for v in b_ctx.vector],
+                "ticks": ticks,
+            }
+        )
+
+    out: dict[str, Any] = {
+        "format": "espresso_rl_esp32_a3_golden_v1",
+        "actor_bin_bytes": len(actor_bytes),
+        "actor_bin_crc32": zlib.crc32(actor_bytes[HEADER_SIZE : HEADER_SIZE + HEADER_STRUCT.unpack_from(actor_bytes, 0)[3]]) & 0xFFFFFFFF,
+        "a3_bin_bytes": len(a3_bytes),
+        "a3_bin_crc32": zlib.crc32(a3_bytes[HEADER_SIZE : HEADER_SIZE + HEADER_STRUCT.unpack_from(a3_bytes, 0)[3]]) & 0xFFFFFFFF,
+        "ed25519_public_key_hex": pub_hex,
+        "actor_meta": {
+            "obs_dim": actor_f32.obs_dim,
+            "h3_emb_dim": actor_f32.h3_emb_dim,
+            "rnn_hidden_dim": actor_f32.rnn_hidden_dim,
+            "mlp_hidden_dim": actor_f32.mlp_hidden_dim,
+            "action_dim": actor_f32.action_dim,
+            "live_obs_dim": actor_f32.live_obs_dim,
+            "skip_bean_context": actor_f32.skip_bean_context,
+            "dual_limit": actor_f32.dual_limit,
+            "quantize": quantize,
+            "history_encoding_mode": actor_f32.history_encoding_mode,
+            "history_encoder_type": actor_f32.history_encoder_type,
+            "history_set_hidden_dim": actor_f32.history_set_hidden_dim,
+            "history_set_out_dim": actor_f32.history_set_out_dim,
+        },
+        "a3_meta": {
+            "in_dim": SEQ_REWARD_IN_DIM,
+            "term_dim": SEQ_REWARD_TERM_DIM,
+            "step_hidden_dim": a3_f32.step_hidden_dim,
+            "emb_dim": a3_f32.emb_dim,
+            "phi_hidden_dim": a3_f32.phi_hidden_dim,
+            "max_history_pairs": a3_f32.max_history_pairs,
+            "log_lengthscale": a3_f32.log_lengthscale,
+            "kernel_weight": a3_f32.kernel_weight,
+            "temperature": a3_f32.temperature,
+            "prior_strength": a3_f32.prior_strength,
+            "local_prior_decay": a3_f32.local_prior_decay,
+        },
+        "trajectory_extraction_case": trajectory_extraction_case,
+        "shots": shot_catalog,
+        "a3_cases": a3_cases,
+        "actor_scenarios": scenarios,
+    }
+    if include_binary_b64:
+        out["actor_bin_b64"] = base64.b64encode(actor_bytes).decode("ascii")
+        out["a3_bin_b64"] = base64.b64encode(a3_bytes).decode("ascii")
     return out

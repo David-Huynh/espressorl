@@ -32,6 +32,8 @@ from espresso_rl.domain.live_telemetry import (
 )
 from espresso_rl.domain.models import ShotRecord, ShotType
 from espresso_rl.domain.neubay_policy import (
+    HISTORY_ENCODER_H3_V2,
+    HISTORY_ENCODER_SEQUENCE_A3,
     BeanTasteContext,
     BrewStylePrior,
     NeubayActorArtifact,
@@ -48,6 +50,13 @@ from espresso_rl.domain.preference_reward import (
     extract_reward_features_22d,
 )
 from espresso_rl.domain.profile import PUMP_TARGET_MODE_PRESSURE
+from espresso_rl.domain.sequence_preference_reward import (
+    SequenceHistoricalPreferenceObservation,
+    SequencePreferenceHistory,
+    SequencePreferenceRewardArtifact,
+    SequenceShotObservation,
+    extract_sequence_reward_observation,
+)
 from espresso_rl.ports.live_telemetry import (
     ActorTasteHistoryRepository,
     LiveControlCommandPublisher,
@@ -115,6 +124,31 @@ def extract_shot_record_reward_features(shot: ShotRecord) -> RewardShotFeatures 
         return None
 
 
+def extract_shot_record_sequence_observation(shot: ShotRecord) -> SequenceShotObservation | None:
+    """Extract a canonical 2 Hz `SequenceShotObservation` from a stored `ShotRecord` for A3 encoding."""
+    seq = shot.fixed_cadence_sequence
+    if seq is None or seq.step_count < 4:
+        return None
+    dose_g = float(shot.dose_in_g if shot.dose_observed else (shot.dose_target_g or shot.dose_in_g))
+    if not math.isfinite(dose_g) or dose_g < 4.0 or dose_g > 40.0:
+        return None
+    dt_s = float(seq.sample_interval_ms) / 1000.0
+    elapsed_s = np.arange(seq.step_count, dtype=np.float64) * dt_s
+    try:
+        return extract_sequence_reward_observation(
+            elapsed_s=elapsed_s,
+            pressure_bar=seq.pressure_bar,
+            beverage_flow_gs=seq.beverage_flow_g_s,
+            weight_g=seq.weight_g,
+            temperature_c=seq.temperature_c,
+            valve_open=seq.valve_open.astype(bool),
+            dose_g=dose_g,
+            roast_level_code=0.0,
+        )
+    except ValueError:
+        return None
+
+
 # Signature: (install_id, machine_id, bean_context_id) -> (cpbo_dial_in_active, cpbo_locally_converged)
 CpboStageLookup = Callable[[str, str, str | None], tuple[bool, bool]]
 
@@ -126,7 +160,8 @@ class LiveAssistPolicyService:
         self,
         *,
         actor: NeubayActorArtifact | None,
-        h3: PreferenceRewardArtifact | None,
+        h3: PreferenceRewardArtifact | None = None,
+        seq_encoder: SequencePreferenceRewardArtifact | None = None,
         shots: ShotRepository,
         taste_history: ActorTasteHistoryRepository,
         publisher: LiveControlCommandPublisher,
@@ -136,8 +171,24 @@ class LiveAssistPolicyService:
     ) -> None:
         if not 250 <= int(lease_duration_ms) <= 1000:
             raise ValueError("lease_duration_ms must be in [250, 1000]")
-        self._actor = actor if (actor is not None and h3 is not None and actor.dual_limit) else None
-        self._h3 = h3 if self._actor is not None else None
+        self._actor: NeubayActorArtifact | None = None
+        self._h3: PreferenceRewardArtifact | None = None
+        self._seq_encoder: SequencePreferenceRewardArtifact | None = None
+        if actor is not None and actor.dual_limit:
+            if (
+                actor.history_encoder_type == HISTORY_ENCODER_SEQUENCE_A3
+                and seq_encoder is not None
+                and actor.h3_emb_dim == seq_encoder.emb_dim
+            ):
+                self._actor = actor
+                self._seq_encoder = seq_encoder
+            elif (
+                actor.history_encoder_type == HISTORY_ENCODER_H3_V2
+                and h3 is not None
+                and actor.h3_emb_dim == h3.emb_dim
+            ):
+                self._actor = actor
+                self._h3 = h3
         self._shots = shots
         self._taste_history = taste_history
         self._publisher = publisher
@@ -150,7 +201,7 @@ class LiveAssistPolicyService:
 
     @property
     def ready(self) -> bool:
-        return self._actor is not None and self._h3 is not None
+        return self._actor is not None and (self._h3 is not None or self._seq_encoder is not None)
 
     @property
     def last_inference_us(self) -> int:
@@ -218,6 +269,11 @@ class LiveAssistPolicyService:
             self._sessions.clear()
         return self._taste_history.clear_owner_history(install_id, machine_id)
 
+    def _shot_has_usable_telemetry(self, shot: ShotRecord) -> bool:
+        if self._seq_encoder is not None:
+            return extract_shot_record_sequence_observation(shot) is not None
+        return extract_shot_record_reward_features(shot) is not None
+
     def build_stage2_preference_request(
         self,
         shot: ShotRecord,
@@ -231,7 +287,7 @@ class LiveAssistPolicyService:
             or not shot.bean_context_id
         ):
             return None
-        if extract_shot_record_reward_features(shot) is None:
+        if not self._shot_has_usable_telemetry(shot):
             return None
 
         anchor_shot: ShotRecord | None = None
@@ -249,7 +305,7 @@ class LiveAssistPolicyService:
                 candidate is not None
                 and candidate.bean_context_id == shot.bean_context_id
                 and not candidate.exclude_from_local_optimization
-                and extract_shot_record_reward_features(candidate) is not None
+                and self._shot_has_usable_telemetry(candidate)
             ):
                 anchor_shot = candidate
                 break
@@ -266,7 +322,7 @@ class LiveAssistPolicyService:
                     candidate.shot_id != shot.shot_id
                     and candidate.shot_type == ShotType.ESPRESSO
                     and not candidate.exclude_from_local_optimization
-                    and extract_shot_record_reward_features(candidate) is not None
+                    and self._shot_has_usable_telemetry(candidate)
                 ):
                     anchor_shot = candidate
                     break
@@ -393,10 +449,61 @@ class LiveAssistPolicyService:
             prior_shot_features=tuple(participating_features),
         )
 
+    def _build_stage2_sequence_history(
+        self,
+        install_id: str,
+        machine_id: str,
+        bean_context_id: str,
+    ) -> SequencePreferenceHistory:
+        assert self._seq_encoder is not None
+        comparisons = self._taste_history.list_comparisons(
+            install_id,
+            machine_id,
+            bean_context_id,
+            limit=max(1, int(self._seq_encoder.max_history_pairs)),
+        )
+        if not comparisons:
+            return SequencePreferenceHistory.empty()
+
+        obs_by_shot: dict[str, SequenceShotObservation] = {}
+        observations: list[SequenceHistoricalPreferenceObservation] = []
+        participating_obs: list[SequenceShotObservation] = []
+        seen_shots: set[str] = set()
+
+        for comp in comparisons:
+            for sid in (comp.winner_shot_id, comp.loser_shot_id):
+                if sid not in obs_by_shot:
+                    record = self._shots.get(sid)
+                    obs = extract_shot_record_sequence_observation(record) if record is not None else None
+                    if obs is not None:
+                        obs_by_shot[sid] = obs
+            w_obs = obs_by_shot.get(comp.winner_shot_id)
+            l_obs = obs_by_shot.get(comp.loser_shot_id)
+            if w_obs is None or l_obs is None:
+                continue
+            observations.append(
+                SequenceHistoricalPreferenceObservation(
+                    winner_obs=w_obs,
+                    loser_obs=l_obs,
+                    confidence=comp.confidence,
+                )
+            )
+            for sid, obs in ((comp.winner_shot_id, w_obs), (comp.loser_shot_id, l_obs)):
+                if sid not in seen_shots:
+                    seen_shots.add(sid)
+                    participating_obs.append(obs)
+
+        if not observations:
+            return SequencePreferenceHistory.empty()
+        return SequencePreferenceHistory(
+            comparisons=tuple(observations),
+            prior_shot_observations=tuple(participating_obs),
+        )
+
     def shot_started(self, event: LiveShotStartedEvent) -> None:
         if not self.ready:
             return
-        assert self._actor is not None and self._h3 is not None
+        assert self._actor is not None
 
         style_prior = event.style_prior or BrewStylePrior.open_adaptive()
         dose_g = float(event.dose_g) if event.dose_g is not None else 18.0
@@ -424,19 +531,35 @@ class LiveAssistPolicyService:
             cpbo_locally_converged=cpbo_locally_converged,
             taste_learning_enabled=event.taste_learning_enabled,
         )
-        history = (
-            self._build_stage2_bean_history(event.install_id, event.machine_id, event.bean_context_id)
-            if (use_history and event.bean_context_id)
-            else BeanPreferenceHistory.empty()
-        )
-        bean_context = self._actor.build_runtime_bean_context(
-            self._h3,
-            history,
-            dose_in_g=dose_g,
-            target_yield_hint_g=target_yield_hint_g,
-            roast_level_code=0.0,
-            style_prior=style_prior,
-        )
+        if self._seq_encoder is not None:
+            seq_history = (
+                self._build_stage2_sequence_history(event.install_id, event.machine_id, event.bean_context_id)
+                if (use_history and event.bean_context_id)
+                else SequencePreferenceHistory.empty()
+            )
+            bean_context = self._actor.build_runtime_bean_context_sequence(
+                self._seq_encoder,
+                seq_history,
+                dose_in_g=dose_g,
+                target_yield_hint_g=target_yield_hint_g,
+                roast_level_code=0.0,
+                style_prior=style_prior,
+            )
+        else:
+            assert self._h3 is not None
+            history = (
+                self._build_stage2_bean_history(event.install_id, event.machine_id, event.bean_context_id)
+                if (use_history and event.bean_context_id)
+                else BeanPreferenceHistory.empty()
+            )
+            bean_context = self._actor.build_runtime_bean_context(
+                self._h3,
+                history,
+                dose_in_g=dose_g,
+                target_yield_hint_g=target_yield_hint_g,
+                roast_level_code=0.0,
+                style_prior=style_prior,
+            )
 
         init_p, init_q, init_mode = resolve_initial_live_targets(
             is_adaptive_profile=True,

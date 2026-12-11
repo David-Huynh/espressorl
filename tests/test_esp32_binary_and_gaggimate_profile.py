@@ -18,6 +18,8 @@ from espresso_rl.adapters.visualizer_preference_reward_source import FilePrefere
 from espresso_rl.application.imagined_profile_service import build_cold_fallback_preview
 from espresso_rl.domain.ed25519 import generate_keypair, public_key_from_seed
 from espresso_rl.domain.esp32_binary_codec import (
+    A3_BIN_MAGIC,
+    ACTOR_FLAG_ENCODER_SEQUENCE_A3,
     ACTOR_FLAG_INT8_PER_CHANNEL,
     ACTOR_QUANT_FP32,
     ACTOR_QUANT_INT8_PER_CHANNEL,
@@ -25,14 +27,19 @@ from espresso_rl.domain.esp32_binary_codec import (
     HEADER_SIZE,
     HEADER_STRUCT,
     build_esp32_golden_parity_fixture,
+    build_esp32_sequence_golden_parity_fixture,
     decode_actor_bin,
     decode_h3_bin,
+    decode_sequence_reward_bin,
     encode_actor_bin,
     encode_h3_bin,
+    encode_sequence_reward_bin,
 )
 from espresso_rl.domain.neubay_policy import (
     ADAPTIVE_SYSTEM_PROFILE_ID,
     ADAPTIVE_SYSTEM_PROFILE_LABEL,
+    HISTORY_ENCODER_SEQUENCE_A3,
+    HISTORY_ENCODING_DEEPSETS,
     STYLE_MODE_FLOW,
     STYLE_MODE_PRESSURE,
     BrewStylePrior,
@@ -46,8 +53,15 @@ from espresso_rl.domain.preference_reward import (
     PreferenceRewardEvalMetrics,
     RewardShotFeatures,
 )
+from espresso_rl.domain.sequence_preference_reward import (
+    SequenceHistoricalPreferenceObservation,
+    SequencePreferenceHistory,
+    SequencePreferenceRewardEnsembleArtifact,
+    extract_sequence_reward_observation,
+)
 from espresso_rl.optimizers.neubay_actor_critic import RecurrentTanhGaussianActor
 from espresso_rl.optimizers.preference_reward_trainer import NeuralKernelPreferenceGP
+from espresso_rl.optimizers.sequence_preference_reward_trainer import PurePerStepRbRLMLP
 
 BIG_SUR_SOUP_JSON = {
     "label": "Big Sur Soup",
@@ -445,6 +459,175 @@ class Esp32BinaryCodecAndGaggimateProfileTests(unittest.TestCase):
         bad_h = HEADER_STRUCT.pack(m, v, fl, len(bad_h_payload), zlib.crc32(bad_h_payload) & 0xFFFFFFFF) + bytes(bad_h_payload)
         with self.assertRaises(ValueError):
             decode_h3_bin(bad_h)
+
+    def test_a3_sequence_binary_codec_roundtrip_golden_export_and_tamper_rejection(self) -> None:
+        import struct
+        import zlib
+        from espresso_rl.adapters.neubay_model_loader import load_verified_neubay_models
+
+        torch.manual_seed(41)
+        seq_net = PurePerStepRbRLMLP(step_hidden_dim=8, emb_dim=8, phi_hidden_dim=12, dropout=0.0, max_history_pairs=10).eval()
+        seq_art = seq_net.to_artifact(temperature=1.8)
+        seq_ens = SequencePreferenceRewardEnsembleArtifact(
+            members=(seq_art,),
+            representative_index=0,
+            default_lcb_beta=0.75,
+        )
+
+        obs_d = policy_obs_dim(
+            8,
+            dual_limit=True,
+            history_encoding_mode=HISTORY_ENCODING_DEEPSETS,
+            history_set_out_dim=8,
+        )
+        actor_mod = RecurrentTanhGaussianActor(
+            obs_dim=obs_d,
+            rnn_hidden_dim=16,
+            mlp_hidden_dim=16,
+            skip_bean_context=True,
+            dual_limit=True,
+            h3_emb_dim=8,
+            history_encoding_mode=HISTORY_ENCODING_DEEPSETS,
+            history_set_hidden_dim=16,
+            history_set_out_dim=8,
+        ).eval()
+        actor_art = actor_mod.to_artifact(
+            h3_emb_dim=8,
+            safety_config=PolicySafetyConfig(),
+            world_model_ensemble_size=10,
+            training_steps=500,
+            history_encoder_type=HISTORY_ENCODER_SEQUENCE_A3,
+        )
+
+        seed, pub = generate_keypair()
+        _, wrong_pub = generate_keypair()
+
+        # 1. Signed ACT1(A3) round-trip in per-channel INT8 preserves ACTOR_FLAG_ENCODER_SEQUENCE_A3.
+        actor_bin = encode_actor_bin(actor_art, signing_seed=seed, quantize=ACTOR_QUANT_INT8_PER_CHANNEL)
+        _am, _av, a_flags, _apb, _acrc = HEADER_STRUCT.unpack_from(actor_bin, 0)
+        self.assertTrue(bool(a_flags & ACTOR_FLAG_ENCODER_SEQUENCE_A3))
+        self.assertTrue(bool(a_flags & ACTOR_FLAG_INT8_PER_CHANNEL))
+        decoded_actor = decode_actor_bin(actor_bin, public_key=pub, require_signature=True)
+        self.assertEqual(decoded_actor.history_encoder_type, HISTORY_ENCODER_SEQUENCE_A3)
+
+        # 2. Signed A3E1 round-trip + score & embedding parity.
+        a3_bin = encode_sequence_reward_bin(seq_art, signing_seed=seed)
+        a3_magic, _v, _fl, _pb, _crc = HEADER_STRUCT.unpack_from(a3_bin, 0)
+        self.assertEqual(a3_magic, A3_BIN_MAGIC)
+        decoded_a3 = decode_sequence_reward_bin(a3_bin, public_key=pub, require_signature=True)
+        self.assertEqual(decoded_a3.step_hidden_dim, seq_art.step_hidden_dim)
+        self.assertEqual(decoded_a3.emb_dim, seq_art.emb_dim)
+        self.assertEqual(decoded_a3.phi_hidden_dim, seq_art.phi_hidden_dim)
+
+        t = [0.25 * i for i in range(40)]
+        obs_a = extract_sequence_reward_observation(
+            elapsed_s=t,
+            pressure_bar=[2.0 if i < 8 else 8.5 for i in range(40)],
+            beverage_flow_gs=[0.0 if i < 6 else 1.5 for i in range(40)],
+            weight_g=[0.0 if i < 6 else 0.375 * (i - 5) for i in range(40)],
+            temperature_c=[93.0] * 40,
+            valve_open=[True] * 40,
+            dose_g=18.0,
+        )
+        obs_b = extract_sequence_reward_observation(
+            elapsed_s=t,
+            pressure_bar=[1.5] * 40,
+            beverage_flow_gs=[0.0 if i < 4 else 2.5 for i in range(40)],
+            weight_g=[0.0 if i < 4 else 0.625 * (i - 3) for i in range(40)],
+            temperature_c=[88.0] * 40,
+            valve_open=[True] * 40,
+            dose_g=18.0,
+        )
+        hist = SequencePreferenceHistory(
+            comparisons=(SequenceHistoricalPreferenceObservation(obs_a, obs_b, 1.0),),
+            prior_shot_observations=(obs_a, obs_b),
+        )
+        self.assertAlmostEqual(seq_art.score(obs_a, hist), decoded_a3.score(obs_a, hist), places=5)
+        self.assertAlmostEqual(seq_art.score(obs_b, hist), decoded_a3.score(obs_b, hist), places=5)
+
+        # 3. Zero-trust tamper rejections on A3E1.
+        with self.assertRaises(ValueError):
+            decode_sequence_reward_bin(a3_bin, public_key=wrong_pub, require_signature=True)
+        with self.assertRaises(ValueError):
+            decode_sequence_reward_bin(encode_sequence_reward_bin(seq_art), public_key=pub, require_signature=True)
+        corrupted = bytearray(a3_bin)
+        corrupted[len(corrupted) // 2] ^= 0x40
+        with self.assertRaises(ValueError):
+            decode_sequence_reward_bin(bytes(corrupted), public_key=pub, require_signature=True)
+        unsigned_a3 = encode_sequence_reward_bin(seq_art)
+        m, v, fl, _pb, _c = HEADER_STRUCT.unpack_from(unsigned_a3, 0)
+        bad_dim_payload = bytearray(unsigned_a3[HEADER_SIZE:])
+        struct.pack_into("<I", bad_dim_payload, 8, 999)  # step_hidden_dim out of bounds
+        bad_dim = HEADER_STRUCT.pack(m, v, fl, len(bad_dim_payload), zlib.crc32(bad_dim_payload) & 0xFFFFFFFF) + bytes(bad_dim_payload)
+        with self.assertRaises(ValueError):
+            decode_sequence_reward_bin(bad_dim)
+
+        # 4. Golden parity fixture + CLI export with --seq-reward-json + loader pairing checks.
+        fixture = build_esp32_sequence_golden_parity_fixture(
+            actor_art,
+            seq_art,
+            signing_seed=seed,
+            include_binary_b64=True,
+            quantize=ACTOR_QUANT_INT8_PER_CHANNEL,
+        )
+        self.assertEqual(fixture["format"], "espresso_rl_esp32_a3_golden_v1")
+        self.assertEqual(fixture["actor_meta"]["history_encoder_type"], HISTORY_ENCODER_SEQUENCE_A3)
+        self.assertEqual(len(fixture["a3_cases"]), 3)
+        self.assertEqual(len(fixture["actor_scenarios"]), 2)
+        json.dumps(fixture, allow_nan=False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            a_json = tmp_p / "actor_a3.json"
+            s_json = tmp_p / "seq_ens.json"
+            a_json.write_text(json.dumps(actor_art.to_dict()), encoding="utf-8")
+            s_json.write_text(json.dumps(seq_ens.to_dict()), encoding="utf-8")
+
+            export_dir = Path(__file__).parents[1] / "scripts" / "export"
+            sys.path.insert(0, str(export_dir))
+            try:
+                import export_esp32_models as exp_cli
+
+                rc = exp_cli.main(
+                    [
+                        "--actor-json",
+                        str(a_json),
+                        "--seq-reward-json",
+                        str(s_json),
+                        "--out-dir",
+                        str(tmp_p / "bins"),
+                        "--golden-out",
+                        str(tmp_p / "golden_a3.json"),
+                        "--quantize",
+                        ACTOR_QUANT_INT8_PER_CHANNEL,
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                loaded = load_verified_neubay_models(
+                    bundled_actor_path=tmp_p / "bins" / "actor.bin",
+                    bundled_h3_path=tmp_p / "bins" / "h3.bin",
+                )
+                self.assertIsNotNone(loaded)
+                assert loaded is not None
+                self.assertIsNotNone(loaded.seq_encoder)
+                self.assertIsNone(loaded.h3)
+                self.assertEqual(loaded.actor.history_encoder_type, HISTORY_ENCODER_SEQUENCE_A3)
+
+                # Mismatched H3R1 override against ACT1(A3) must be rejected (falls back atomically to bundled A3E1).
+                _, h3_art = _make_artifacts(emb_dim=8)
+                bad_h3_override = tmp_p / "legacy_h3.bin"
+                bad_h3_override.write_bytes(encode_h3_bin(h3_art))
+                fallback = load_verified_neubay_models(
+                    h3_override_path=bad_h3_override,
+                    bundled_actor_path=tmp_p / "bins" / "actor.bin",
+                    bundled_h3_path=tmp_p / "bins" / "h3.bin",
+                )
+                self.assertIsNotNone(fallback)
+                assert fallback is not None
+                self.assertTrue(fallback.h3_source.startswith("bundled:"))
+                self.assertIsNotNone(fallback.seq_encoder)
+            finally:
+                sys.path.remove(str(export_dir))
 
 
 if __name__ == "__main__":

@@ -1,19 +1,37 @@
-"""Zero-trust loader for NEUBAY Actor + H3 Preference Encoder artifacts (Adapter Layer).
+"""Zero-trust loader for NEUBAY Actor + H3 / A3 Sequence Preference Encoder artifacts (Adapter Layer).
 
-Supports both compact binary (`ACT1` / `H3R1`) and pickle-free JSON artifacts,
-falling back from optional explicit user override paths to the verified models
-bundled inside `espresso_rl/models/rl/`.
+Supports both compact binary (`ACT1` paired with `A3E1` or `H3R1`) and pickle-free JSON
+artifacts, enforcing strict Actor↔Encoder type & embedding-dimension parity and falling
+back atomically from optional user override paths to the verified models bundled inside
+`espresso_rl/models/rl/`.
 """
 from __future__ import annotations
 
 import json
 import logging
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-from espresso_rl.domain.esp32_binary_codec import decode_actor_bin, decode_h3_bin
-from espresso_rl.domain.neubay_policy import NeubayActorArtifact
+from espresso_rl.domain.esp32_binary_codec import (
+    A3_BIN_MAGIC,
+    H3_BIN_MAGIC,
+    decode_actor_bin,
+    decode_h3_bin,
+    decode_sequence_reward_bin,
+)
+from espresso_rl.domain.neubay_policy import (
+    HISTORY_ENCODER_H3_V2,
+    HISTORY_ENCODER_SEQUENCE_A3,
+    NeubayActorArtifact,
+)
 from espresso_rl.domain.preference_reward import PreferenceRewardArtifact
+from espresso_rl.domain.sequence_preference_reward import (
+    SEQ_REWARD_ENSEMBLE_FORMAT,
+    SEQ_REWARD_FORMAT,
+    SequencePreferenceRewardArtifact,
+    SequencePreferenceRewardEnsembleArtifact,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,11 +44,20 @@ MAX_MODEL_FILE_BYTES = 16 * 1024 * 1024  # 16 MiB defensive cap for JSON/bin fil
 @dataclass(frozen=True)
 class LoadedNeubayModels:
     actor: NeubayActorArtifact
-    h3: PreferenceRewardArtifact
+    h3: PreferenceRewardArtifact | None
     actor_bytes: int
     h3_bytes: int
     actor_source: str
     h3_source: str
+    seq_encoder: SequencePreferenceRewardArtifact | None = None
+
+    @property
+    def encoder_emb_dim(self) -> int:
+        if self.seq_encoder is not None:
+            return self.seq_encoder.emb_dim
+        if self.h3 is not None:
+            return self.h3.emb_dim
+        return 0
 
 
 def _load_actor_file(path: Path) -> tuple[NeubayActorArtifact, int]:
@@ -43,14 +70,122 @@ def _load_actor_file(path: Path) -> tuple[NeubayActorArtifact, int]:
     return decode_actor_bin(raw), len(raw)
 
 
-def _load_h3_file(path: Path) -> tuple[PreferenceRewardArtifact, int]:
+def _load_encoder_file(
+    path: Path,
+) -> tuple[PreferenceRewardArtifact | None, SequencePreferenceRewardArtifact | None, int]:
     raw = path.read_bytes()
     if len(raw) == 0 or len(raw) > MAX_MODEL_FILE_BYTES:
-        raise ValueError(f"h3 model file size out of bounds: {len(raw)} bytes")
+        raise ValueError(f"encoder model file size out of bounds: {len(raw)} bytes")
     if path.suffix.lower() == ".json":
         data = json.loads(raw.decode("utf-8"))
-        return PreferenceRewardArtifact.from_dict(data), len(raw)
-    return decode_h3_bin(raw), len(raw)
+        fmt = data.get("format")
+        if fmt == SEQ_REWARD_ENSEMBLE_FORMAT:
+            return None, SequencePreferenceRewardEnsembleArtifact.from_dict(data).representative_member, len(raw)
+        if fmt == SEQ_REWARD_FORMAT:
+            return None, SequencePreferenceRewardArtifact.from_dict(data), len(raw)
+        return PreferenceRewardArtifact.from_dict(data), None, len(raw)
+    if len(raw) < 4:
+        raise ValueError("encoder binary too short for magic header")
+    (magic,) = struct.unpack_from("<I", raw, 0)
+    if magic == A3_BIN_MAGIC:
+        return None, decode_sequence_reward_bin(raw), len(raw)
+    if magic == H3_BIN_MAGIC:
+        return decode_h3_bin(raw), None, len(raw)
+    raise ValueError(f"unsupported encoder binary magic: 0x{magic:08x}")
+
+
+def _try_load_verified_pair(
+    *,
+    actor_label: str,
+    actor_path: Path,
+    encoder_label: str,
+    encoder_path: Path,
+) -> LoadedNeubayModels | None:
+    if not actor_path.is_file():
+        if actor_label == "override":
+            logger.warning("Configured Live Assist actor override not found: %s", actor_path)
+        return None
+    if not encoder_path.is_file():
+        if encoder_label == "override":
+            logger.warning("Configured Live Assist encoder override not found: %s", encoder_path)
+        return None
+
+    try:
+        actor, actor_bytes = _load_actor_file(actor_path)
+    except Exception as exc:
+        logger.warning("Rejected %s actor model %s: %s", actor_label, actor_path, exc)
+        return None
+
+    if not actor.dual_limit:
+        logger.warning("Rejected %s actor %s: dual_limit=True is required for 4 Hz live control", actor_label, actor_path)
+        return None
+
+    try:
+        h3_art, seq_art, enc_bytes = _load_encoder_file(encoder_path)
+    except Exception as exc:
+        logger.warning("Rejected %s encoder model %s: %s", encoder_label, encoder_path, exc)
+        return None
+
+    if actor.history_encoder_type == HISTORY_ENCODER_SEQUENCE_A3:
+        if seq_art is None:
+            logger.warning(
+                "Rejected Live Assist pair: actor (%s) requires A3E1 sequence encoder, but %s is H3R1",
+                actor_path.name,
+                encoder_path.name,
+            )
+            return None
+        if actor.h3_emb_dim != seq_art.emb_dim:
+            logger.warning(
+                "Rejected Live Assist pair: actor h3_emb_dim=%d != A3 emb_dim=%d",
+                actor.h3_emb_dim,
+                seq_art.emb_dim,
+            )
+            return None
+        enc_kind = "A3E1"
+        enc_emb = seq_art.emb_dim
+    elif actor.history_encoder_type == HISTORY_ENCODER_H3_V2:
+        if h3_art is None:
+            logger.warning(
+                "Rejected Live Assist pair: actor (%s) requires H3R1 encoder, but %s is A3E1",
+                actor_path.name,
+                encoder_path.name,
+            )
+            return None
+        if actor.h3_emb_dim != h3_art.emb_dim:
+            logger.warning(
+                "Rejected Live Assist pair: actor h3_emb_dim=%d != H3 emb_dim=%d",
+                actor.h3_emb_dim,
+                h3_art.emb_dim,
+            )
+            return None
+        enc_kind = "H3R1"
+        enc_emb = h3_art.emb_dim
+    else:
+        logger.warning("Rejected Live Assist actor: unsupported history_encoder_type=%r", actor.history_encoder_type)
+        return None
+
+    actor_source = f"{actor_label}:{actor_path.name}"
+    h3_source = f"{encoder_label}:{encoder_path.name}"
+    logger.info(
+        "Loaded verified Live Assist models: actor=%s (%.1f KB, mode=%s, enc=%s) encoder=%s (%.1f KB, %s, emb=%d)",
+        actor_source,
+        actor_bytes / 1024.0,
+        actor.history_encoding_mode,
+        actor.history_encoder_type,
+        h3_source,
+        enc_bytes / 1024.0,
+        enc_kind,
+        enc_emb,
+    )
+    return LoadedNeubayModels(
+        actor=actor,
+        h3=h3_art,
+        seq_encoder=seq_art,
+        actor_bytes=actor_bytes,
+        h3_bytes=enc_bytes,
+        actor_source=actor_source,
+        h3_source=h3_source,
+    )
 
 
 def load_verified_neubay_models(
@@ -60,81 +195,37 @@ def load_verified_neubay_models(
     bundled_actor_path: Path = BUNDLED_ACTOR_PATH,
     bundled_h3_path: Path = BUNDLED_H3_PATH,
 ) -> LoadedNeubayModels | None:
-    """Load and verify a compatible `(NeubayActorArtifact, PreferenceRewardArtifact)` pair.
+    """Load and verify a compatible `(NeubayActorArtifact, A3E1 | H3R1)` pair atomically.
 
-    Returns `None` if no valid compatible pair can be verified so the runtime cleanly
-    falls back to 3D static-profile CPBO.
+    If explicit override paths are provided and form a valid matching pair (with each other
+    or with the remaining bundled slot), that pair is returned; otherwise falls back
+    atomically to `(bundled_actor_path, bundled_h3_path)`. Returns `None` if neither pair
+    passes zero-trust verification so the runtime cleanly falls back to static-profile BO.
     """
-    actor_candidates: list[tuple[str, Path]] = []
-    if actor_override_path is not None and str(actor_override_path).strip():
-        actor_candidates.append(("override", Path(actor_override_path)))
-    actor_candidates.append(("bundled", bundled_actor_path))
+    has_actor_ov = actor_override_path is not None and bool(str(actor_override_path).strip())
+    has_h3_ov = h3_override_path is not None and bool(str(h3_override_path).strip())
 
-    h3_candidates: list[tuple[str, Path]] = []
-    if h3_override_path is not None and str(h3_override_path).strip():
-        h3_candidates.append(("override", Path(h3_override_path)))
-    h3_candidates.append(("bundled", bundled_h3_path))
-
-    actor: NeubayActorArtifact | None = None
-    actor_bytes = 0
-    actor_source = ""
-    for label, path in actor_candidates:
-        if not path.is_file():
-            if label == "override":
-                logger.warning("Configured Live Assist actor override not found: %s", path)
-            continue
-        try:
-            actor, actor_bytes = _load_actor_file(path)
-            actor_source = f"{label}:{path.name}"
-            break
-        except Exception as exc:
-            logger.warning("Rejected %s actor model %s: %s", label, path, exc)
-
-    h3: PreferenceRewardArtifact | None = None
-    h3_bytes = 0
-    h3_source = ""
-    for label, path in h3_candidates:
-        if not path.is_file():
-            if label == "override":
-                logger.warning("Configured Live Assist H3 override not found: %s", path)
-            continue
-        try:
-            h3, h3_bytes = _load_h3_file(path)
-            h3_source = f"{label}:{path.name}"
-            break
-        except Exception as exc:
-            logger.warning("Rejected %s H3 model %s: %s", label, path, exc)
-
-    if actor is None or h3 is None:
-        logger.warning("Live Assist models unavailable; 3D static-profile BO fallback active")
-        return None
-
-    if not actor.dual_limit:
-        logger.warning("Rejected Live Assist actor: dual_limit=True is required for 4 Hz live control")
-        return None
-
-    if actor.h3_emb_dim != h3.emb_dim:
-        logger.warning(
-            "Rejected Live Assist pair: actor h3_emb_dim=%d != h3 emb_dim=%d",
-            actor.h3_emb_dim,
-            h3.emb_dim,
+    candidate_pairs: list[tuple[str, Path, str, Path]] = []
+    if has_actor_ov or has_h3_ov:
+        candidate_pairs.append(
+            (
+                "override" if has_actor_ov else "bundled",
+                Path(actor_override_path) if has_actor_ov else bundled_actor_path,
+                "override" if has_h3_ov else "bundled",
+                Path(h3_override_path) if has_h3_ov else bundled_h3_path,
+            )
         )
-        return None
+    candidate_pairs.append(("bundled", bundled_actor_path, "bundled", bundled_h3_path))
 
-    logger.info(
-        "Loaded verified Live Assist models: actor=%s (%.1f KB, mode=%s) h3=%s (%.1f KB, emb=%d)",
-        actor_source,
-        actor_bytes / 1024.0,
-        actor.history_encoding_mode,
-        h3_source,
-        h3_bytes / 1024.0,
-        h3.emb_dim,
-    )
-    return LoadedNeubayModels(
-        actor=actor,
-        h3=h3,
-        actor_bytes=actor_bytes,
-        h3_bytes=h3_bytes,
-        actor_source=actor_source,
-        h3_source=h3_source,
-    )
+    for a_lbl, a_path, e_lbl, e_path in candidate_pairs:
+        loaded = _try_load_verified_pair(
+            actor_label=a_lbl,
+            actor_path=a_path,
+            encoder_label=e_lbl,
+            encoder_path=e_path,
+        )
+        if loaded is not None:
+            return loaded
+
+    logger.warning("Live Assist models unavailable; static-profile BO fallback active")
+    return None
