@@ -19,6 +19,8 @@ from espresso_rl.domain.neubay_policy import (
     DEFAULT_HISTORY_SET_OUT_DIM,
     DUAL_POLICY_ACTION_DIM,
     DUAL_POLICY_LIVE_OBS_DIM,
+    HISTORY_ENCODER_H3_V2,
+    HISTORY_ENCODER_SEQUENCE_A3,
     HISTORY_ENCODING_DEEPSETS,
     HISTORY_ENCODING_DEEPSETS_BAG,
     HISTORY_ENCODING_LEGACY,
@@ -54,11 +56,26 @@ from espresso_rl.domain.preference_reward import (
     standardize_reward_features,
 )
 from espresso_rl.domain.profile import PUMP_TARGET_MODE_FLOW, PUMP_TARGET_MODE_PRESSURE
+from espresso_rl.domain.sequence_preference_reward import (
+    SequenceHistoricalPreferenceObservation,
+    SequencePreferenceHistory,
+    SequencePreferenceRewardEnsembleArtifact,
+    SequenceShotObservation,
+    build_sequence_reward_trajectory,
+    build_sequence_reward_trajectory_from_episode,
+    extract_shot_physical_summary_8d_from_sequence,
+)
 from espresso_rl.optimizers.hydraulic_world_model_trainer import (
     VectorizedHydraulicGRUEnsemble,
     resolve_torch_device,
 )
 from espresso_rl.optimizers.preference_reward_trainer import NeuralKernelPreferenceGP
+from espresso_rl.optimizers.sequence_preference_reward_trainer import (
+    GpuSequenceRewardEnsembleScorer,
+    PrecomputedSequenceHistory,
+    distribute_2hz_rewards_to_4hz,
+    invert_precomputed_sequence_history,
+)
 
 _LOG_STD_MIN = -5.0
 _LOG_STD_MAX = 2.0
@@ -116,6 +133,7 @@ class NeubayTrainingConfig:
     bag_rollout_batch_size: int = 16
     bag_rollout_every: int = 1
     max_bag_buffer_bags: int = 512
+    use_sequence_history_encoder: bool = False
     safety: PolicySafetyConfig = field(default_factory=PolicySafetyConfig)
     device: str = "auto"
     seed: int = 17
@@ -203,6 +221,9 @@ class PolicyShotContext:
     hist_pair_feats: np.ndarray | None = None
     hist_pair_log_conf: np.ndarray | None = None
     hist_pair_mask: np.ndarray | None = None
+    seq_history_cache: PrecomputedSequenceHistory | None = None
+    real_dense_rewards: np.ndarray | None = None
+    seq_obs: SequenceShotObservation | None = None
 
 
 @dataclass
@@ -486,6 +507,7 @@ class RecurrentTanhGaussianActor(nn.Module):
         safety_config: PolicySafetyConfig,
         world_model_ensemble_size: int,
         training_steps: int,
+        history_encoder_type: str = HISTORY_ENCODER_H3_V2,
     ) -> NeubayActorArtifact:
         w = {
             "enc_in_w": self.encoder.enc_in.weight.detach().cpu().numpy(),
@@ -538,6 +560,7 @@ class RecurrentTanhGaussianActor(nn.Module):
             history_encoding_mode=self.history_encoding_mode,
             history_set_hidden_dim=self.history_set_hidden_dim,
             history_set_out_dim=self.history_set_out_dim,
+            history_encoder_type=history_encoder_type,
         )
 
 
@@ -698,10 +721,11 @@ class SimulatedRolloutBatch:
     safety_violations: int
     member_indices: np.ndarray
     extracted_features: list[RewardShotFeatures] | None = None
+    extracted_seq_obs: list[SequenceShotObservation] | None = None
 
 
 class NeubayClosedLoopSimulator:
-    """Fast vectorized GPU/CPU single-member closed-loop espresso simulator wrapping K=100 WM + frozen H3."""
+    """Fast vectorized GPU/CPU single-member closed-loop espresso simulator wrapping K=100 WM + frozen H3/A3."""
 
     def __init__(
         self,
@@ -710,7 +734,12 @@ class NeubayClosedLoopSimulator:
         safety_config: PolicySafetyConfig,
         *,
         device: torch.device,
+        sequence_reward_scorer: GpuSequenceRewardEnsembleScorer | None = None,
+        sequence_lcb_beta: float | None = None,
+        use_sequence_history_encoder: bool = False,
     ) -> None:
+        if use_sequence_history_encoder and sequence_reward_scorer is None:
+            raise ValueError("use_sequence_history_encoder=True requires sequence_reward_scorer")
         self.wm = world_model.to(device).eval()
         for p in self.wm.parameters():
             p.requires_grad_(False)
@@ -718,6 +747,9 @@ class NeubayClosedLoopSimulator:
         self.h3_module = NeuralKernelPreferenceGP.from_artifact(reward_artifact, device=str(device)).eval()
         for p in self.h3_module.parameters():
             p.requires_grad_(False)
+        self.sequence_reward_scorer = sequence_reward_scorer
+        self.sequence_lcb_beta = sequence_lcb_beta
+        self.use_sequence_history_encoder = bool(use_sequence_history_encoder)
         self.safety = safety_config
         self.device = device
         self._med = np.asarray(reward_artifact.feature_median, dtype=np.float32)
@@ -739,6 +771,7 @@ class NeubayClosedLoopSimulator:
         ou_rho_yield: float = 0.0,
         ou_rho_mode: float = 0.0,
         score_histories: Sequence[BeanPreferenceHistory] | None = None,
+        score_seq_histories: Sequence[PrecomputedSequenceHistory | None] | None = None,
         return_features: bool = False,
     ) -> SimulatedRolloutBatch:
         """Roll out `B` episodes in parallel, each pinned to ONE fixed world-model member k ~ {0..K-1}."""
@@ -1242,8 +1275,14 @@ class NeubayClosedLoopSimulator:
         max_zs = np.zeros(b, dtype=np.float32)
         extracted_feats: list[RewardShotFeatures] | None = [] if return_features else None
 
+        use_seq_rm = self.sequence_reward_scorer is not None
+        seq_obs_batch: list[SequenceShotObservation] = []
+        seq_hist_batch: list[PrecomputedSequenceHistory | None] = []
+        t_lens_batch: list[int] = []
+
         for i, c in enumerate(contexts):
             t_len = int(max(2, min(end_step[i], max_steps)))
+            t_lens_batch.append(t_len)
             n_pts = t_len + 1
             elapsed = np.arange(n_pts, dtype=np.float64) * dt_s
             p_arr = rec_p[i, :n_pts]
@@ -1269,26 +1308,41 @@ class NeubayClosedLoopSimulator:
             )
             if extracted_feats is not None:
                 extracted_feats.append(feat22)
-            score_h = score_histories[i] if score_histories is not None else c.history
-            r_val = float(self.reward_artifact.score(feat22, score_h))
             z_vec = standardize_reward_features(feat22.as_array()[None, :], self._med, self._sc)[0]
 
-            rew_arr = np.zeros(t_len, dtype=np.float32)
-            done_arr = np.zeros(t_len, dtype=np.float32)
-            rew_arr[-1] = r_val
-            done_arr[-1] = 1.0
-            episodes.append(
-                ReplayEpisode(
-                    obs=obs_np[i, :t_len].copy(),
-                    act=act_np[i, :t_len].copy(),
-                    rew=rew_arr,
-                    done=done_arr,
-                    hist_pair_feats=hist_feats_np[i].copy() if hist_feats_np is not None else None,
-                    hist_pair_log_conf=hist_lconf_np[i].copy() if hist_lconf_np is not None else None,
-                    hist_pair_mask=hist_mask_np[i].copy() if hist_mask_np is not None else None,
+            if use_seq_rm:
+                sim_obs = build_sequence_reward_trajectory(
+                    pressure_bar=p_arr,
+                    beverage_flow_gs=qb_arr,
+                    weight_g=w_arr,
+                    temperature_c=temp_arr,
+                    valve_open=valve_arr > 0,
+                    dose_g=dose_i,
+                    roast_level_code=c.roast_level_code,
+                    dt_in_s=dt_s,
                 )
-            )
-            rewards_np[i] = r_val
+                seq_obs_batch.append(sim_obs)
+                seq_hist_batch.append(score_seq_histories[i] if score_seq_histories is not None else c.seq_history_cache)
+            else:
+                score_h = score_histories[i] if score_histories is not None else c.history
+                r_val = float(self.reward_artifact.score(feat22, score_h))
+                rew_arr = np.zeros(t_len, dtype=np.float32)
+                done_arr = np.zeros(t_len, dtype=np.float32)
+                rew_arr[-1] = r_val
+                done_arr[-1] = 1.0
+                episodes.append(
+                    ReplayEpisode(
+                        obs=obs_np[i, :t_len].copy(),
+                        act=act_np[i, :t_len].copy(),
+                        rew=rew_arr,
+                        done=done_arr,
+                        hist_pair_feats=hist_feats_np[i].copy() if hist_feats_np is not None else None,
+                        hist_pair_log_conf=hist_lconf_np[i].copy() if hist_lconf_np is not None else None,
+                        hist_pair_mask=hist_mask_np[i].copy() if hist_mask_np is not None else None,
+                    )
+                )
+                rewards_np[i] = r_val
+
             shot_times[i] = float(elapsed[-1])
             peak_ps[i] = float(np.max(p_arr))
             mean_ps[i] = float(np.mean(p_arr))
@@ -1296,6 +1350,31 @@ class NeubayClosedLoopSimulator:
             ratios[i] = float(w_arr[-1]) / max(dose_i, 1e-3)
             mean_slews[i] = float(np.mean(np.abs(np.diff(pt_arr)) / dt_s)) if len(pt_arr) >= 2 else 0.0
             max_zs[i] = float(np.max(np.abs(z_vec)))
+
+        if use_seq_rm:
+            assert self.sequence_reward_scorer is not None
+            curve_list, term_bonuses, _mu, _sd, lcb_arr = self.sequence_reward_scorer.score_batch_steps_lcb(
+                seq_obs_batch,
+                seq_hist_batch,
+                lcb_beta=self.sequence_lcb_beta,
+            )
+            for i in range(b):
+                t_len = t_lens_batch[i]
+                rew_arr = distribute_2hz_rewards_to_4hz(curve_list[i], float(term_bonuses[i]), t_len)
+                done_arr = np.zeros(t_len, dtype=np.float32)
+                done_arr[-1] = 1.0
+                episodes.append(
+                    ReplayEpisode(
+                        obs=obs_np[i, :t_len].copy(),
+                        act=act_np[i, :t_len].copy(),
+                        rew=rew_arr,
+                        done=done_arr,
+                        hist_pair_feats=hist_feats_np[i].copy() if hist_feats_np is not None else None,
+                        hist_pair_log_conf=hist_lconf_np[i].copy() if hist_lconf_np is not None else None,
+                        hist_pair_mask=hist_mask_np[i].copy() if hist_mask_np is not None else None,
+                    )
+                )
+                rewards_np[i] = float(lcb_arr[i])
 
         return SimulatedRolloutBatch(
             episodes=episodes,
@@ -1310,6 +1389,7 @@ class NeubayClosedLoopSimulator:
             safety_violations=safety_violations,
             member_indices=k_np,
             extracted_features=extracted_feats,
+            extracted_seq_obs=seq_obs_batch if (return_features and use_seq_rm) else None,
         )
 
     @torch.no_grad()
@@ -1348,14 +1428,36 @@ class NeubayClosedLoopSimulator:
         h_mode = actor.history_encoding_mode
         is_dual = bool(actor.dual_limit)
         use_set = uses_history_set_encoder(h_mode)
-        max_hist = self.reward_artifact.max_history_pairs
+        use_seq_enc = self.use_sequence_history_encoder and self.sequence_reward_scorer is not None
+        max_hist = self.sequence_reward_scorer.max_hist if use_seq_enc and self.sequence_reward_scorer is not None else self.reward_artifact.max_history_pairs
 
         online_pairs: list[list[HistoricalPreferenceObservation]] = [[] for _ in range(n_bags)]
         online_feats: list[list[RewardShotFeatures]] = [[] for _ in range(n_bags)]
+        online_seq_embs: list[list[np.ndarray]] = [[] for _ in range(n_bags)]   # each item (K_R, E)
+        online_seq_phys: list[list[np.ndarray]] = [[] for _ in range(n_bags)]   # each item (8,)
+        online_seq_wp: list[list[int]] = [[] for _ in range(n_bags)]
+        online_seq_lp: list[list[int]] = [[] for _ in range(n_bags)]
+        online_seq_conf: list[list[float]] = [[] for _ in range(n_bags)]
+        inc_seq_idx: list[int | None] = [None] * n_bags
         inc_f: list[RewardShotFeatures | None] = [None] * n_bags
         inc_s = np.full(n_bags, -1e9, dtype=np.float64)
         bag_shots: list[list[ReplayEpisode]] = [[] for _ in range(n_bags)]
         bag_rews: list[list[float]] = [[] for _ in range(n_bags)]
+
+        def _build_bag_seq_cache(bag_i: int) -> PrecomputedSequenceHistory:
+            assert self.sequence_reward_scorer is not None
+            if not online_seq_embs[bag_i]:
+                return self.sequence_reward_scorer.empty_history
+            emb_tab = np.stack(online_seq_embs[bag_i], axis=1)  # (K_R, N_i, E)
+            phys_tab = np.stack(online_seq_phys[bag_i], axis=0)  # (N_i, 8)
+            return self.sequence_reward_scorer.build_history_from_emb_table(
+                emb_tab,
+                winner_indices=online_seq_wp[bag_i][-max_hist:],
+                loser_indices=online_seq_lp[bag_i][-max_hist:],
+                confidences=online_seq_conf[bag_i][-max_hist:],
+                prior_indices=list(range(len(online_seq_embs[bag_i]))),
+                phys_table=phys_tab,
+            )
 
         for _m in range(int(bag_horizon)):
             step_ctxs: list[PolicyShotContext] = []
@@ -1366,22 +1468,35 @@ class NeubayClosedLoopSimulator:
                 )
                 dose_g = float(seed_c.episode.dose_in_g or 18.0)
                 sp = seed_c.style_prior if (not is_dual or seed_c.style_prior is not None) else BrewStylePrior.open_adaptive()
-                b_ctx = build_bean_taste_context(
-                    self.reward_artifact,
-                    cur_h,
-                    dose_in_g=dose_g,
-                    target_yield_hint_g=seed_c.target_yield_hint_g,
-                    roast_level_code=seed_c.roast_level_code,
-                    style_prior=sp if is_dual else None,
-                    history_encoding_mode=h_mode,
-                )
-                hf = hlc = hm = None
-                if use_set:
-                    hf, hlc, hm = extract_history_pair_tensors(
-                        self.reward_artifact,
-                        cur_h,
+                if use_seq_enc:
+                    assert self.sequence_reward_scorer is not None
+                    cur_sh = _build_bag_seq_cache(i)
+                    b_ctx, hf, hlc, hm = self.sequence_reward_scorer.build_actor_history_inputs(
+                        cur_sh,
+                        dose_in_g=dose_g,
+                        target_yield_hint_g=seed_c.target_yield_hint_g,
+                        roast_level_code=seed_c.roast_level_code,
+                        style_prior=sp if is_dual else None,
                         history_encoding_mode=h_mode,
                     )
+                else:
+                    cur_sh = None
+                    b_ctx = build_bean_taste_context(
+                        self.reward_artifact,
+                        cur_h,
+                        dose_in_g=dose_g,
+                        target_yield_hint_g=seed_c.target_yield_hint_g,
+                        roast_level_code=seed_c.roast_level_code,
+                        style_prior=sp if is_dual else None,
+                        history_encoding_mode=h_mode,
+                    )
+                    hf = hlc = hm = None
+                    if use_set:
+                        hf, hlc, hm = extract_history_pair_tensors(
+                            self.reward_artifact,
+                            cur_h,
+                            history_encoding_mode=h_mode,
+                        )
                 step_ctxs.append(
                     PolicyShotContext(
                         episode_id=seed_c.episode_id,
@@ -1396,6 +1511,7 @@ class NeubayClosedLoopSimulator:
                         hist_pair_feats=hf,
                         hist_pair_log_conf=hlc,
                         hist_pair_mask=hm,
+                        seq_history_cache=cur_sh,
                     )
                 )
 
@@ -1412,30 +1528,45 @@ class NeubayClosedLoopSimulator:
                 ou_rho_yield=ou_rho_yield,
                 ou_rho_mode=ou_rho_mode,
                 score_histories=true_hists,
+                score_seq_histories=[c.seq_history_cache for c in bag_seeds] if self.sequence_reward_scorer is not None else None,
                 return_features=True,
             )
             assert rb.extracted_features is not None
+            step_embs: np.ndarray | None = None
+            if use_seq_enc:
+                assert self.sequence_reward_scorer is not None and rb.extracted_seq_obs is not None
+                step_embs = self.sequence_reward_scorer.encode_observations_base_embs(rb.extracted_seq_obs)
             for i in range(n_bags):
                 r_i = float(rb.h3_rewards[i])
                 feat_i = rb.extracted_features[i]
                 bag_shots[i].append(rb.episodes[i])
                 bag_rews[i].append(r_i)
                 online_feats[i].append(feat_i)
+                cur_seq_pos = len(online_seq_embs[i])
+                if use_seq_enc and step_embs is not None and rb.extracted_seq_obs is not None:
+                    online_seq_embs[i].append(step_embs[:, i, :].copy())
+                    online_seq_phys[i].append(extract_shot_physical_summary_8d_from_sequence(rb.extracted_seq_obs[i]))
                 if inc_f[i] is None:
                     inc_f[i] = feat_i
                     inc_s[i] = r_i
+                    inc_seq_idx[i] = cur_seq_pos
                 else:
-                    # r_i and inc_s[i] are already temperature-calibrated (`score_raw / temperature`),
-                    # matching `PreferenceRewardArtifact.compare_probability`: P(new > inc) = sigmoid(r_i - inc_s).
                     delta = r_i - inc_s[i]
                     prob = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, delta))))
                     new_wins = bool(rng.random() < prob)
                     wf = feat_i if new_wins else inc_f[i]
                     lf = inc_f[i] if new_wins else feat_i
                     online_pairs[i].append(HistoricalPreferenceObservation(wf, lf, confidence=1.0))
+                    if use_seq_enc and inc_seq_idx[i] is not None:
+                        w_pos = cur_seq_pos if new_wins else inc_seq_idx[i]
+                        l_pos = inc_seq_idx[i] if new_wins else cur_seq_pos
+                        online_seq_wp[i].append(w_pos)
+                        online_seq_lp[i].append(l_pos)
+                        online_seq_conf[i].append(1.0)
                     if new_wins:
                         inc_f[i] = feat_i
                         inc_s[i] = r_i
+                        inc_seq_idx[i] = cur_seq_pos
 
         out_bags: list[BagRolloutEpisode] = []
         for i, seed_c in enumerate(bag_seeds):
@@ -1443,6 +1574,7 @@ class NeubayClosedLoopSimulator:
                 comparisons=tuple(online_pairs[i][-max_hist:]),
                 prior_shot_features=tuple(online_feats[i]),
             )
+            final_sh = _build_bag_seq_cache(i) if use_seq_enc else None
             obs0, hf, hlc, hm = build_initial_shot_state(
                 seed_c,
                 final_h,
@@ -1450,6 +1582,8 @@ class NeubayClosedLoopSimulator:
                 safety=self.safety,
                 dual_limit=is_dual,
                 history_encoding_mode=h_mode,
+                seq_scorer=self.sequence_reward_scorer if use_seq_enc else None,
+                seq_history_cache=final_sh,
             )
             out_bags.append(
                 BagRolloutEpisode(
@@ -1551,7 +1685,12 @@ def build_real_replay_episode(
             )
             prev_p_cmd = p_cmd
 
-    rew[-1] = float(ctx.human_h3_reward)
+    if ctx.real_dense_rewards is not None and len(ctx.real_dense_rewards) >= t_len:
+        rew[:] = ctx.real_dense_rewards[:t_len]
+        if len(ctx.real_dense_rewards) > t_len:
+            rew[-1] += float(np.sum(ctx.real_dense_rewards[t_len:]))
+    else:
+        rew[-1] = float(ctx.human_h3_reward)
     done[-1] = 1.0
     hf = ctx.hist_pair_feats
     hlc = ctx.hist_pair_log_conf
@@ -1687,6 +1826,8 @@ def build_initial_shot_state(
     safety: PolicySafetyConfig,
     dual_limit: bool,
     history_encoding_mode: str,
+    seq_scorer: GpuSequenceRewardEnsembleScorer | None = None,
+    seq_history_cache: PrecomputedSequenceHistory | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     """Build exact t=0 base observation + optional pair tensors for a fresh shot under `history`."""
     ep = ctx.episode
@@ -1694,15 +1835,32 @@ def build_initial_shot_state(
     dose_g = float(ep.dose_in_g or 18.0)
     y_hint = float(ctx.target_yield_hint_g)
     sp = (ctx.style_prior if ctx.style_prior is not None else BrewStylePrior.open_adaptive()) if dual_limit else None
-    b_ctx = build_bean_taste_context(
-        reward_artifact,
-        history,
-        dose_in_g=dose_g,
-        target_yield_hint_g=y_hint,
-        roast_level_code=ctx.roast_level_code,
-        style_prior=sp,
-        history_encoding_mode=history_encoding_mode,
-    )
+    if seq_scorer is not None:
+        b_ctx, hf, hlc, hm = seq_scorer.build_actor_history_inputs(
+            seq_history_cache,
+            dose_in_g=dose_g,
+            target_yield_hint_g=y_hint,
+            roast_level_code=ctx.roast_level_code,
+            style_prior=sp,
+            history_encoding_mode=history_encoding_mode,
+        )
+    else:
+        b_ctx = build_bean_taste_context(
+            reward_artifact,
+            history,
+            dose_in_g=dose_g,
+            target_yield_hint_g=y_hint,
+            roast_level_code=ctx.roast_level_code,
+            style_prior=sp,
+            history_encoding_mode=history_encoding_mode,
+        )
+        hf = hlc = hm = None
+        if uses_history_set_encoder(history_encoding_mode):
+            hf, hlc, hm = extract_history_pair_tensors(
+                reward_artifact,
+                history,
+                history_encoding_mode=history_encoding_mode,
+            )
     p0 = float(seq.pressure_bar[0])
     qp0 = float(seq.pump_flow_ml_s[0])
     qb0 = float(seq.beverage_flow_g_s[0])
@@ -1750,14 +1908,90 @@ def build_initial_shot_state(
             w0 / max(y_hint, 1.0),
         ]
     obs0 = np.concatenate([np.asarray(live_list, dtype=np.float32), b_ctx.as_array()], axis=0)
-    hf = hlc = hm = None
-    if uses_history_set_encoder(history_encoding_mode):
-        hf, hlc, hm = extract_history_pair_tensors(
-            reward_artifact,
-            history,
-            history_encoding_mode=history_encoding_mode,
-        )
     return obs0, hf, hlc, hm
+
+
+def advance_stationary_sequence_history(
+    seq_history: PrecomputedSequenceHistory | None,
+    realized_obs: SequenceShotObservation,
+    *,
+    seq_scorer: GpuSequenceRewardEnsembleScorer,
+    rng: np.random.Generator,
+    new_wins: bool | None = None,
+) -> PrecomputedSequenceHistory:
+    """Advance an observable `PrecomputedSequenceHistory` by one realized trajectory for stationary bag bootstrapping."""
+    h = seq_scorer.empty_history if seq_history is None else seq_history
+    new_emb = seq_scorer.encode_observations_base_embs([realized_obs])[:, 0, :]  # (K_R, E)
+    new_phys = extract_shot_physical_summary_8d_from_sequence(realized_obs)      # (8,)
+    old_tried = h.tried_phys if (h.tried_phys is not None and h.tried_phys.shape[0] > 0) else np.zeros((0, 8), dtype=np.float32)
+    next_tried = np.concatenate([old_tried, new_phys[None, :]], axis=0)[-max(seq_scorer.max_hist * 2, 12) :]
+
+    n_old = int(h.n_pairs)
+    if n_old == 0 and old_tried.shape[0] == 0:
+        return PrecomputedSequenceHistory(
+            e_mean=new_emb.astype(np.float32),
+            has_hist=0.0,
+            e_hw=h.e_hw.copy(),
+            e_hl=h.e_hl.copy(),
+            hc=h.hc.copy(),
+            hm=h.hm.copy(),
+            n_pairs=0,
+            w_phys=np.zeros((0, 8), dtype=np.float32),
+            l_phys=np.zeros((0, 8), dtype=np.float32),
+            tried_phys=next_tried.astype(np.float32),
+        )
+
+    if n_old > 0:
+        inc_emb = h.e_hw[:, n_old - 1, :]
+        inc_phys = h.w_phys[n_old - 1] if (h.w_phys is not None and h.w_phys.shape[0] >= n_old) else old_tried[-1]
+    else:
+        inc_emb = h.e_mean
+        inc_phys = old_tried[-1]
+
+    if new_wins is None:
+        new_wins = bool(rng.random() < 0.5)
+    w_emb_new = new_emb if new_wins else inc_emb
+    l_emb_new = inc_emb if new_wins else new_emb
+    w_phys_new = new_phys if new_wins else inc_phys
+    l_phys_new = inc_phys if new_wins else new_phys
+
+    max_h = seq_scorer.max_hist
+    keep_w = [h.e_hw[:, j, :] for j in range(n_old)] + [w_emb_new]
+    keep_l = [h.e_hl[:, j, :] for j in range(n_old)] + [l_emb_new]
+    keep_c = [float(h.hc[j]) for j in range(n_old)] + [1.0]
+    keep_wp = ([h.w_phys[j] for j in range(n_old)] if h.w_phys is not None else []) + [w_phys_new]
+    keep_lp = ([h.l_phys[j] for j in range(n_old)] if h.l_phys is not None else []) + [l_phys_new]
+    if len(keep_c) > max_h:
+        keep_w = keep_w[-max_h:]
+        keep_l = keep_l[-max_h:]
+        keep_c = keep_c[-max_h:]
+        keep_wp = keep_wp[-max_h:]
+        keep_lp = keep_lp[-max_h:]
+
+    n_new = len(keep_c)
+    e_hw = np.zeros_like(h.e_hw)
+    e_hl = np.zeros_like(h.e_hl)
+    hc = np.zeros_like(h.hc)
+    hm = np.zeros_like(h.hm)
+    for j in range(n_new):
+        e_hw[:, j, :] = keep_w[j]
+        e_hl[:, j, :] = keep_l[j]
+        hc[j] = keep_c[j]
+        hm[j] = 1.0
+    n_prev_shots = max(1, old_tried.shape[0])
+    e_mean = ((h.e_mean * float(n_prev_shots)) + new_emb) / float(n_prev_shots + 1)
+    return PrecomputedSequenceHistory(
+        e_mean=e_mean.astype(np.float32),
+        has_hist=1.0,
+        e_hw=e_hw,
+        e_hl=e_hl,
+        hc=hc,
+        hm=hm,
+        n_pairs=n_new,
+        w_phys=np.stack(keep_wp, axis=0).astype(np.float32),
+        l_phys=np.stack(keep_lp, axis=0).astype(np.float32),
+        tried_phys=next_tried.astype(np.float32),
+    )
 
 
 def advance_stationary_history(
@@ -2003,6 +2237,8 @@ def sample_bracketed_training_context(
     rng: np.random.Generator,
     dual_limit: bool,
     history_encoding_mode: str,
+    sequence_reward_scorer: GpuSequenceRewardEnsembleScorer | None = None,
+    use_sequence_history_encoder: bool = False,
 ) -> PolicyShotContext | None:
     """Synthesize one leak-free train-only bracketed/cross-style context in Open Adaptive mode.
 
@@ -2050,19 +2286,34 @@ def sample_bracketed_training_context(
 
     obs_list: list[HistoricalPreferenceObservation] = []
     prior_feats: list[RewardShotFeatures] = []
+    seq_obs_list: list[SequenceHistoricalPreferenceObservation] = []
+    seq_prior_obs: list[SequenceShotObservation] = []
     for k in range(n_pairs):
-        w_feat = win_pool[int(rng.integers(0, len(win_pool)))][1]
+        w_ctx, w_feat = win_pool[int(rng.integers(0, len(win_pool)))]
         if two_sided:
             l_pool = hi_losers if (k % 2 == 0) else lo_losers
         else:
             l_pool = one_side_pool
-        l_feat = l_pool[int(rng.integers(0, len(l_pool)))][1]
+        l_ctx, l_feat = l_pool[int(rng.integers(0, len(l_pool)))]
         conf = float(rng.uniform(0.4, 1.3))
         obs_list.append(HistoricalPreferenceObservation(w_feat, l_feat, confidence=conf))
         prior_feats.append(w_feat)
         prior_feats.append(l_feat)
+        if sequence_reward_scorer is not None:
+            wo = w_ctx.seq_obs if w_ctx.seq_obs is not None else build_sequence_reward_trajectory_from_episode(w_ctx.episode, roast_level_code=w_ctx.roast_level_code)
+            lo = l_ctx.seq_obs if l_ctx.seq_obs is not None else build_sequence_reward_trajectory_from_episode(l_ctx.episode, roast_level_code=l_ctx.roast_level_code)
+            seq_obs_list.append(SequenceHistoricalPreferenceObservation(wo, lo, confidence=conf))
+            seq_prior_obs.append(wo)
+            seq_prior_obs.append(lo)
 
     synth_hist = BeanPreferenceHistory(comparisons=tuple(obs_list), prior_shot_features=tuple(prior_feats))
+    seq_hist_cache = (
+        sequence_reward_scorer.precompute_history(
+            SequencePreferenceHistory(comparisons=tuple(seq_obs_list), prior_shot_observations=tuple(seq_prior_obs))
+        )
+        if sequence_reward_scorer is not None and seq_obs_list
+        else None
+    )
 
     # 75% matching-style training puck (physically compatible grind), 25% any random training puck.
     all_pool = style_pools["all"]
@@ -2078,22 +2329,32 @@ def sample_bracketed_training_context(
         max_yield_g=safety.max_yield_stop_g,
     )
     sp = BrewStylePrior.open_adaptive() if dual_limit else None
-    b_ctx = build_bean_taste_context(
-        reward_artifact,
-        synth_hist,
-        dose_in_g=dose_g,
-        target_yield_hint_g=y_hint,
-        roast_level_code=base_ctx.roast_level_code,
-        style_prior=sp,
-        history_encoding_mode=history_encoding_mode,
-    )
-    hf = hlc = hm = None
-    if uses_history_set_encoder(history_encoding_mode):
-        hf, hlc, hm = extract_history_pair_tensors(
-            reward_artifact,
-            synth_hist,
+    if use_sequence_history_encoder and sequence_reward_scorer is not None:
+        b_ctx, hf, hlc, hm = sequence_reward_scorer.build_actor_history_inputs(
+            seq_hist_cache,
+            dose_in_g=dose_g,
+            target_yield_hint_g=y_hint,
+            roast_level_code=base_ctx.roast_level_code,
+            style_prior=sp,
             history_encoding_mode=history_encoding_mode,
         )
+    else:
+        b_ctx = build_bean_taste_context(
+            reward_artifact,
+            synth_hist,
+            dose_in_g=dose_g,
+            target_yield_hint_g=y_hint,
+            roast_level_code=base_ctx.roast_level_code,
+            style_prior=sp,
+            history_encoding_mode=history_encoding_mode,
+        )
+        hf = hlc = hm = None
+        if uses_history_set_encoder(history_encoding_mode):
+            hf, hlc, hm = extract_history_pair_tensors(
+                reward_artifact,
+                synth_hist,
+                history_encoding_mode=history_encoding_mode,
+            )
     return PolicyShotContext(
         episode_id=f"bracket_{target}_{base_ctx.episode_id}",
         user_id=base_ctx.user_id,
@@ -2107,6 +2368,8 @@ def sample_bracketed_training_context(
         hist_pair_feats=hf,
         hist_pair_log_conf=hlc,
         hist_pair_mask=hm,
+        seq_history_cache=seq_hist_cache,
+        seq_obs=base_ctx.seq_obs,
     )
 
 
@@ -2124,6 +2387,8 @@ class NeubayActorCriticTrainer:
         reward_artifact: PreferenceRewardArtifact,
         train_contexts: Sequence[PolicyShotContext],
         eval_contexts: Sequence[PolicyShotContext],
+        sequence_reward_ensemble: SequencePreferenceRewardEnsembleArtifact | None = None,
+        sequence_lcb_beta: float | None = None,
         progress_callback: Callable[[str], None] | None = None,
     ) -> tuple[NeubayActorArtifact, NeubayPolicyEvalMetrics]:
         if not train_contexts or not eval_contexts:
@@ -2137,8 +2402,11 @@ class NeubayActorCriticTrainer:
             torch.cuda.manual_seed_all(cfg.seed)
         rng = np.random.default_rng(cfg.seed)
 
+        if cfg.use_sequence_history_encoder and sequence_reward_ensemble is None:
+            raise ValueError("NeubayTrainingConfig.use_sequence_history_encoder=True requires sequence_reward_ensemble")
+        hist_emb_dim = sequence_reward_ensemble.emb_dim if (cfg.use_sequence_history_encoder and sequence_reward_ensemble is not None) else reward_artifact.emb_dim
         obs_dim = policy_obs_dim(
-            reward_artifact.emb_dim,
+            hist_emb_dim,
             dual_limit=cfg.dual_limit,
             history_encoding_mode=cfg.history_encoding_mode,
             history_set_out_dim=cfg.history_set_out_dim,
@@ -2151,7 +2419,7 @@ class NeubayActorCriticTrainer:
             mlp_hidden_dim=cfg.mlp_hidden_dim,
             skip_bean_context=cfg.skip_bean_context,
             dual_limit=cfg.dual_limit,
-            h3_emb_dim=reward_artifact.emb_dim,
+            h3_emb_dim=hist_emb_dim,
             history_encoding_mode=cfg.history_encoding_mode,
             history_set_hidden_dim=cfg.history_set_hidden_dim,
             history_set_out_dim=cfg.history_set_out_dim,
@@ -2163,7 +2431,7 @@ class NeubayActorCriticTrainer:
             ensemble_size=cfg.critic_ensemble_size,
             skip_bean_context=cfg.skip_bean_context,
             dual_limit=cfg.dual_limit,
-            h3_emb_dim=reward_artifact.emb_dim,
+            h3_emb_dim=hist_emb_dim,
             history_encoding_mode=cfg.history_encoding_mode,
             history_set_hidden_dim=cfg.history_set_hidden_dim,
             history_set_out_dim=cfg.history_set_out_dim,
@@ -2194,11 +2462,19 @@ class NeubayActorCriticTrainer:
         log_alpha = torch.tensor(math.log(cfg.initial_alpha), dtype=torch.float32, device=device, requires_grad=True)
         alpha_opt = torch.optim.Adam([log_alpha], lr=cfg.alpha_lr)
 
+        seq_scorer = (
+            GpuSequenceRewardEnsembleScorer(sequence_reward_ensemble, device=device)
+            if sequence_reward_ensemble is not None
+            else None
+        )
         simulator = NeubayClosedLoopSimulator(
             world_model=world_model,
             reward_artifact=reward_artifact,
             safety_config=cfg.safety,
             device=device,
+            sequence_reward_scorer=seq_scorer,
+            sequence_lcb_beta=sequence_lcb_beta,
+            use_sequence_history_encoder=cfg.use_sequence_history_encoder,
         )
 
         # Populate real logged episode replay buffer (ratio kappa in NEUBAY).
@@ -2228,21 +2504,40 @@ class NeubayActorCriticTrainer:
             ep = real_buffer[idx]
             if ep.next_shot_obs0 is None:
                 c = train_contexts[idx]
-                feat = extract_context_real_features(c)
-                next_h = advance_stationary_history(
-                    c.history,
-                    feat,
-                    reward_artifact=reward_artifact,
-                    rng=rng,
-                )
-                obs0, hf0, hlc0, hm0 = build_initial_shot_state(
-                    c,
-                    next_h,
-                    reward_artifact=reward_artifact,
-                    safety=cfg.safety,
-                    dual_limit=cfg.dual_limit,
-                    history_encoding_mode=cfg.history_encoding_mode,
-                )
+                if cfg.use_sequence_history_encoder and seq_scorer is not None:
+                    real_obs = c.seq_obs if c.seq_obs is not None else build_sequence_reward_trajectory_from_episode(c.episode, roast_level_code=c.roast_level_code)
+                    next_sh = advance_stationary_sequence_history(
+                        c.seq_history_cache,
+                        real_obs,
+                        seq_scorer=seq_scorer,
+                        rng=rng,
+                    )
+                    obs0, hf0, hlc0, hm0 = build_initial_shot_state(
+                        c,
+                        c.history,
+                        reward_artifact=reward_artifact,
+                        safety=cfg.safety,
+                        dual_limit=cfg.dual_limit,
+                        history_encoding_mode=cfg.history_encoding_mode,
+                        seq_scorer=seq_scorer,
+                        seq_history_cache=next_sh,
+                    )
+                else:
+                    feat = extract_context_real_features(c)
+                    next_h = advance_stationary_history(
+                        c.history,
+                        feat,
+                        reward_artifact=reward_artifact,
+                        rng=rng,
+                    )
+                    obs0, hf0, hlc0, hm0 = build_initial_shot_state(
+                        c,
+                        next_h,
+                        reward_artifact=reward_artifact,
+                        safety=cfg.safety,
+                        dual_limit=cfg.dual_limit,
+                        history_encoding_mode=cfg.history_encoding_mode,
+                    )
                 ep.next_shot_obs0 = obs0
                 ep.next_shot_hf = hf0
                 ep.next_shot_hlc = hlc0
@@ -2254,21 +2549,39 @@ class NeubayActorCriticTrainer:
             ctxs: Sequence[PolicyShotContext],
         ) -> list[ReplayEpisode]:
             assert rb.extracted_features is not None
-            for ep, c, feat in zip(rb.episodes, ctxs, rb.extracted_features):
-                next_h = advance_stationary_history(
-                    c.history,
-                    feat,
-                    reward_artifact=reward_artifact,
-                    rng=rng,
-                )
-                obs0, hf0, hlc0, hm0 = build_initial_shot_state(
-                    c,
-                    next_h,
-                    reward_artifact=reward_artifact,
-                    safety=cfg.safety,
-                    dual_limit=cfg.dual_limit,
-                    history_encoding_mode=cfg.history_encoding_mode,
-                )
+            for idx_e, (ep, c, feat) in enumerate(zip(rb.episodes, ctxs, rb.extracted_features)):
+                if cfg.use_sequence_history_encoder and seq_scorer is not None and rb.extracted_seq_obs is not None:
+                    next_sh = advance_stationary_sequence_history(
+                        c.seq_history_cache,
+                        rb.extracted_seq_obs[idx_e],
+                        seq_scorer=seq_scorer,
+                        rng=rng,
+                    )
+                    obs0, hf0, hlc0, hm0 = build_initial_shot_state(
+                        c,
+                        c.history,
+                        reward_artifact=reward_artifact,
+                        safety=cfg.safety,
+                        dual_limit=cfg.dual_limit,
+                        history_encoding_mode=cfg.history_encoding_mode,
+                        seq_scorer=seq_scorer,
+                        seq_history_cache=next_sh,
+                    )
+                else:
+                    next_h = advance_stationary_history(
+                        c.history,
+                        feat,
+                        reward_artifact=reward_artifact,
+                        rng=rng,
+                    )
+                    obs0, hf0, hlc0, hm0 = build_initial_shot_state(
+                        c,
+                        next_h,
+                        reward_artifact=reward_artifact,
+                        safety=cfg.safety,
+                        dual_limit=cfg.dual_limit,
+                        history_encoding_mode=cfg.history_encoding_mode,
+                    )
                 ep.next_shot_obs0 = obs0
                 ep.next_shot_hf = hf0
                 ep.next_shot_hlc = hlc0
@@ -2286,6 +2599,8 @@ class NeubayActorCriticTrainer:
                         rng=rng,
                         dual_limit=cfg.dual_limit,
                         history_encoding_mode=cfg.history_encoding_mode,
+                        sequence_reward_scorer=seq_scorer,
+                        use_sequence_history_encoder=cfg.use_sequence_history_encoder,
                     )
                     if synth is not None:
                         seeds.append(synth)
@@ -2380,6 +2695,8 @@ class NeubayActorCriticTrainer:
                         rng=rng,
                         dual_limit=cfg.dual_limit,
                         history_encoding_mode=cfg.history_encoding_mode,
+                        sequence_reward_scorer=seq_scorer,
+                        use_sequence_history_encoder=cfg.use_sequence_history_encoder,
                     )
                     if synth is not None:
                         out_ctxs.append(synth)
@@ -2405,15 +2722,26 @@ class NeubayActorCriticTrainer:
                         if override_y
                         else float(c.target_yield_hint_g)
                     )
-                    b_ctx = build_bean_taste_context(
-                        reward_artifact,
-                        c.history,
-                        dose_in_g=dose_g,
-                        target_yield_hint_g=y_hint,
-                        roast_level_code=c.roast_level_code,
-                        style_prior=sp,
-                        history_encoding_mode=cfg.history_encoding_mode,
-                    )
+                    if cfg.use_sequence_history_encoder and seq_scorer is not None:
+                        b_ctx, hf_s, hlc_s, hm_s = seq_scorer.build_actor_history_inputs(
+                            c.seq_history_cache,
+                            dose_in_g=dose_g,
+                            target_yield_hint_g=y_hint,
+                            roast_level_code=c.roast_level_code,
+                            style_prior=sp,
+                            history_encoding_mode=cfg.history_encoding_mode,
+                        )
+                    else:
+                        b_ctx = build_bean_taste_context(
+                            reward_artifact,
+                            c.history,
+                            dose_in_g=dose_g,
+                            target_yield_hint_g=y_hint,
+                            roast_level_code=c.roast_level_code,
+                            style_prior=sp,
+                            history_encoding_mode=cfg.history_encoding_mode,
+                        )
+                        hf_s, hlc_s, hm_s = c.hist_pair_feats, c.hist_pair_log_conf, c.hist_pair_mask
                     out_ctxs.append(
                         PolicyShotContext(
                             episode_id=c.episode_id,
@@ -2425,9 +2753,12 @@ class NeubayActorCriticTrainer:
                             bean_context=b_ctx,
                             human_h3_reward=c.human_h3_reward,
                             style_prior=sp,
-                            hist_pair_feats=c.hist_pair_feats,
-                            hist_pair_log_conf=c.hist_pair_log_conf,
-                            hist_pair_mask=c.hist_pair_mask,
+                            hist_pair_feats=hf_s,
+                            hist_pair_log_conf=hlc_s,
+                            hist_pair_mask=hm_s,
+                            seq_history_cache=c.seq_history_cache,
+                            real_dense_rewards=c.real_dense_rewards,
+                            seq_obs=c.seq_obs,
                         )
                     )
                 else:
@@ -2794,10 +3125,11 @@ class NeubayActorCriticTrainer:
         )
         self.eval_history.append((cfg.total_iterations, grad_steps, metrics))
         artifact = actor.to_artifact(
-            h3_emb_dim=reward_artifact.emb_dim,
+            h3_emb_dim=hist_emb_dim,
             safety_config=cfg.safety,
             world_model_ensemble_size=world_model.ensemble_size,
             training_steps=grad_steps,
+            history_encoder_type=HISTORY_ENCODER_SEQUENCE_A3 if cfg.use_sequence_history_encoder else HISTORY_ENCODER_H3_V2,
         )
         return artifact, metrics
 
@@ -2852,6 +3184,7 @@ class NeubayActorCriticTrainer:
             eval_sub[: min(32, len(eval_sub))],
             device,
             reward_artifact=simulator.reward_artifact,
+            seq_scorer=simulator.sequence_reward_scorer if simulator.use_sequence_history_encoder else None,
         )
         roll_pers_l1 = self._measure_rollout_personalization(actor, simulator, eval_sub, eval_seed + 222)
 
@@ -2891,7 +3224,37 @@ class NeubayActorCriticTrainer:
         flipped_ctxs: list[PolicyShotContext] = []
         for c in warm_ctxs:
             mode = c.bean_context.history_encoding_mode
-            if mode == HISTORY_ENCODING_LEGACY:
+            if simulator.use_sequence_history_encoder and simulator.sequence_reward_scorer is not None and c.seq_history_cache is not None:
+                inv_sh = invert_precomputed_sequence_history(c.seq_history_cache)
+                dose_g = float(c.episode.dose_in_g or 18.0)
+                b_neg, hf, hlc, hm = simulator.sequence_reward_scorer.build_actor_history_inputs(
+                    inv_sh,
+                    dose_in_g=dose_g,
+                    target_yield_hint_g=c.target_yield_hint_g,
+                    roast_level_code=c.roast_level_code,
+                    style_prior=c.style_prior,
+                    history_encoding_mode=mode,
+                )
+                flipped_ctxs.append(
+                    PolicyShotContext(
+                        episode_id=c.episode_id,
+                        user_id=c.user_id,
+                        episode=c.episode,
+                        history=c.history,
+                        roast_level_code=c.roast_level_code,
+                        target_yield_hint_g=c.target_yield_hint_g,
+                        bean_context=b_neg,
+                        human_h3_reward=c.human_h3_reward,
+                        style_prior=c.style_prior,
+                        hist_pair_feats=hf,
+                        hist_pair_log_conf=hlc,
+                        hist_pair_mask=hm,
+                        seq_history_cache=c.seq_history_cache,
+                        real_dense_rewards=c.real_dense_rewards,
+                        seq_obs=c.seq_obs,
+                    )
+                )
+            elif mode == HISTORY_ENCODING_LEGACY:
                 vec_neg = c.bean_context.as_array().copy()
                 emb_d = c.bean_context.emb_dim
                 meta_d = c.bean_context.meta_dim
@@ -2912,6 +3275,9 @@ class NeubayActorCriticTrainer:
                         ),
                         human_h3_reward=c.human_h3_reward,
                         style_prior=c.style_prior,
+                        seq_history_cache=c.seq_history_cache,
+                        real_dense_rewards=c.real_dense_rewards,
+                        seq_obs=c.seq_obs,
                     )
                 )
             else:
@@ -2947,6 +3313,9 @@ class NeubayActorCriticTrainer:
                         hist_pair_feats=hf,
                         hist_pair_log_conf=hlc,
                         hist_pair_mask=hm,
+                        seq_history_cache=c.seq_history_cache,
+                        real_dense_rewards=c.real_dense_rewards,
+                        seq_obs=c.seq_obs,
                     )
                 )
         r_pos = simulator.rollout_batch(
@@ -2980,6 +3349,7 @@ class NeubayActorCriticTrainer:
         device: torch.device,
         *,
         reward_artifact: PreferenceRewardArtifact | None = None,
+        seq_scorer: GpuSequenceRewardEnsembleScorer | None = None,
     ) -> float:
         """Compare Actor action curves on identical starting telemetry under opposite H_bean taste directions."""
         if not contexts:
@@ -2991,7 +3361,35 @@ class NeubayActorCriticTrainer:
                 continue
             mode = c.bean_context.history_encoding_mode
             vec_pos = c.bean_context.as_array().copy()
-            if mode == HISTORY_ENCODING_LEGACY:
+            if seq_scorer is not None and c.seq_history_cache is not None:
+                inv_sh = invert_precomputed_sequence_history(c.seq_history_cache)
+                dose_g = float(c.episode.dose_in_g or 18.0)
+                b_neg_obj, pf_n, plc_n, pm_n = seq_scorer.build_actor_history_inputs(
+                    inv_sh,
+                    dose_in_g=dose_g,
+                    target_yield_hint_g=c.target_yield_hint_g,
+                    roast_level_code=c.roast_level_code,
+                    style_prior=c.style_prior,
+                    history_encoding_mode=mode,
+                )
+                vec_neg = b_neg_obj.as_array()
+                if actor.history_encoder is not None:
+                    pf_p, plc_p, pm_p = c.hist_pair_feats, c.hist_pair_log_conf, c.hist_pair_mask
+                    assert pf_p is not None and plc_p is not None and pm_p is not None
+                    assert pf_n is not None and plc_n is not None and pm_n is not None
+                    se_p = actor.history_encoder(
+                        torch.from_numpy(pf_p[None, ...]).to(device),
+                        torch.from_numpy(plc_p[None, ...]).to(device),
+                        torch.from_numpy(pm_p[None, ...]).to(device),
+                    ).squeeze(0).cpu().numpy()
+                    se_n = actor.history_encoder(
+                        torch.from_numpy(pf_n[None, ...]).to(device),
+                        torch.from_numpy(plc_n[None, ...]).to(device),
+                        torch.from_numpy(pm_n[None, ...]).to(device),
+                    ).squeeze(0).cpu().numpy()
+                    vec_pos = np.concatenate([vec_pos, se_p], axis=0)
+                    vec_neg = np.concatenate([vec_neg, se_n], axis=0)
+            elif mode == HISTORY_ENCODING_LEGACY:
                 vec_neg = vec_pos.copy()
                 emb_d = c.bean_context.emb_dim
                 meta_d = c.bean_context.meta_dim

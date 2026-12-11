@@ -15,6 +15,9 @@ from pathlib import Path
 from typing import Sequence
 
 from espresso_rl.adapters.file_neubay_policy_store import FileNeubayPolicyStore
+from espresso_rl.adapters.file_sequence_preference_reward_store import (
+    FileSequencePreferenceRewardStore,
+)
 from espresso_rl.adapters.gaggimate_shot_export import FileHydraulicWorldModelStore
 from espresso_rl.adapters.packed_hydraulic_cache import PackedHydraulicCacheSource
 from espresso_rl.adapters.visualizer_preference_reward_source import (
@@ -76,6 +79,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--rated-cache", type=Path, required=True, help="Packed rated preference corpus `.npz` path.")
     parser.add_argument("--world-model", type=Path, required=True, help="Trained K=100 world-model `.json` checkpoint.")
     parser.add_argument("--reward-model", type=Path, required=True, help="Trained H3 preference reward `.json` artifact.")
+    parser.add_argument(
+        "--sequence-reward-model",
+        type=Path,
+        default=None,
+        help="Optional trained A3 K_R Sequence RbRL preference reward `.json` ensemble for dense per-step LCB rewards.",
+    )
+    parser.add_argument(
+        "--sequence-lcb-beta",
+        type=float,
+        default=None,
+        help="Optional LCB uncertainty penalty override (mean - beta * std) for --sequence-reward-model.",
+    )
+    parser.add_argument(
+        "--use-sequence-history-encoder",
+        action="store_true",
+        help="Encode the Actor's bean taste history using A3's representative trajectory encoder instead of H3-v2.",
+    )
     parser.add_argument(
         "--out",
         type=Path,
@@ -195,6 +215,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         bag_rollout_batch_size=args.bag_rollout_batch_size,
         bag_rollout_every=args.bag_rollout_every,
         max_bag_buffer_bags=args.max_bag_buffer_bags,
+        use_sequence_history_encoder=args.use_sequence_history_encoder,
         safety=safety_cfg,
         device=args.device,
         seed=args.seed,
@@ -204,12 +225,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.verbose:
             print(msg, flush=True)
 
+    seq_store = (
+        FileSequencePreferenceRewardStore(args.sequence_reward_model)
+        if args.sequence_reward_model is not None
+        else None
+    )
     service = NeubayPolicyTrainingService(
         hydraulic_source=PackedHydraulicCacheSource(args.hydraulic_cache, verify_checksum=True),
         preference_source=PackedPreferenceRewardSource(args.rated_cache, verify_checksum=True),
         world_model_store=FileHydraulicWorldModelStore(args.world_model),
         reward_store=FilePreferenceRewardStore(args.reward_model),
         policy_store=FileNeubayPolicyStore(args.out),
+        sequence_reward_store=seq_store,
+        sequence_lcb_beta=args.sequence_lcb_beta,
         config=cfg,
         actor_owns_yield=args.actor_owns_yield,
         eval_user_fraction=args.eval_user_fraction,
@@ -236,6 +264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ld_ms = (time.perf_counter() - t_ld) * 1000.0
         raw_wm = FileHydraulicWorldModelStore(args.world_model).load_checkpoint()
         rew_art = FilePreferenceRewardStore(args.reward_model).load_artifact()
+        seq_ens = seq_store.load_ensemble() if seq_store is not None else None
         assert pol_art is not None and raw_wm is not None and rew_art is not None
         wm_m, _ = load_world_model_checkpoint(raw_wm, device=args.device)
         assert isinstance(wm_m, VectorizedHydraulicGRUEnsemble)
@@ -251,6 +280,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             actor_owns_yield=args.actor_owns_yield,
             dual_limit=args.dual_limit,
             history_encoding_mode=pol_art.history_encoding_mode,
+            sequence_reward_ensemble=seq_ens,
+            sequence_lcb_beta=args.sequence_lcb_beta,
+            use_sequence_history_encoder=args.use_sequence_history_encoder,
+            device=args.device,
             seed=args.seed,
         )
         _tr_c, eval_c = split_contexts_by_user(ctxs, eval_user_fraction=args.eval_user_fraction, seed=args.seed)
@@ -260,6 +293,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             rew_art,
             eval_c,
             rated_shots=r_shots,
+            episodes=eps_all,
+            sequence_reward_ensemble=seq_ens,
+            sequence_lcb_beta=args.sequence_lcb_beta,
             eval_episodes=args.eval_episodes,
             artifact_bytes=args.out.stat().st_size if args.out.is_file() else 0,
             load_ms=ld_ms,

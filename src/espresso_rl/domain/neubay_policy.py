@@ -17,6 +17,11 @@ from espresso_rl.domain.preference_reward import (
     standardize_reward_features,
 )
 from espresso_rl.domain.profile import PUMP_TARGET_MODE_FLOW, PUMP_TARGET_MODE_PRESSURE
+from espresso_rl.domain.sequence_preference_reward import (
+    SequencePreferenceHistory,
+    SequencePreferenceRewardArtifact,
+    extract_shot_physical_summary_8d_from_sequence,
+)
 
 NEUBAY_POLICY_FORMAT = "espresso_rl_neubay_actor_v1"
 POLICY_LIVE_OBS_DIM = 10
@@ -43,6 +48,12 @@ VALID_HISTORY_ENCODING_MODES = (
     HISTORY_ENCODING_DEEPSETS_H3_ONLY,
     HISTORY_ENCODING_DEEPSETS_BAG,
 )
+HISTORY_ENCODER_H3_V2 = "h3_v2"
+HISTORY_ENCODER_SEQUENCE_A3 = "sequence_rbrl_a3"
+VALID_HISTORY_ENCODER_TYPES = (
+    HISTORY_ENCODER_H3_V2,
+    HISTORY_ENCODER_SEQUENCE_A3,
+)
 HISTORY_PHYS_SUMMARY_DIM = 8   # [ratio, time, mean_flow, peak_p, mean_p, p_decline, mean_g, preinfusion_frac]
 HISTORY_SPLIT_MARGIN_DIM = 4   # [peak_p, mean_p, brew_ratio, total_time] split into repel_low + repel_high
 HISTORY_WINNER_SUMMARY_EXTRA_DIM = HISTORY_PHYS_SUMMARY_DIM + 2 * HISTORY_SPLIT_MARGIN_DIM  # 16
@@ -59,6 +70,15 @@ def validate_history_encoding_mode(mode: str) -> str:
     if parsed not in VALID_HISTORY_ENCODING_MODES:
         raise ValueError(
             f"unsupported history_encoding_mode {mode!r}; expected one of {VALID_HISTORY_ENCODING_MODES}"
+        )
+    return parsed
+
+
+def validate_history_encoder_type(encoder_type: str) -> str:
+    parsed = str(encoder_type).strip()
+    if parsed not in VALID_HISTORY_ENCODER_TYPES:
+        raise ValueError(
+            f"unsupported history_encoder_type {encoder_type!r}; expected one of {VALID_HISTORY_ENCODER_TYPES}"
         )
     return parsed
 
@@ -793,6 +813,58 @@ def invert_preference_history(history: BeanPreferenceHistory) -> BeanPreferenceH
     return BeanPreferenceHistory(comparisons=swapped, prior_shot_features=history.prior_shot_features)
 
 
+def extract_history_pair_tensors_from_embeddings(
+    w_emb: np.ndarray,
+    l_emb: np.ndarray,
+    confidences: np.ndarray | Sequence[float],
+    *,
+    emb_dim: int,
+    max_pairs: int = DEFAULT_MAX_HISTORY_PAIRS,
+    w_phys: np.ndarray | None = None,
+    l_phys: np.ndarray | None = None,
+    history_encoding_mode: str = HISTORY_ENCODING_DEEPSETS,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pack pre-encoded `(w_emb, l_emb, w_phys, l_phys, confidences)` into padded DeepSets tensors."""
+    mode = validate_history_encoding_mode(history_encoding_mode)
+    n_max = int(max_pairs)
+    if n_max < 1:
+        raise ValueError("max_pairs must be >= 1")
+    p_dim = history_pair_feature_dim(int(emb_dim), history_encoding_mode=mode)
+    feats_out = np.zeros((n_max, p_dim), dtype=np.float32)
+    log_conf_out = np.zeros((n_max,), dtype=np.float32)
+    mask_out = np.zeros((n_max,), dtype=np.float32)
+
+    conf_arr = np.asarray(confidences, dtype=np.float32).reshape(-1)
+    n = int(conf_arr.shape[0])
+    if n == 0:
+        return feats_out, log_conf_out, mask_out
+    if n > n_max:
+        w_emb = w_emb[-n_max:]
+        l_emb = l_emb[-n_max:]
+        conf_arr = conf_arr[-n_max:]
+        if w_phys is not None:
+            w_phys = w_phys[-n_max:]
+        if l_phys is not None:
+            l_phys = l_phys[-n_max:]
+        n = n_max
+
+    w_e = np.clip(np.asarray(w_emb, dtype=np.float32), -6.0, 6.0)
+    l_e = np.clip(np.asarray(l_emb, dtype=np.float32), -6.0, 6.0)
+    log_c = np.clip(np.log(np.maximum(conf_arr, 0.05)), -3.0, 2.0)
+
+    if mode == HISTORY_ENCODING_DEEPSETS_H3_ONLY:
+        feats_out[:n] = np.concatenate([w_e, l_e, log_c[:, None]], axis=-1)
+    else:
+        if w_phys is None or l_phys is None:
+            raise ValueError(f"w_phys and l_phys are required for history_encoding_mode={mode!r}")
+        wp = np.asarray(w_phys, dtype=np.float32)
+        lp = np.asarray(l_phys, dtype=np.float32)
+        feats_out[:n] = np.concatenate([w_e, l_e, wp, lp, log_c[:, None]], axis=-1)
+    log_conf_out[:n] = log_c
+    mask_out[:n] = 1.0
+    return feats_out, log_conf_out, mask_out
+
+
 def extract_history_pair_tensors(
     reward_artifact: PreferenceRewardArtifact,
     history: BeanPreferenceHistory | None,
@@ -806,18 +878,17 @@ def extract_history_pair_tensors(
     """
     mode = validate_history_encoding_mode(history_encoding_mode)
     n_max = int(max_pairs if max_pairs is not None else reward_artifact.max_history_pairs)
-    if n_max < 1:
-        raise ValueError("max_pairs must be >= 1")
-    emb_dim = reward_artifact.emb_dim
-    p_dim = history_pair_feature_dim(emb_dim, history_encoding_mode=mode)
-    feats_out = np.zeros((n_max, p_dim), dtype=np.float32)
-    log_conf_out = np.zeros((n_max,), dtype=np.float32)
-    mask_out = np.zeros((n_max,), dtype=np.float32)
-
     hist = history if history is not None else BeanPreferenceHistory.empty()
     recent = hist.comparisons[-n_max:]
     if not recent:
-        return feats_out, log_conf_out, mask_out
+        return extract_history_pair_tensors_from_embeddings(
+            np.zeros((0, reward_artifact.emb_dim), dtype=np.float32),
+            np.zeros((0, reward_artifact.emb_dim), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            emb_dim=reward_artifact.emb_dim,
+            max_pairs=n_max,
+            history_encoding_mode=mode,
+        )
 
     med = np.asarray(reward_artifact.feature_median, dtype=np.float32)
     sc = np.asarray(reward_artifact.feature_scale, dtype=np.float32)
@@ -833,20 +904,83 @@ def extract_history_pair_tensors(
     l_raw = np.stack([o.loser_features.as_array() for o in recent], axis=0)
     w_s = standardize_reward_features(w_raw, med, sc).astype(np.float64)
     l_s = standardize_reward_features(l_raw, med, sc).astype(np.float64)
-    w_emb = np.clip(reward_artifact._encode_np(w_s, w_s - x_mean_s[None, :]), -6.0, 6.0).astype(np.float32)
-    l_emb = np.clip(reward_artifact._encode_np(l_s, l_s - x_mean_s[None, :]), -6.0, 6.0).astype(np.float32)
-    log_c = np.clip(np.log(np.maximum(np.asarray([o.confidence for o in recent], dtype=np.float32), 0.05)), -3.0, 2.0)
+    w_emb = reward_artifact._encode_np(w_s, w_s - x_mean_s[None, :]).astype(np.float32)
+    l_emb = reward_artifact._encode_np(l_s, l_s - x_mean_s[None, :]).astype(np.float32)
+    confs = np.asarray([o.confidence for o in recent], dtype=np.float32)
+    w_phys = (
+        None
+        if mode == HISTORY_ENCODING_DEEPSETS_H3_ONLY
+        else np.stack([extract_shot_physical_summary_8d(o.winner_features) for o in recent], axis=0)
+    )
+    l_phys = (
+        None
+        if mode == HISTORY_ENCODING_DEEPSETS_H3_ONLY
+        else np.stack([extract_shot_physical_summary_8d(o.loser_features) for o in recent], axis=0)
+    )
+    return extract_history_pair_tensors_from_embeddings(
+        w_emb,
+        l_emb,
+        confs,
+        emb_dim=reward_artifact.emb_dim,
+        max_pairs=n_max,
+        w_phys=w_phys,
+        l_phys=l_phys,
+        history_encoding_mode=mode,
+    )
 
-    n = len(recent)
-    if mode == HISTORY_ENCODING_DEEPSETS_H3_ONLY:
-        feats_out[:n] = np.concatenate([w_emb, l_emb, log_c[:, None]], axis=-1)
+
+def extract_history_pair_tensors_sequence(
+    seq_artifact: SequencePreferenceRewardArtifact,
+    history: SequencePreferenceHistory | None,
+    *,
+    max_pairs: int | None = None,
+    history_encoding_mode: str = HISTORY_ENCODING_DEEPSETS,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Encode up to `max_pairs` full 2 Hz trajectory preference pairs using `A3` (`SequencePreferenceRewardArtifact`)."""
+    mode = validate_history_encoding_mode(history_encoding_mode)
+    n_max = int(max_pairs if max_pairs is not None else seq_artifact.max_history_pairs)
+    hist = history if history is not None else SequencePreferenceHistory.empty()
+    recent = hist.comparisons[-n_max:]
+    if not recent:
+        return extract_history_pair_tensors_from_embeddings(
+            np.zeros((0, seq_artifact.emb_dim), dtype=np.float32),
+            np.zeros((0, seq_artifact.emb_dim), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            emb_dim=seq_artifact.emb_dim,
+            max_pairs=n_max,
+            history_encoding_mode=mode,
+        )
+
+    w_base = np.stack([seq_artifact.encode_trajectory(o.winner_obs)[2] for o in recent], axis=0)
+    l_base = np.stack([seq_artifact.encode_trajectory(o.loser_obs)[2] for o in recent], axis=0)
+    if hist.prior_shot_observations:
+        p_base = np.stack([seq_artifact.encode_trajectory(o)[2] for o in hist.prior_shot_observations], axis=0)
+        e_mean = np.mean(p_base, axis=0)
     else:
-        w_phys = np.stack([extract_shot_physical_summary_8d(o.winner_features) for o in recent], axis=0)
-        l_phys = np.stack([extract_shot_physical_summary_8d(o.loser_features) for o in recent], axis=0)
-        feats_out[:n] = np.concatenate([w_emb, l_emb, w_phys, l_phys, log_c[:, None]], axis=-1)
-    log_conf_out[:n] = log_c
-    mask_out[:n] = 1.0
-    return feats_out, log_conf_out, mask_out
+        e_mean = np.mean(np.concatenate([w_base, l_base], axis=0), axis=0)
+    w_emb = seq_artifact.encode_phi_from_base(w_base, e_mean)
+    l_emb = seq_artifact.encode_phi_from_base(l_base, e_mean)
+    confs = np.asarray([o.confidence for o in recent], dtype=np.float32)
+    w_phys = (
+        None
+        if mode == HISTORY_ENCODING_DEEPSETS_H3_ONLY
+        else np.stack([extract_shot_physical_summary_8d_from_sequence(o.winner_obs) for o in recent], axis=0)
+    )
+    l_phys = (
+        None
+        if mode == HISTORY_ENCODING_DEEPSETS_H3_ONLY
+        else np.stack([extract_shot_physical_summary_8d_from_sequence(o.loser_obs) for o in recent], axis=0)
+    )
+    return extract_history_pair_tensors_from_embeddings(
+        w_emb,
+        l_emb,
+        confs,
+        emb_dim=seq_artifact.emb_dim,
+        max_pairs=n_max,
+        w_phys=w_phys,
+        l_phys=l_phys,
+        history_encoding_mode=mode,
+    )
 
 
 @dataclass(frozen=True)
@@ -887,22 +1021,22 @@ class BeanTasteContext:
         return np.asarray(self.vector, dtype=np.float32)
 
 
-def build_bean_taste_context(
-    reward_artifact: PreferenceRewardArtifact,
-    history: BeanPreferenceHistory | None,
+def build_bean_taste_context_from_embeddings(
+    w_emb: np.ndarray,
+    l_emb: np.ndarray,
+    confidences: np.ndarray | Sequence[float],
     *,
+    emb_dim: int,
     dose_in_g: float,
     target_yield_hint_g: float,
     roast_level_code: float = 0.0,
     style_prior: BrewStylePrior | None = None,
     history_encoding_mode: str = HISTORY_ENCODING_LEGACY,
+    w_phys: np.ndarray | None = None,
+    l_phys: np.ndarray | None = None,
+    tried_phys: np.ndarray | None = None,
 ) -> BeanTasteContext:
-    """Encode bean preference history H_bean (+ optional BrewStylePrior) into a fixed-size vector.
-
-    For `deepsets_attention`, returns the static non-cancelling base context (`history_set_out_dim=0`);
-    the learned DeepSets/Attention `set_emb` is concatenated either dynamically inside PyTorch training
-    or once pre-shot by `NeubayActorArtifact.build_runtime_bean_context`.
-    """
+    """Pack pre-encoded preference pair embeddings & physical summaries into a fixed-size `BeanTasteContext`."""
     mode = validate_history_encoding_mode(history_encoding_mode)
     dose_norm = float(np.clip((_require_finite(dose_in_g, "dose_in_g") - 18.0) / 4.0, -3.0, 3.0))
     yield_norm = float(np.clip((_require_finite(target_yield_hint_g, "target_yield_hint_g") - 36.0) / 18.0, -3.0, 3.0))
@@ -911,22 +1045,21 @@ def build_bean_taste_context(
     style_meta = list(style_prior.style_meta_features()) if style_prior is not None else []
     has_style = style_prior is not None
 
-    hist = history if history is not None else BeanPreferenceHistory.empty()
-    recent = hist.comparisons[-reward_artifact.max_history_pairs :]
-    emb_dim = reward_artifact.emb_dim
+    conf = np.asarray(confidences, dtype=np.float64).reshape(-1)
+    n_pairs = int(conf.shape[0])
 
     def _bag_state_summary_26d() -> np.ndarray:
-        if hist.prior_shot_features:
-            tried_feats = list(hist.prior_shot_features)
-        elif recent:
-            tried_feats = [f for obs in recent for f in (obs.winner_features, obs.loser_features)]
+        if tried_phys is not None and tried_phys.shape[0] > 0:
+            phys_mat = np.asarray(tried_phys, dtype=np.float64)
+        elif n_pairs > 0 and w_phys is not None and l_phys is not None:
+            interleaved = np.empty((2 * n_pairs, HISTORY_PHYS_SUMMARY_DIM), dtype=np.float64)
+            interleaved[0::2] = np.asarray(w_phys, dtype=np.float64)
+            interleaved[1::2] = np.asarray(l_phys, dtype=np.float64)
+            phys_mat = interleaved
         else:
-            tried_feats = []
-        if not tried_feats:
             return np.zeros((HISTORY_BAG_STATE_EXTRA_DIM,), dtype=np.float32)
-        phys_mat = np.stack([extract_shot_physical_summary_8d(f) for f in tried_feats], axis=0).astype(np.float64)
-        tried_shot_frac = float(min(len(tried_feats), 6)) / 6.0
-        has_uncompared_anchor = 1.0 if len(recent) == 0 else 0.0
+        tried_shot_frac = float(min(phys_mat.shape[0], 6)) / 6.0
+        has_uncompared_anchor = 1.0 if n_pairs == 0 else 0.0
         last_phys = phys_mat[-1]
         mean_phys = np.mean(phys_mat, axis=0)
         std_phys = np.std(phys_mat, axis=0) if phys_mat.shape[0] > 1 else np.zeros((HISTORY_PHYS_SUMMARY_DIM,), dtype=np.float64)
@@ -940,12 +1073,12 @@ def build_bean_taste_context(
             axis=0,
         )
 
-    if not recent:
+    if n_pairs == 0:
         meta = np.asarray([dose_norm, yield_norm, roast_norm, 0.0, *style_meta], dtype=np.float32)
         hist_len = (
-            2 * emb_dim
+            2 * int(emb_dim)
             if mode in (HISTORY_ENCODING_LEGACY, HISTORY_ENCODING_DEEPSETS_H3_ONLY)
-            else 3 * emb_dim + HISTORY_WINNER_SUMMARY_EXTRA_DIM
+            else 3 * int(emb_dim) + HISTORY_WINNER_SUMMARY_EXTRA_DIM
         )
         parts = [meta, np.zeros(hist_len, dtype=np.float32)]
         if mode == HISTORY_ENCODING_DEEPSETS_BAG:
@@ -953,37 +1086,22 @@ def build_bean_taste_context(
         vec = np.concatenate(parts, axis=0)
         return BeanTasteContext(
             vector=tuple(float(v) for v in vec),
-            emb_dim=emb_dim,
+            emb_dim=int(emb_dim),
             history_pair_count=0,
             has_style_prior=has_style,
             history_encoding_mode=mode,
             history_set_out_dim=0,
         )
 
-    med = np.asarray(reward_artifact.feature_median, dtype=np.float32)
-    sc = np.asarray(reward_artifact.feature_scale, dtype=np.float32)
-    if hist.prior_shot_features:
-        pts = np.stack([f.as_array() for f in hist.prior_shot_features], axis=0)
-    else:
-        pts = np.stack(
-            [p for obs in recent for p in (obs.winner_features.as_array(), obs.loser_features.as_array())],
-            axis=0,
-        )
-    x_mean_s = np.mean(standardize_reward_features(pts, med, sc).astype(np.float64), axis=0)
-    w_s = standardize_reward_features(np.stack([o.winner_features.as_array() for o in recent], axis=0), med, sc).astype(np.float64)
-    l_s = standardize_reward_features(np.stack([o.loser_features.as_array() for o in recent], axis=0), med, sc).astype(np.float64)
-    conf = np.asarray([o.confidence for o in recent], dtype=np.float64)
+    w_e = np.asarray(w_emb, dtype=np.float64)
+    l_e = np.asarray(l_emb, dtype=np.float64)
     conf_w = conf / max(float(np.sum(conf)), 1e-6)
-
-    w_emb = reward_artifact._encode_np(w_s, w_s - x_mean_s[None, :])
-    l_emb = reward_artifact._encode_np(l_s, l_s - x_mean_s[None, :])
-
-    mean_win_emb = np.sum(w_emb * conf_w[:, None], axis=0)
-    hist_conf = float(len(recent)) / float(len(recent) + 2.0)
+    mean_win_emb = np.sum(w_e * conf_w[:, None], axis=0)
+    hist_conf = float(n_pairs) / float(n_pairs + 2.0)
     meta = np.asarray([dose_norm, yield_norm, roast_norm, hist_conf, *style_meta], dtype=np.float32)
 
     if mode in (HISTORY_ENCODING_LEGACY, HISTORY_ENCODING_DEEPSETS_H3_ONLY):
-        taste_dir_emb = np.sum((w_emb - l_emb) * conf_w[:, None], axis=0)
+        taste_dir_emb = np.sum((w_e - l_e) * conf_w[:, None], axis=0)
         vec = np.concatenate(
             [
                 meta,
@@ -993,15 +1111,16 @@ def build_bean_taste_context(
             axis=0,
         )
     else:
-        # Non-cancelling split rectified margins: emb_pos - emb_neg == taste_dir, while emb_pos + emb_neg == mean(|diff|).
-        diff_emb = w_emb - l_emb
+        if w_phys is None or l_phys is None:
+            raise ValueError(f"w_phys and l_phys are required for history_encoding_mode={mode!r}")
+        diff_emb = w_e - l_e
         emb_pos = np.sum(np.maximum(0.0, diff_emb) * conf_w[:, None], axis=0)
         emb_neg = np.sum(np.maximum(0.0, -diff_emb) * conf_w[:, None], axis=0)
-        w_phys = np.stack([extract_shot_physical_summary_8d(o.winner_features) for o in recent], axis=0).astype(np.float64)
-        l_phys = np.stack([extract_shot_physical_summary_8d(o.loser_features) for o in recent], axis=0).astype(np.float64)
-        win_phys_mean = np.sum(w_phys * conf_w[:, None], axis=0)
-        w_key = w_phys[:, _SPLIT_MARGIN_PHYS_IDX]
-        l_key = l_phys[:, _SPLIT_MARGIN_PHYS_IDX]
+        wp = np.asarray(w_phys, dtype=np.float64)
+        lp = np.asarray(l_phys, dtype=np.float64)
+        win_phys_mean = np.sum(wp * conf_w[:, None], axis=0)
+        w_key = wp[:, _SPLIT_MARGIN_PHYS_IDX]
+        l_key = lp[:, _SPLIT_MARGIN_PHYS_IDX]
         phys_repel_low = np.sum(np.maximum(0.0, w_key - l_key) * conf_w[:, None], axis=0)
         phys_repel_high = np.sum(np.maximum(0.0, l_key - w_key) * conf_w[:, None], axis=0)
         parts = [
@@ -1018,11 +1137,156 @@ def build_bean_taste_context(
         vec = np.concatenate(parts, axis=0)
     return BeanTasteContext(
         vector=tuple(float(v) for v in vec),
-        emb_dim=emb_dim,
-        history_pair_count=len(recent),
+        emb_dim=int(emb_dim),
+        history_pair_count=n_pairs,
         has_style_prior=has_style,
         history_encoding_mode=mode,
         history_set_out_dim=0,
+    )
+
+
+def build_bean_taste_context(
+    reward_artifact: PreferenceRewardArtifact,
+    history: BeanPreferenceHistory | None,
+    *,
+    dose_in_g: float,
+    target_yield_hint_g: float,
+    roast_level_code: float = 0.0,
+    style_prior: BrewStylePrior | None = None,
+    history_encoding_mode: str = HISTORY_ENCODING_LEGACY,
+) -> BeanTasteContext:
+    """Encode bean preference history H_bean (+ optional BrewStylePrior) using an H3-v2 artifact."""
+    mode = validate_history_encoding_mode(history_encoding_mode)
+    hist = history if history is not None else BeanPreferenceHistory.empty()
+    recent = hist.comparisons[-reward_artifact.max_history_pairs :]
+    emb_dim = reward_artifact.emb_dim
+
+    tried_phys: np.ndarray | None = None
+    if mode == HISTORY_ENCODING_DEEPSETS_BAG and hist.prior_shot_features:
+        tried_phys = np.stack([extract_shot_physical_summary_8d(f) for f in hist.prior_shot_features], axis=0)
+
+    if not recent:
+        return build_bean_taste_context_from_embeddings(
+            np.zeros((0, emb_dim), dtype=np.float32),
+            np.zeros((0, emb_dim), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            emb_dim=emb_dim,
+            dose_in_g=dose_in_g,
+            target_yield_hint_g=target_yield_hint_g,
+            roast_level_code=roast_level_code,
+            style_prior=style_prior,
+            history_encoding_mode=mode,
+            tried_phys=tried_phys,
+        )
+
+    med = np.asarray(reward_artifact.feature_median, dtype=np.float32)
+    sc = np.asarray(reward_artifact.feature_scale, dtype=np.float32)
+    if hist.prior_shot_features:
+        pts = np.stack([f.as_array() for f in hist.prior_shot_features], axis=0)
+    else:
+        pts = np.stack(
+            [p for obs in recent for p in (obs.winner_features.as_array(), obs.loser_features.as_array())],
+            axis=0,
+        )
+    x_mean_s = np.mean(standardize_reward_features(pts, med, sc).astype(np.float64), axis=0)
+    w_s = standardize_reward_features(np.stack([o.winner_features.as_array() for o in recent], axis=0), med, sc).astype(np.float64)
+    l_s = standardize_reward_features(np.stack([o.loser_features.as_array() for o in recent], axis=0), med, sc).astype(np.float64)
+    w_emb = reward_artifact._encode_np(w_s, w_s - x_mean_s[None, :])
+    l_emb = reward_artifact._encode_np(l_s, l_s - x_mean_s[None, :])
+    confs = np.asarray([o.confidence for o in recent], dtype=np.float64)
+    w_phys = (
+        None
+        if mode in (HISTORY_ENCODING_LEGACY, HISTORY_ENCODING_DEEPSETS_H3_ONLY)
+        else np.stack([extract_shot_physical_summary_8d(o.winner_features) for o in recent], axis=0)
+    )
+    l_phys = (
+        None
+        if mode in (HISTORY_ENCODING_LEGACY, HISTORY_ENCODING_DEEPSETS_H3_ONLY)
+        else np.stack([extract_shot_physical_summary_8d(o.loser_features) for o in recent], axis=0)
+    )
+    return build_bean_taste_context_from_embeddings(
+        w_emb,
+        l_emb,
+        confs,
+        emb_dim=emb_dim,
+        dose_in_g=dose_in_g,
+        target_yield_hint_g=target_yield_hint_g,
+        roast_level_code=roast_level_code,
+        style_prior=style_prior,
+        history_encoding_mode=mode,
+        w_phys=w_phys,
+        l_phys=l_phys,
+        tried_phys=tried_phys,
+    )
+
+
+def build_bean_taste_context_sequence(
+    seq_artifact: SequencePreferenceRewardArtifact,
+    history: SequencePreferenceHistory | None,
+    *,
+    dose_in_g: float,
+    target_yield_hint_g: float,
+    roast_level_code: float = 0.0,
+    style_prior: BrewStylePrior | None = None,
+    history_encoding_mode: str = HISTORY_ENCODING_DEEPSETS,
+) -> BeanTasteContext:
+    """Encode full 2 Hz trajectory preference history `H_bean` directly using `A3` (`SequencePreferenceRewardArtifact`)."""
+    mode = validate_history_encoding_mode(history_encoding_mode)
+    hist = history if history is not None else SequencePreferenceHistory.empty()
+    recent = hist.comparisons[-seq_artifact.max_history_pairs :]
+    emb_dim = seq_artifact.emb_dim
+
+    tried_phys: np.ndarray | None = None
+    if mode == HISTORY_ENCODING_DEEPSETS_BAG and hist.prior_shot_observations:
+        tried_phys = np.stack([extract_shot_physical_summary_8d_from_sequence(o) for o in hist.prior_shot_observations], axis=0)
+
+    if not recent:
+        return build_bean_taste_context_from_embeddings(
+            np.zeros((0, emb_dim), dtype=np.float32),
+            np.zeros((0, emb_dim), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32),
+            emb_dim=emb_dim,
+            dose_in_g=dose_in_g,
+            target_yield_hint_g=target_yield_hint_g,
+            roast_level_code=roast_level_code,
+            style_prior=style_prior,
+            history_encoding_mode=mode,
+            tried_phys=tried_phys,
+        )
+
+    w_base = np.stack([seq_artifact.encode_trajectory(o.winner_obs)[2] for o in recent], axis=0)
+    l_base = np.stack([seq_artifact.encode_trajectory(o.loser_obs)[2] for o in recent], axis=0)
+    if hist.prior_shot_observations:
+        p_base = np.stack([seq_artifact.encode_trajectory(o)[2] for o in hist.prior_shot_observations], axis=0)
+        e_mean = np.mean(p_base, axis=0)
+    else:
+        e_mean = np.mean(np.concatenate([w_base, l_base], axis=0), axis=0)
+    w_emb = seq_artifact.encode_phi_from_base(w_base, e_mean)
+    l_emb = seq_artifact.encode_phi_from_base(l_base, e_mean)
+    confs = np.asarray([o.confidence for o in recent], dtype=np.float64)
+    w_phys = (
+        None
+        if mode in (HISTORY_ENCODING_LEGACY, HISTORY_ENCODING_DEEPSETS_H3_ONLY)
+        else np.stack([extract_shot_physical_summary_8d_from_sequence(o.winner_obs) for o in recent], axis=0)
+    )
+    l_phys = (
+        None
+        if mode in (HISTORY_ENCODING_LEGACY, HISTORY_ENCODING_DEEPSETS_H3_ONLY)
+        else np.stack([extract_shot_physical_summary_8d_from_sequence(o.loser_obs) for o in recent], axis=0)
+    )
+    return build_bean_taste_context_from_embeddings(
+        w_emb,
+        l_emb,
+        confs,
+        emb_dim=emb_dim,
+        dose_in_g=dose_in_g,
+        target_yield_hint_g=target_yield_hint_g,
+        roast_level_code=roast_level_code,
+        style_prior=style_prior,
+        history_encoding_mode=mode,
+        w_phys=w_phys,
+        l_phys=l_phys,
+        tried_phys=tried_phys,
     )
 
 
@@ -1228,6 +1492,7 @@ class NeubayActorArtifact:
     history_encoding_mode: str = HISTORY_ENCODING_LEGACY
     history_set_hidden_dim: int = DEFAULT_HISTORY_SET_HIDDEN_DIM
     history_set_out_dim: int = DEFAULT_HISTORY_SET_OUT_DIM
+    history_encoder_type: str = HISTORY_ENCODER_H3_V2
     format: str = NEUBAY_POLICY_FORMAT
 
     def __post_init__(self) -> None:
@@ -1237,6 +1502,8 @@ class NeubayActorArtifact:
             raise ValueError("dual_limit must be a boolean")
         mode = validate_history_encoding_mode(self.history_encoding_mode)
         object.__setattr__(self, "history_encoding_mode", mode)
+        enc_type = validate_history_encoder_type(self.history_encoder_type)
+        object.__setattr__(self, "history_encoder_type", enc_type)
         has_set = uses_history_set_encoder(mode)
         set_h = int(self.history_set_hidden_dim) if has_set else 0
         set_o = int(self.history_set_out_dim) if has_set else 0
@@ -1441,6 +1708,49 @@ class NeubayActorArtifact:
             history_set_out_dim=self.history_set_out_dim,
         )
 
+    def build_runtime_bean_context_sequence(
+        self,
+        seq_artifact: SequencePreferenceRewardArtifact,
+        history: SequencePreferenceHistory | None,
+        *,
+        dose_in_g: float,
+        target_yield_hint_g: float,
+        roast_level_code: float = 0.0,
+        style_prior: BrewStylePrior | None = None,
+    ) -> BeanTasteContext:
+        """Build the exact pre-shot runtime `BeanTasteContext` using `A3` (`SequencePreferenceRewardArtifact`)."""
+        if self.history_encoder_type != HISTORY_ENCODER_SEQUENCE_A3:
+            raise ValueError(
+                f"actor artifact uses history_encoder_type={self.history_encoder_type!r}, not {HISTORY_ENCODER_SEQUENCE_A3!r}"
+            )
+        sp = style_prior if self.dual_limit else None
+        base_ctx = build_bean_taste_context_sequence(
+            seq_artifact,
+            history,
+            dose_in_g=dose_in_g,
+            target_yield_hint_g=target_yield_hint_g,
+            roast_level_code=roast_level_code,
+            style_prior=sp,
+            history_encoding_mode=self.history_encoding_mode,
+        )
+        if not self.has_history_set_encoder:
+            return base_ctx
+        p_feats, p_lconf, p_mask = extract_history_pair_tensors_sequence(
+            seq_artifact,
+            history,
+            history_encoding_mode=self.history_encoding_mode,
+        )
+        set_emb = self.encode_history_set_numpy(p_feats, p_lconf, p_mask)
+        full_vec = np.concatenate([base_ctx.as_array(), set_emb], axis=0)
+        return BeanTasteContext(
+            vector=tuple(float(v) for v in full_vec),
+            emb_dim=base_ctx.emb_dim,
+            history_pair_count=base_ctx.history_pair_count,
+            has_style_prior=base_ctx.has_style_prior,
+            history_encoding_mode=self.history_encoding_mode,
+            history_set_out_dim=self.history_set_out_dim,
+        )
+
     def initial_hidden(self) -> np.ndarray:
         return np.zeros((self.rnn_hidden_dim,), dtype=np.float32)
 
@@ -1525,6 +1835,8 @@ class NeubayActorArtifact:
         if self.has_history_set_encoder:
             payload["history_set_hidden_dim"] = self.history_set_hidden_dim
             payload["history_set_out_dim"] = self.history_set_out_dim
+        if self.history_encoder_type != HISTORY_ENCODER_H3_V2:
+            payload["history_encoder_type"] = self.history_encoder_type
         return payload
 
     @classmethod
@@ -1544,6 +1856,7 @@ class NeubayActorArtifact:
         if not isinstance(raw_dual, bool):
             raise ValueError("dual_limit must be a boolean")
         hist_mode = validate_history_encoding_mode(str(data.get("history_encoding_mode", HISTORY_ENCODING_LEGACY)))
+        enc_type = validate_history_encoder_type(str(data.get("history_encoder_type", HISTORY_ENCODER_H3_V2)))
         has_set = uses_history_set_encoder(hist_mode)
         hist_set_h = int(data.get("history_set_hidden_dim", DEFAULT_HISTORY_SET_HIDDEN_DIM)) if has_set else 0
         hist_set_o = int(data.get("history_set_out_dim", DEFAULT_HISTORY_SET_OUT_DIM)) if has_set else 0
@@ -1579,5 +1892,6 @@ class NeubayActorArtifact:
             history_encoding_mode=hist_mode,
             history_set_hidden_dim=hist_set_h,
             history_set_out_dim=hist_set_o,
+            history_encoder_type=enc_type,
             format=str(data["format"]),
         )

@@ -17,6 +17,8 @@ from espresso_rl.domain.model_audit import (
     LocalPreferenceOverrideCheck,
     NeubayPolicyAuditReport,
     PreferenceRewardAuditReport,
+    RewardTasteSanityReport,
+    SequencePreferenceRewardAuditReport,
     SequentialBagRow,
     StyleResponseRow,
     WarmCausalAblation,
@@ -25,9 +27,11 @@ from espresso_rl.domain.model_audit import (
     WorldModelRegimeBucket,
     evaluate_neubay_policy_gates,
     evaluate_preference_reward_gates,
+    evaluate_sequence_reward_gates,
     evaluate_world_model_gates,
 )
 from espresso_rl.domain.neubay_policy import (
+    HISTORY_ENCODER_SEQUENCE_A3,
     HISTORY_ENCODING_DEEPSETS,
     HISTORY_ENCODING_LEGACY,
     BeanTasteContext,
@@ -50,6 +54,21 @@ from espresso_rl.domain.preference_reward import (
     RatedPreferenceShot,
     RewardShotFeatures,
     extract_reward_features_22d,
+)
+from espresso_rl.domain.sequence_preference_reward import (
+    SequenceHistoricalPreferenceObservation,
+    SequencePreferenceHistory,
+    SequencePreferenceRewardEnsembleArtifact,
+    SequenceShotObservation,
+    build_sequence_reward_trajectory,
+    build_sequence_reward_trajectory_from_episode,
+    extract_shot_physical_summary_8d_from_sequence,
+)
+from espresso_rl.optimizers.sequence_preference_reward_trainer import (
+    GpuSequenceRewardEnsembleScorer,
+    PrecomputedSequenceHistory,
+    invert_precomputed_sequence_history,
+    sequence_reward_model_from_artifact,
 )
 from espresso_rl.optimizers.hydraulic_world_model_trainer import (
     VectorizedHydraulicGRUEnsemble,
@@ -647,11 +666,19 @@ def _clone_contexts_with_history(
     use_nominal_yield: bool = False,
     style_prior_override: BrewStylePrior | None = None,
     history_encoding_mode: str | None = None,
+    seq_histories: PrecomputedSequenceHistory | Sequence[PrecomputedSequenceHistory | None] | None = None,
+    seq_scorer: GpuSequenceRewardEnsembleScorer | None = None,
+    use_sequence_history_encoder: bool = False,
 ) -> list[PolicyShotContext]:
     out: list[PolicyShotContext] = []
     is_single = isinstance(histories, BeanPreferenceHistory)
+    is_single_seq = isinstance(seq_histories, PrecomputedSequenceHistory)
     for i, c in enumerate(contexts):
         h = histories if is_single else histories[i]
+        if seq_histories is not None:
+            sh = seq_histories if is_single_seq else seq_histories[i]
+        else:
+            sh = c.seq_history_cache if h.comparisons else None
         dose_g = float(c.episode.dose_in_g or 18.0)
         sp = style_prior_override if style_prior_override is not None else c.style_prior
         h_mode = history_encoding_mode if history_encoding_mode is not None else c.bean_context.history_encoding_mode
@@ -663,18 +690,29 @@ def _clone_contexts_with_history(
             y_hint = nominal_yield_for_dose(dose_g)
         else:
             y_hint = c.target_yield_hint_g
-        b_ctx = build_bean_taste_context(
-            reward_artifact,
-            h,
-            dose_in_g=dose_g,
-            target_yield_hint_g=y_hint,
-            roast_level_code=c.roast_level_code,
-            style_prior=sp if (sp is not None or c.bean_context.has_style_prior) else None,
-            history_encoding_mode=h_mode,
-        )
-        hf = hlc = hm = None
-        if uses_history_set_encoder(h_mode):
-            hf, hlc, hm = extract_history_pair_tensors(reward_artifact, h, history_encoding_mode=h_mode)
+        sp_arg = sp if (sp is not None or c.bean_context.has_style_prior) else None
+        if use_sequence_history_encoder and seq_scorer is not None:
+            b_ctx, hf, hlc, hm = seq_scorer.build_actor_history_inputs(
+                sh,
+                dose_in_g=dose_g,
+                target_yield_hint_g=y_hint,
+                roast_level_code=c.roast_level_code,
+                style_prior=sp_arg,
+                history_encoding_mode=h_mode,
+            )
+        else:
+            b_ctx = build_bean_taste_context(
+                reward_artifact,
+                h,
+                dose_in_g=dose_g,
+                target_yield_hint_g=y_hint,
+                roast_level_code=c.roast_level_code,
+                style_prior=sp_arg,
+                history_encoding_mode=h_mode,
+            )
+            hf = hlc = hm = None
+            if uses_history_set_encoder(h_mode):
+                hf, hlc, hm = extract_history_pair_tensors(reward_artifact, h, history_encoding_mode=h_mode)
         out.append(
             PolicyShotContext(
                 episode_id=c.episode_id,
@@ -689,6 +727,9 @@ def _clone_contexts_with_history(
                 hist_pair_feats=hf,
                 hist_pair_log_conf=hlc,
                 hist_pair_mask=hm,
+                seq_history_cache=sh,
+                real_dense_rewards=c.real_dense_rewards,
+                seq_obs=c.seq_obs,
             )
         )
     return out
@@ -698,11 +739,48 @@ def _mutate_bean_context(
     contexts: Sequence[PolicyShotContext],
     mode: str,
     reward_artifact: PreferenceRewardArtifact | None = None,
+    *,
+    seq_scorer: GpuSequenceRewardEnsembleScorer | None = None,
+    use_sequence_history_encoder: bool = False,
 ) -> list[PolicyShotContext]:
     out: list[PolicyShotContext] = []
     for c in contexts:
         h_mode = c.bean_context.history_encoding_mode
-        if h_mode == HISTORY_ENCODING_LEGACY:
+        if use_sequence_history_encoder and seq_scorer is not None:
+            sh_actor = (
+                None
+                if mode == "zero"
+                else (invert_precomputed_sequence_history(c.seq_history_cache) if c.seq_history_cache is not None else None)
+            )
+            dose_g = float(c.episode.dose_in_g or 18.0)
+            b_ctx, hf, hlc, hm = seq_scorer.build_actor_history_inputs(
+                sh_actor,
+                dose_in_g=dose_g,
+                target_yield_hint_g=c.target_yield_hint_g,
+                roast_level_code=c.roast_level_code,
+                style_prior=c.style_prior,
+                history_encoding_mode=h_mode,
+            )
+            out.append(
+                PolicyShotContext(
+                    episode_id=c.episode_id,
+                    user_id=c.user_id,
+                    episode=c.episode,
+                    history=c.history,
+                    roast_level_code=c.roast_level_code,
+                    target_yield_hint_g=c.target_yield_hint_g,
+                    bean_context=b_ctx,
+                    human_h3_reward=c.human_h3_reward,
+                    style_prior=c.style_prior,
+                    hist_pair_feats=hf,
+                    hist_pair_log_conf=hlc,
+                    hist_pair_mask=hm,
+                    seq_history_cache=c.seq_history_cache,
+                    real_dense_rewards=c.real_dense_rewards,
+                    seq_obs=c.seq_obs,
+                )
+            )
+        elif h_mode == HISTORY_ENCODING_LEGACY:
             v = c.bean_context.as_array().copy()
             d = c.bean_context.emb_dim
             m_d = c.bean_context.meta_dim
@@ -727,6 +805,9 @@ def _mutate_bean_context(
                     ),
                     human_h3_reward=c.human_h3_reward,
                     style_prior=c.style_prior,
+                    seq_history_cache=c.seq_history_cache,
+                    real_dense_rewards=c.real_dense_rewards,
+                    seq_obs=c.seq_obs,
                 )
             )
         else:
@@ -750,7 +831,7 @@ def _mutate_bean_context(
                     episode_id=c.episode_id,
                     user_id=c.user_id,
                     episode=c.episode,
-                    history=c.history,  # Preserve true user history for H3 scoring!
+                    history=c.history,  # Preserve true user history for H3/Sequence RbRL scoring!
                     roast_level_code=c.roast_level_code,
                     target_yield_hint_g=c.target_yield_hint_g,
                     bean_context=b_ctx,
@@ -759,6 +840,9 @@ def _mutate_bean_context(
                     hist_pair_feats=hf,
                     hist_pair_log_conf=hlc,
                     hist_pair_mask=hm,
+                    seq_history_cache=c.seq_history_cache,
+                    real_dense_rewards=c.real_dense_rewards,
+                    seq_obs=c.seq_obs,
                 )
             )
     return out
@@ -772,7 +856,10 @@ def audit_neubay_policy(
     eval_contexts: Sequence[PolicyShotContext],
     *,
     rated_shots: Sequence[RatedPreferenceShot] | None = None,
+    episodes: Sequence[HydraulicTrainingEpisode] | None = None,
     coarse_soup_contexts: Sequence[PolicyShotContext] | None = None,
+    sequence_reward_ensemble: SequencePreferenceRewardEnsembleArtifact | None = None,
+    sequence_lcb_beta: float | None = None,
     eval_episodes: int = 256,
     bag_count: int = 48,
     artifact_bytes: int = 0,
@@ -785,12 +872,23 @@ def audit_neubay_policy(
         raise ValueError("eval_contexts must be non-empty")
 
     dev = resolve_torch_device(device)
+    use_seq_enc = actor_artifact.history_encoder_type == HISTORY_ENCODER_SEQUENCE_A3
+    if use_seq_enc and sequence_reward_ensemble is None:
+        raise ValueError("actor_artifact with history_encoder_type='sequence_rbrl_a3' requires sequence_reward_ensemble")
     actor = actor_from_artifact(actor_artifact, device=dev)
+    seq_scorer = (
+        GpuSequenceRewardEnsembleScorer(sequence_reward_ensemble, device=dev)
+        if sequence_reward_ensemble is not None
+        else None
+    )
     sim = NeubayClosedLoopSimulator(
         world_model=world_model,
         reward_artifact=reward_artifact,
         safety_config=actor_artifact.safety_config,
         device=dev,
+        sequence_reward_scorer=seq_scorer,
+        sequence_lcb_beta=sequence_lcb_beta,
+        use_sequence_history_encoder=use_seq_enc,
     )
 
     eval_sub = list(eval_contexts)
@@ -815,8 +913,20 @@ def audit_neubay_policy(
     if warm_ctxs:
         k_warm = np.random.default_rng(seed + 777).integers(0, world_model.ensemble_size, size=len(warm_ctxs)).tolist()
         r_wt = sim.rollout_batch(actor, warm_ctxs, rng=np.random.default_rng(1), deterministic=True, fixed_member_indices=k_warm)
-        r_w0 = sim.rollout_batch(actor, _mutate_bean_context(warm_ctxs, "zero", reward_artifact), rng=np.random.default_rng(1), deterministic=True, fixed_member_indices=k_warm)
-        r_wf = sim.rollout_batch(actor, _mutate_bean_context(warm_ctxs, "flip", reward_artifact), rng=np.random.default_rng(1), deterministic=True, fixed_member_indices=k_warm)
+        r_w0 = sim.rollout_batch(
+            actor,
+            _mutate_bean_context(warm_ctxs, "zero", reward_artifact, seq_scorer=seq_scorer, use_sequence_history_encoder=use_seq_enc),
+            rng=np.random.default_rng(1),
+            deterministic=True,
+            fixed_member_indices=k_warm,
+        )
+        r_wf = sim.rollout_batch(
+            actor,
+            _mutate_bean_context(warm_ctxs, "flip", reward_artifact, seq_scorer=seq_scorer, use_sequence_history_encoder=use_seq_enc),
+            rng=np.random.default_rng(1),
+            deterministic=True,
+            fixed_member_indices=k_warm,
+        )
         h_t = float(np.mean(r_wt.h3_rewards))
         h_0 = float(np.mean(r_w0.h3_rewards))
         h_f = float(np.mean(r_wf.h3_rewards))
@@ -842,51 +952,128 @@ def audit_neubay_policy(
     k_bags = np.random.default_rng(seed + 25).integers(0, world_model.ensemble_size, size=n_bags)
 
     if rated_shots is not None and len(rated_shots) > 0:
-        soup_f = [s.features for s in rated_shots if s.features.values[9] <= 3.5 and s.features.values[0] >= 2.8 and 15.0 <= s.features.values[1] <= 21.0]
-        turbo_f = [s.features for s in rated_shots if 4.0 <= s.features.values[9] <= 6.5 and 2.3 <= s.features.values[0] <= 3.0 and 15.0 <= s.features.values[1] <= 21.0]
-        c9_f = [s.features for s in rated_shots if s.features.values[9] >= 8.5 and 1.7 <= s.features.values[0] <= 2.2 and 24.0 <= s.features.values[2] <= 36.0]
-        rist_f = [s.features for s in rated_shots if s.features.values[0] <= 1.55 and s.features.values[9] >= 6.5 and 15.0 <= s.features.values[1] <= 21.0]
-        long_f = [s.features for s in rated_shots if s.features.values[0] >= 3.2 and 5.0 <= s.features.values[9] <= 7.5 and 15.0 <= s.features.values[1] <= 21.0]
-        short_f = [s.features for s in rated_shots if 1.6 <= s.features.values[0] <= 2.1 and 5.0 <= s.features.values[9] <= 7.5 and 15.0 <= s.features.values[1] <= 21.0]
+        ep_by_id: dict[str, HydraulicTrainingEpisode] = {}
+        if seq_scorer is not None:
+            for c in eval_contexts:
+                ep_by_id[c.episode_id] = c.episode
+            if coarse_soup_contexts is not None:
+                for c in coarse_soup_contexts:
+                    ep_by_id[c.episode_id] = c.episode
+            if episodes is not None:
+                for ep in episodes:
+                    if ep.step_count >= 16:
+                        ep_by_id[ep.episode_id] = ep
 
-        def _mk_hist(w: list[RewardShotFeatures], l: list[RewardShotFeatures], n: int = 6) -> BeanPreferenceHistory:
-            obs = [HistoricalPreferenceObservation(w[i % len(w)], l[i % len(l)], confidence=1.2) for i in range(n)]
-            return BeanPreferenceHistory(comparisons=tuple(obs), prior_shot_features=tuple(w[:n] + l[:n]))
+        def _filter_style(pred) -> list[RatedPreferenceShot]:
+            all_m = [s for s in rated_shots if pred(s)]
+            if seq_scorer is not None and ep_by_id:
+                with_ep = [s for s in all_m if s.shot_id in ep_by_id]
+                if with_ep:
+                    return with_ep
+            return all_m
 
-        style_specs: list[tuple[str, BeanPreferenceHistory, float | None, BrewStylePrior | None]] = [
-            ("Cold Bean (No Prior History)", BeanPreferenceHistory.empty(), None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None),
+        soup_s = _filter_style(lambda s: s.features.values[9] <= 3.5 and s.features.values[0] >= 2.8 and 15.0 <= s.features.values[1] <= 21.0)
+        turbo_s = _filter_style(lambda s: 4.0 <= s.features.values[9] <= 6.5 and 2.3 <= s.features.values[0] <= 3.0 and 15.0 <= s.features.values[1] <= 21.0)
+        c9_s = _filter_style(lambda s: s.features.values[9] >= 8.5 and 1.7 <= s.features.values[0] <= 2.2 and 24.0 <= s.features.values[2] <= 36.0)
+        rist_s = _filter_style(lambda s: s.features.values[0] <= 1.55 and s.features.values[9] >= 6.5 and 15.0 <= s.features.values[1] <= 21.0)
+        long_s = _filter_style(lambda s: s.features.values[0] >= 3.2 and 5.0 <= s.features.values[9] <= 7.5 and 15.0 <= s.features.values[1] <= 21.0)
+        short_s = _filter_style(lambda s: 1.6 <= s.features.values[0] <= 2.1 and 5.0 <= s.features.values[9] <= 7.5 and 15.0 <= s.features.values[1] <= 21.0)
+
+        seq_obs_cache: dict[str, SequenceShotObservation] = {}
+
+        def _get_seq_obs(s: RatedPreferenceShot) -> SequenceShotObservation | None:
+            if seq_scorer is None or s.shot_id not in ep_by_id:
+                return None
+            if s.shot_id not in seq_obs_cache:
+                seq_obs_cache[s.shot_id] = build_sequence_reward_trajectory_from_episode(
+                    ep_by_id[s.shot_id],
+                    roast_level_code=float(s.features.values[-1]),
+                )
+            return seq_obs_cache[s.shot_id]
+
+        def _mk_hist_pair(
+            w: list[RatedPreferenceShot],
+            l: list[RatedPreferenceShot],
+            n: int = 6,
+        ) -> tuple[BeanPreferenceHistory, PrecomputedSequenceHistory | None]:
+            obs = [HistoricalPreferenceObservation(w[i % len(w)].features, l[i % len(l)].features, confidence=1.2) for i in range(n)]
+            h_b = BeanPreferenceHistory(
+                comparisons=tuple(obs),
+                prior_shot_features=tuple([x.features for x in w[:n]] + [x.features for x in l[:n]]),
+            )
+            sh_b: PrecomputedSequenceHistory | None = None
+            if seq_scorer is not None:
+                s_comps: list[SequenceHistoricalPreferenceObservation] = []
+                s_priors: list[SequenceShotObservation] = []
+                for i in range(n):
+                    wo = _get_seq_obs(w[i % len(w)])
+                    lo = _get_seq_obs(l[i % len(l)])
+                    if wo is not None and lo is not None:
+                        s_comps.append(SequenceHistoricalPreferenceObservation(wo, lo, confidence=1.2))
+                        s_priors.extend([wo, lo])
+                if s_comps:
+                    sh_b = seq_scorer.precompute_history(
+                        SequencePreferenceHistory(comparisons=tuple(s_comps), prior_shot_observations=tuple(s_priors))
+                    )
+            return h_b, sh_b
+
+        style_specs: list[tuple[str, BeanPreferenceHistory, PrecomputedSequenceHistory | None, float | None, BrewStylePrior | None]] = [
+            ("Cold Bean (No Prior History)", BeanPreferenceHistory.empty(), None, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None),
         ]
         h_soup_ref: BeanPreferenceHistory | None = None
+        sh_soup_ref: PrecomputedSequenceHistory | None = None
         h_c9_ref: BeanPreferenceHistory | None = None
-        if soup_f and c9_f:
-            h_soup_ref = _mk_hist(soup_f, c9_f)
-            h_c9_ref = _mk_hist(c9_f, soup_f)
-            style_specs.append(("SOUP Style (<= 3.5 bar, >= 2.8x vs. Classic 9-Bar)", h_soup_ref, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
-            style_specs.append(("Classic 9-Bar Espresso (>= 8.5 bar vs. SOUP)", h_c9_ref, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
-            if turbo_f:
+        sh_c9_ref: PrecomputedSequenceHistory | None = None
+        if soup_s and c9_s:
+            h_soup_ref, sh_soup_ref = _mk_hist_pair(soup_s, c9_s)
+            h_c9_ref, sh_c9_ref = _mk_hist_pair(c9_s, soup_s)
+            style_specs.append(("SOUP Style (<= 3.5 bar, >= 2.8x vs. Classic 9-Bar)", h_soup_ref, sh_soup_ref, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
+            style_specs.append(("Classic 9-Bar Espresso (>= 8.5 bar vs. SOUP)", h_c9_ref, sh_c9_ref, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
+            if turbo_s:
                 h_turbo_bracket = BeanPreferenceHistory(
                     comparisons=tuple(
-                        [HistoricalPreferenceObservation(turbo_f[i % len(turbo_f)], c9_f[i % len(c9_f)], confidence=1.2) for i in range(3)]
-                        + [HistoricalPreferenceObservation(turbo_f[(i + 3) % len(turbo_f)], soup_f[i % len(soup_f)], confidence=1.2) for i in range(3)]
+                        [HistoricalPreferenceObservation(turbo_s[i % len(turbo_s)].features, c9_s[i % len(c9_s)].features, confidence=1.2) for i in range(3)]
+                        + [HistoricalPreferenceObservation(turbo_s[(i + 3) % len(turbo_s)].features, soup_s[i % len(soup_s)].features, confidence=1.2) for i in range(3)]
                     ),
-                    prior_shot_features=tuple(turbo_f[:6] + c9_f[:3] + soup_f[:3]),
+                    prior_shot_features=tuple([x.features for x in turbo_s[:6]] + [x.features for x in c9_s[:3]] + [x.features for x in soup_s[:3]]),
                 )
-                style_specs.append(("Bracketed Modern Turbo (Turbo > Classic & Turbo > SOUP, Open Adaptive)", h_turbo_bracket, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
-            style_specs.append(("SOUP Style with 58 g User Yield Goal", h_soup_ref, 58.0, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
+                sh_turbo_bracket: PrecomputedSequenceHistory | None = None
+                if seq_scorer is not None:
+                    tb_c: list[SequenceHistoricalPreferenceObservation] = []
+                    tb_p: list[SequenceShotObservation] = []
+                    for i in range(3):
+                        tw = _get_seq_obs(turbo_s[i % len(turbo_s)])
+                        cl = _get_seq_obs(c9_s[i % len(c9_s)])
+                        if tw is not None and cl is not None:
+                            tb_c.append(SequenceHistoricalPreferenceObservation(tw, cl, confidence=1.2))
+                            tb_p.extend([tw, cl])
+                        tw2 = _get_seq_obs(turbo_s[(i + 3) % len(turbo_s)])
+                        sl = _get_seq_obs(soup_s[i % len(soup_s)])
+                        if tw2 is not None and sl is not None:
+                            tb_c.append(SequenceHistoricalPreferenceObservation(tw2, sl, confidence=1.2))
+                            tb_p.extend([tw2, sl])
+                    if tb_c:
+                        sh_turbo_bracket = seq_scorer.precompute_history(
+                            SequencePreferenceHistory(comparisons=tuple(tb_c), prior_shot_observations=tuple(tb_p))
+                        )
+                style_specs.append(("Bracketed Modern Turbo (Turbo > Classic & Turbo > SOUP, Open Adaptive)", h_turbo_bracket, sh_turbo_bracket, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
+            style_specs.append(("SOUP Style with 58 g User Yield Goal", h_soup_ref, sh_soup_ref, 58.0, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
             if actor_artifact.dual_limit:
-                style_specs.append(("Equipped SOUP Starting Profile (Shot 1 Cold, Flow-Mode P <= 3.5 bar)", BeanPreferenceHistory.empty(), None, BrewStylePrior.soup()))
-                style_specs.append(("Equipped SOUP Starting Profile + SOUP History", h_soup_ref, None, BrewStylePrior.soup()))
-                style_specs.append(("Equipped Modern Turbo Starting Profile (P <= 6.5 bar)", BeanPreferenceHistory.empty(), None, BrewStylePrior.modern_turbo()))
-                style_specs.append(("Equipped Classic 9-Bar Starting Profile", h_c9_ref, None, BrewStylePrior.classic_9bar()))
-        if long_f and short_f:
-            style_specs.append(("Long-Ratio Style (>= 3.2x vs. ~1.9x)", _mk_hist(long_f, short_f), None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
-            style_specs.append(("Short-Ratio Style (~1.9x vs. >= 3.2x)", _mk_hist(short_f, long_f), None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
-        if rist_f and long_f:
-            h_rist = _mk_hist(rist_f, long_f)
-            style_specs.append(("Ristretto Style (<= 1.55x vs. >= 3.2x)", h_rist, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
-            style_specs.append(("Ristretto Style with 28 g User Yield Goal", h_rist, 28.0, BrewStylePrior.ristretto() if actor_artifact.dual_limit else None))
+                style_specs.append(("Equipped SOUP Starting Profile (Shot 1 Cold, Flow-Mode P <= 3.5 bar)", BeanPreferenceHistory.empty(), None, None, BrewStylePrior.soup()))
+                style_specs.append(("Equipped SOUP Starting Profile + SOUP History", h_soup_ref, sh_soup_ref, None, BrewStylePrior.soup()))
+                style_specs.append(("Equipped Modern Turbo Starting Profile (P <= 6.5 bar)", BeanPreferenceHistory.empty(), None, None, BrewStylePrior.modern_turbo()))
+                style_specs.append(("Equipped Classic 9-Bar Starting Profile", h_c9_ref, sh_c9_ref, None, BrewStylePrior.classic_9bar()))
+        if long_s and short_s:
+            h_long, sh_long = _mk_hist_pair(long_s, short_s)
+            h_short, sh_short = _mk_hist_pair(short_s, long_s)
+            style_specs.append(("Long-Ratio Style (>= 3.2x vs. ~1.9x)", h_long, sh_long, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
+            style_specs.append(("Short-Ratio Style (~1.9x vs. >= 3.2x)", h_short, sh_short, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
+        if rist_s and long_s:
+            h_rist, sh_rist = _mk_hist_pair(rist_s, long_s)
+            style_specs.append(("Ristretto Style (<= 1.55x vs. >= 3.2x)", h_rist, sh_rist, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None))
+            style_specs.append(("Ristretto Style with 28 g User Yield Goal", h_rist, sh_rist, 28.0, BrewStylePrior.ristretto() if actor_artifact.dual_limit else None))
 
-        for s_name, h_s, y_ovr, sp_ovr in style_specs:
+        for s_name, h_s, sh_s, y_ovr, sp_ovr in style_specs:
             ctxs_s = _clone_contexts_with_history(
                 bags,
                 h_s,
@@ -895,10 +1082,16 @@ def audit_neubay_policy(
                 use_nominal_yield=(sp_ovr is None),
                 style_prior_override=sp_ovr,
                 history_encoding_mode=actor_artifact.history_encoding_mode,
+                seq_histories=sh_s,
+                seq_scorer=seq_scorer,
+                use_sequence_history_encoder=use_seq_enc,
             )
             rb_s = sim.rollout_batch(actor, ctxs_s, rng=np.random.default_rng(1), deterministic=True, fixed_member_indices=k_bags.tolist())
-            feats_s = _extract_batch_features(rb_s, ctxs_s)
-            score_s = float(np.mean([reward_artifact.score(f, h_s) for f in feats_s])) if h_s.comparisons else float(np.mean(rb_s.h3_rewards))
+            if seq_scorer is not None:
+                score_s = float(np.mean(rb_s.h3_rewards))
+            else:
+                feats_s = _extract_batch_features(rb_s, ctxs_s)
+                score_s = float(np.mean([reward_artifact.score(f, h_s) for f in feats_s])) if h_s.comparisons else float(np.mean(rb_s.h3_rewards))
             style_rows.append(
                 StyleResponseRow(
                     style_name=s_name,
@@ -922,22 +1115,22 @@ def audit_neubay_policy(
             sp_idxs = np.linspace(0, len(soup_pool) - 1, num=n_sp, dtype=np.int64)
             sp_bags = [soup_pool[int(i)] for i in sp_idxs]
             k_sp = np.random.default_rng(seed + 42).integers(0, world_model.ensemble_size, size=n_sp)
-            coarse_specs: list[tuple[str, BeanPreferenceHistory, float | None, BrewStylePrior | None]] = [
-                ("Cold Bean on Real SOUP Pucks (No Prior History)", BeanPreferenceHistory.empty(), None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None),
-                ("SOUP History on Real SOUP Pucks (Nominal Yield Goal)", h_soup_ref, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None),
-                ("SOUP History + 58 g Goal on Real SOUP Pucks", h_soup_ref, 58.0, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None),
-                ("Classic 9-Bar History on Real SOUP Pucks (Nominal Yield Goal)", h_c9_ref, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None),
+            coarse_specs: list[tuple[str, BeanPreferenceHistory, PrecomputedSequenceHistory | None, float | None, BrewStylePrior | None]] = [
+                ("Cold Bean on Real SOUP Pucks (No Prior History)", BeanPreferenceHistory.empty(), None, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None),
+                ("SOUP History on Real SOUP Pucks (Nominal Yield Goal)", h_soup_ref, sh_soup_ref, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None),
+                ("SOUP History + 58 g Goal on Real SOUP Pucks", h_soup_ref, sh_soup_ref, 58.0, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None),
+                ("Classic 9-Bar History on Real SOUP Pucks (Nominal Yield Goal)", h_c9_ref, sh_c9_ref, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None),
             ]
             if actor_artifact.dual_limit:
                 coarse_specs.insert(
                     1,
-                    ("Equipped SOUP Starting Profile on Real SOUP Pucks (Shot 1 Cold)", BeanPreferenceHistory.empty(), None, BrewStylePrior.soup()),
+                    ("Equipped SOUP Starting Profile on Real SOUP Pucks (Shot 1 Cold)", BeanPreferenceHistory.empty(), None, None, BrewStylePrior.soup()),
                 )
                 coarse_specs.insert(
                     2,
-                    ("Equipped SOUP Starting Profile + SOUP History on Real SOUP Pucks", h_soup_ref, None, BrewStylePrior.soup()),
+                    ("Equipped SOUP Starting Profile + SOUP History on Real SOUP Pucks", h_soup_ref, sh_soup_ref, None, BrewStylePrior.soup()),
                 )
-            for sp_name, h_sp, y_sp, sp_ovr in coarse_specs:
+            for sp_name, h_sp, sh_sp, y_sp, sp_ovr in coarse_specs:
                 ctxs_sp = _clone_contexts_with_history(
                     sp_bags,
                     h_sp,
@@ -946,6 +1139,9 @@ def audit_neubay_policy(
                     use_nominal_yield=(y_sp is None and sp_ovr is None),
                     style_prior_override=sp_ovr,
                     history_encoding_mode=actor_artifact.history_encoding_mode,
+                    seq_histories=sh_sp,
+                    seq_scorer=seq_scorer,
+                    use_sequence_history_encoder=use_seq_enc,
                 )
                 rb_sp = sim.rollout_batch(
                     actor,
@@ -956,8 +1152,11 @@ def audit_neubay_policy(
                     max_seed_prefix_steps=16,
                     fixed_member_indices=k_sp.tolist(),
                 )
-                feats_sp = _extract_batch_features(rb_sp, ctxs_sp)
-                score_sp = float(np.mean([reward_artifact.score(f, h_sp) for f in feats_sp])) if h_sp.comparisons else float(np.mean(rb_sp.h3_rewards))
+                if seq_scorer is not None:
+                    score_sp = float(np.mean(rb_sp.h3_rewards))
+                else:
+                    feats_sp = _extract_batch_features(rb_sp, ctxs_sp)
+                    score_sp = float(np.mean([reward_artifact.score(f, h_sp) for f in feats_sp])) if h_sp.comparisons else float(np.mean(rb_sp.h3_rewards))
                 coarse_soup_rows.append(
                     StyleResponseRow(
                         style_name=sp_name,
@@ -974,25 +1173,51 @@ def audit_neubay_policy(
     seq_rows: list[SequentialBagRow] = []
     if any(c.bean_context.history_pair_count > 0 for c in bags):
         true_hists = [c.history for c in bags]
+        true_seq_hists = [c.seq_history_cache for c in bags]
         grind_offsets = [0, 17, 37, 0, 0, 0]
 
         def _run_bag_regime(regime_mode: str) -> tuple[float, float, float, float, float]:
             online_pairs: list[list[HistoricalPreferenceObservation]] = [[] for _ in range(n_bags)]
             online_feats: list[list[RewardShotFeatures]] = [[] for _ in range(n_bags)]
+            online_seq_embs: list[list[np.ndarray]] = [[] for _ in range(n_bags)]
+            online_seq_phys: list[list[np.ndarray]] = [[] for _ in range(n_bags)]
+            online_seq_wp: list[list[int]] = [[] for _ in range(n_bags)]
+            online_seq_lp: list[list[int]] = [[] for _ in range(n_bags)]
+            online_seq_conf: list[list[float]] = [[] for _ in range(n_bags)]
+            inc_seq_idx: list[int | None] = [None] * n_bags
             inc_f: list[RewardShotFeatures | None] = [None] * n_bags
             inc_s = np.full(n_bags, -1e9, dtype=np.float64)
             sc_mat = np.zeros((6, n_bags), dtype=np.float64)
             p_mat = np.zeros((6, n_bags), dtype=np.float64)
             pdists: list[float] = []
             bt_rng = np.random.default_rng(seed + 83)
+            max_h_bag = seq_scorer.max_hist if (use_seq_enc and seq_scorer is not None) else reward_artifact.max_history_pairs
+
+            def _bag_online_sh(bag_i: int) -> PrecomputedSequenceHistory:
+                assert seq_scorer is not None
+                if not online_seq_embs[bag_i]:
+                    return seq_scorer.empty_history
+                emb_tab = np.stack(online_seq_embs[bag_i], axis=1)
+                phys_tab = np.stack(online_seq_phys[bag_i], axis=0)
+                return seq_scorer.build_history_from_emb_table(
+                    emb_tab,
+                    winner_indices=online_seq_wp[bag_i][-max_h_bag:],
+                    loser_indices=online_seq_lp[bag_i][-max_h_bag:],
+                    confidences=online_seq_conf[bag_i][-max_h_bag:],
+                    prior_indices=list(range(len(online_seq_embs[bag_i]))),
+                    phys_table=phys_tab,
+                )
 
             for s_idx in range(6):
                 if regime_mode == "oracle":
                     cur_h = true_hists
+                    cur_sh_list: list[PrecomputedSequenceHistory | None] | None = true_seq_hists if use_seq_enc else None
                 elif regime_mode == "cold":
                     cur_h = [BeanPreferenceHistory.empty() for _ in range(n_bags)]
+                    cur_sh_list = [None for _ in range(n_bags)] if use_seq_enc else None
                 elif regime_mode == "staged" and s_idx < 3:
                     cur_h = [BeanPreferenceHistory.empty() for _ in range(n_bags)]
+                    cur_sh_list = [None for _ in range(n_bags)] if use_seq_enc else None
                 else:
                     cur_h = [
                         BeanPreferenceHistory(
@@ -1001,24 +1226,48 @@ def audit_neubay_policy(
                         )
                         for i in range(n_bags)
                     ]
+                    cur_sh_list = [_bag_online_sh(i) for i in range(n_bags)] if use_seq_enc else None
                 step_ctxs = _clone_contexts_with_history(
                     bags,
                     cur_h,
                     reward_artifact,
                     history_encoding_mode=actor_artifact.history_encoding_mode,
+                    seq_histories=cur_sh_list,
+                    seq_scorer=seq_scorer,
+                    use_sequence_history_encoder=use_seq_enc,
                 )
                 k_step = ((k_bags + grind_offsets[s_idx]) % world_model.ensemble_size) if regime_mode in ("simultaneous", "staged") else k_bags
-                rb_t = sim.rollout_batch(actor, step_ctxs, rng=np.random.default_rng(1), deterministic=True, fixed_member_indices=k_step.tolist())
+                rb_t = sim.rollout_batch(
+                    actor,
+                    step_ctxs,
+                    rng=np.random.default_rng(1),
+                    deterministic=True,
+                    fixed_member_indices=k_step.tolist(),
+                    score_seq_histories=true_seq_hists if seq_scorer is not None else None,
+                    return_features=use_seq_enc,
+                )
                 feats_t = _extract_batch_features(rb_t, step_ctxs)
-                sc_t = np.asarray([reward_artifact.score(f, ht) for f, ht in zip(feats_t, true_hists)], dtype=np.float64)
+                if seq_scorer is not None:
+                    sc_t = rb_t.h3_rewards.astype(np.float64)
+                else:
+                    sc_t = np.asarray([reward_artifact.score(f, ht) for f, ht in zip(feats_t, true_hists)], dtype=np.float64)
                 sc_mat[s_idx] = sc_t
                 p_mat[s_idx] = rb_t.peak_pressures_bar
 
+                step_embs_bag: np.ndarray | None = None
+                if use_seq_enc and seq_scorer is not None and rb_t.extracted_seq_obs is not None:
+                    step_embs_bag = seq_scorer.encode_observations_base_embs(rb_t.extracted_seq_obs)
+
                 for i in range(n_bags):
                     online_feats[i].append(feats_t[i])
+                    cur_pos = len(online_seq_embs[i])
+                    if use_seq_enc and step_embs_bag is not None and rb_t.extracted_seq_obs is not None:
+                        online_seq_embs[i].append(step_embs_bag[:, i, :].copy())
+                        online_seq_phys[i].append(extract_shot_physical_summary_8d_from_sequence(rb_t.extracted_seq_obs[i]))
                     if inc_f[i] is None:
                         inc_f[i] = feats_t[i]
                         inc_s[i] = sc_t[i]
+                        inc_seq_idx[i] = cur_pos
                     else:
                         # sc_t[i] and inc_s[i] are already temperature-calibrated (`score_raw / temperature`),
                         # matching `PreferenceRewardArtifact.compare_probability`: P(new > inc) = sigmoid(delta).
@@ -1028,10 +1277,17 @@ def audit_neubay_policy(
                         wf = feats_t[i] if new_wins else inc_f[i]
                         lf = inc_f[i] if new_wins else feats_t[i]
                         online_pairs[i].append(HistoricalPreferenceObservation(wf, lf, confidence=1.0))
+                        if use_seq_enc and inc_seq_idx[i] is not None:
+                            w_p = cur_pos if new_wins else inc_seq_idx[i]
+                            l_p = inc_seq_idx[i] if new_wins else cur_pos
+                            online_seq_wp[i].append(w_p)
+                            online_seq_lp[i].append(l_p)
+                            online_seq_conf[i].append(1.0)
                         pdists.append(float(np.linalg.norm(wf.as_array() - lf.as_array())))
                         if new_wins:
                             inc_f[i] = feats_t[i]
                             inc_s[i] = sc_t[i]
+                            inc_seq_idx[i] = cur_pos
 
             return (
                 float(sc_mat[0].mean()),
@@ -1112,4 +1368,277 @@ def audit_neubay_policy(
         sequential_bags=tuple(seq_rows),
         cpu_parity=cpu_parity,
         gates=gates,
+    )
+
+
+def _synth_sanity_obs(
+    *,
+    peak_p: float = 8.5,
+    tail_p: float = 6.5,
+    ratio: float = 2.0,
+    dose_g: float = 18.0,
+    time_s: float = 28.0,
+    preinf_s: float = 4.0,
+    channel_spike: float = 0.0,
+) -> SequenceShotObservation:
+    """Deterministic synthetic 4 Hz espresso trajectory for anti-hack reward taste sanity checks."""
+    n = max(24, int(round(time_s * 4)))
+    t = np.arange(n, dtype=np.float32) * 0.25
+    p = np.zeros(n, dtype=np.float32)
+    for i, ts in enumerate(t):
+        if ts < preinf_s:
+            p[i] = 2.2 * min(1.0, (ts + 0.25) / 1.5)
+        elif ts < preinf_s + 2.5:
+            frac = (ts - preinf_s) / 2.5
+            p[i] = 2.2 + (peak_p - 2.2) * frac
+        else:
+            frac = (ts - preinf_s - 2.5) / max(time_s - preinf_s - 2.5, 1.0)
+            p[i] = peak_p + (tail_p - peak_p) * frac
+    q = np.zeros(n, dtype=np.float32)
+    fl = t >= preinf_s
+    q[fl] = np.sqrt(np.maximum(p[fl], 0.25))
+    if channel_spike > 0.0:
+        mid_t = preinf_s + 0.55 * (time_s - preinf_s)
+        spike = np.exp(-0.5 * ((t - mid_t) / 1.0) ** 2) * channel_spike
+        q[fl] = q[fl] * (1.0 + spike[fl])
+    raw_w = float(np.sum(q) * 0.25)
+    if raw_w > 1e-4:
+        q = q * ((dose_g * ratio) / raw_w)
+    w = np.cumsum(q * 0.25).astype(np.float32)
+    return build_sequence_reward_trajectory(
+        pressure_bar=p,
+        beverage_flow_gs=q,
+        weight_g=w,
+        temperature_c=np.full(n, 93.0, dtype=np.float32),
+        valve_open=np.ones(n, dtype=np.bool_),
+        dose_g=dose_g,
+        roast_level_code=0.0,
+        dt_in_s=0.25,
+    )
+
+
+@torch.no_grad()
+def audit_sequence_preference_reward(
+    ensemble: SequencePreferenceRewardEnsembleArtifact,
+    *,
+    oof_metrics: PreferenceRewardEvalMetrics | None = None,
+    episodes: Sequence[HydraulicTrainingEpisode] | None = None,
+    rated_shots: Sequence[RatedPreferenceShot] | None = None,
+    lcb_beta: float | None = None,
+    artifact_bytes: int = 0,
+    load_ms: float = 0.0,
+) -> SequencePreferenceRewardAuditReport:
+    """Run full parity, antisymmetry, telescopic identity, local override, and taste sanity audit on `A3 (K_R)`."""
+    beta = ensemble.default_lcb_beta if lcb_beta is None else float(lcb_beta)
+
+    # 1. Synthetic anti-hack taste sanity checks on the K_R ensemble.
+    obs_classic = _synth_sanity_obs(peak_p=8.5, tail_p=6.5, ratio=2.0, time_s=28.0)
+    obs_lever = _synth_sanity_obs(peak_p=9.0, tail_p=4.5, ratio=2.0, time_s=28.0)
+    obs_flat = _synth_sanity_obs(peak_p=9.0, tail_p=9.0, ratio=2.0, time_s=28.0)
+    obs_stretch = _synth_sanity_obs(peak_p=9.0, tail_p=8.5, ratio=3.8, time_s=42.0)
+    obs_chan = _synth_sanity_obs(peak_p=8.5, tail_p=6.5, ratio=2.1, time_s=28.0, channel_spike=2.5)
+    obs_choked = _synth_sanity_obs(peak_p=9.5, tail_p=9.5, ratio=1.2, time_s=50.0)
+    obs_extreme = _synth_sanity_obs(peak_p=10.5, tail_p=10.5, ratio=4.8, time_s=58.0)
+
+    c_steps, c_mu, c_sd, c_lcb = ensemble.score_steps_lcb(obs_classic, None, lcb_beta=beta)
+    l_steps, l_mu, _l_sd, l_lcb = ensemble.score_steps_lcb(obs_lever, None, lcb_beta=beta)
+    f_steps, f_mu, _f_sd, f_lcb = ensemble.score_steps_lcb(obs_flat, None, lcb_beta=beta)
+    s_steps, s_mu, _s_sd, s_lcb = ensemble.score_steps_lcb(obs_stretch, None, lcb_beta=beta)
+    ch_steps, ch_mu, _ch_sd, ch_lcb = ensemble.score_steps_lcb(obs_chan, None, lcb_beta=beta)
+    ck_steps, _ck_mu, _ck_sd, ck_lcb = ensemble.score_steps_lcb(obs_choked, None, lcb_beta=beta)
+    _ex_mu, ex_sd, _ = ensemble.score_member_stats(obs_extreme, None)
+
+    tele_err = max(
+        abs(float(np.sum(c_steps)) - c_lcb),
+        abs(float(np.sum(l_steps)) - l_lcb),
+        abs(float(np.sum(f_steps)) - f_lcb),
+        abs(float(np.sum(s_steps)) - s_lcb),
+        abs(float(np.sum(ch_steps)) - ch_lcb),
+        abs(float(np.sum(ck_steps)) - ck_lcb),
+    )
+
+    # 2. Pure-NumPy vs PyTorch parity on representative member (cold + warm history).
+    rep = ensemble.representative_member
+    pt_rep = sequence_reward_model_from_artifact(rep, device="cpu")
+    pair_hist = SequencePreferenceHistory(
+        comparisons=(
+            SequenceHistoricalPreferenceObservation(obs_lever, obs_choked, confidence=1.2),
+            SequenceHistoricalPreferenceObservation(obs_classic, obs_chan, confidence=0.9),
+        ),
+        prior_shot_observations=(obs_lever, obs_choked, obs_classic, obs_chan),
+    )
+
+    def _pt_score(obs: SequenceShotObservation, hist: SequencePreferenceHistory | None) -> float:
+        sq = torch.from_numpy(obs.seq[None, ...])
+        mw = torch.from_numpy(obs.mass[None, ...])
+        ln = torch.tensor([obs.step_count], dtype=torch.int64)
+        tm = torch.from_numpy(obs.term[None, ...])
+        rc, rt, eq, _ = pt_rep.encode_trajectories(sq, mw, ln, tm)
+        gq = rc + rt
+        if hist is None or not hist.comparisons:
+            return float((gq / rep.temperature).item())
+        p_obs = hist.prior_shot_observations or tuple(
+            o for c in hist.comparisons for o in (c.winner_obs, c.loser_obs)
+        )
+        p_embs = [
+            pt_rep.encode_trajectories(
+                torch.from_numpy(o.seq[None]), torch.from_numpy(o.mass[None]),
+                torch.tensor([o.step_count], dtype=torch.int64), torch.from_numpy(o.term[None])
+            )[2]
+            for o in p_obs
+        ]
+        e_mean = torch.cat(p_embs, dim=0).mean(dim=0, keepdim=True)
+        hw_e = torch.cat(
+            [
+                pt_rep.encode_trajectories(
+                    torch.from_numpy(c.winner_obs.seq[None]), torch.from_numpy(c.winner_obs.mass[None]),
+                    torch.tensor([c.winner_obs.step_count], dtype=torch.int64), torch.from_numpy(c.winner_obs.term[None])
+                )[2]
+                for c in hist.comparisons
+            ],
+            dim=0,
+        ).unsqueeze(0)
+        hl_e = torch.cat(
+            [
+                pt_rep.encode_trajectories(
+                    torch.from_numpy(c.loser_obs.seq[None]), torch.from_numpy(c.loser_obs.mass[None]),
+                    torch.tensor([c.loser_obs.step_count], dtype=torch.int64), torch.from_numpy(c.loser_obs.term[None])
+                )[2]
+                for c in hist.comparisons
+            ],
+            dim=0,
+        ).unsqueeze(0)
+        hc = torch.tensor([[c.confidence for c in hist.comparisons]], dtype=torch.float32)
+        hm = torch.ones_like(hc)
+        hg = torch.zeros_like(hc)
+        hh = torch.ones(1, dtype=torch.float32)
+        raw_s = pt_rep.score_from_emb(gq, eq, e_mean, hh, hw_e, hl_e, hc, hm, hg, use_hist_grind_w=False)
+        return float((raw_s / rep.temperature).item())
+
+    max_diff = 0.0
+    for q_o in (obs_classic, obs_lever, obs_stretch, obs_chan):
+        for h_o in (None, pair_hist):
+            s_np = rep.score(q_o, h_o)
+            s_pt = _pt_score(q_o, h_o)
+            max_diff = max(max_diff, abs(s_np - s_pt))
+            r_steps_h, tot_h = rep.score_steps(q_o, h_o)
+            tele_err = max(tele_err, abs(float(np.sum(r_steps_h)) - tot_h))
+
+    # 3. Exact pairwise antisymmetry check on ensemble.
+    anti_err = 0.0
+    for oa, ob in ((obs_classic, obs_choked), (obs_lever, obs_flat), (obs_classic, obs_stretch)):
+        for h_o in (None, pair_hist):
+            p_ab = ensemble.compare_probability(oa, ob, h_o)
+            p_ba = ensemble.compare_probability(ob, oa, h_o)
+            anti_err = max(anti_err, abs(p_ab + p_ba - 1.0))
+
+    # 4. Sim-to-real smoothness invariance + held-out local style override checks on real episodes.
+    smooth_bias = 0.0
+    smooth_mae = 0.0
+    override_checks: list[LocalPreferenceOverrideCheck] = []
+    if episodes:
+        ep_by_id = {ep.episode_id: ep for ep in episodes if ep.step_count >= 16}
+        ep_list = list(ep_by_id.values())
+        sample_n = min(120, len(ep_list))
+        if sample_n > 0:
+            idxs = np.linspace(0, len(ep_list) - 1, num=sample_n, dtype=np.int64)
+            deltas = []
+            for ii in idxs:
+                ep = ep_list[int(ii)]
+                o_raw = build_sequence_reward_trajectory_from_episode(ep, ema_alpha=1.0)
+                o_sm = build_sequence_reward_trajectory_from_episode(ep, ema_alpha=0.45)
+                deltas.append(ensemble.score_lcb(o_sm, None, lcb_beta=0.0) - ensemble.score_lcb(o_raw, None, lcb_beta=0.0))
+            smooth_bias = float(np.mean(deltas))
+            smooth_mae = float(np.mean(np.abs(deltas)))
+
+        if rated_shots:
+            soup_obs: list[SequenceShotObservation] = []
+            c9_obs: list[SequenceShotObservation] = []
+            for rs in rated_shots:
+                ep = ep_by_id.get(rs.shot_id)
+                if ep is None:
+                    continue
+                v = rs.features.values
+                if v[9] <= 3.5 and v[0] >= 2.8 and 15.0 <= v[1] <= 21.0 and len(soup_obs) < 26:
+                    soup_obs.append(build_sequence_reward_trajectory_from_episode(ep, roast_level_code=float(v[21])))
+                elif v[9] >= 8.5 and 1.7 <= v[0] <= 2.2 and 24.0 <= v[2] <= 36.0 and len(c9_obs) < 26:
+                    c9_obs.append(build_sequence_reward_trajectory_from_episode(ep, roast_level_code=float(v[21])))
+                if len(soup_obs) >= 26 and len(c9_obs) >= 26:
+                    break
+            if len(soup_obs) >= 8 and len(c9_obs) >= 8:
+                n_h = min(6, len(soup_obs) // 2, len(c9_obs) // 2)
+                for scen_name, win_pool, los_pool in (
+                    ("SOUP Style Preferred Over Classic 9-Bar", soup_obs, c9_obs),
+                    ("Classic 9-Bar Preferred Over SOUP Style", c9_obs, soup_obs),
+                ):
+                    h_w = win_pool[:n_h]
+                    h_l = los_pool[:n_h]
+                    ev_w = win_pool[n_h:]
+                    ev_l = los_pool[n_h:]
+                    hist_s = SequencePreferenceHistory(
+                        comparisons=tuple(SequenceHistoricalPreferenceObservation(w, l, 1.2) for w, l in zip(h_w, h_l)),
+                        prior_shot_observations=tuple(h_w + h_l),
+                    )
+                    in_w = float(np.mean([ensemble.score_lcb(o, hist_s, lcb_beta=0.0) for o in h_w]))
+                    in_l = float(np.mean([ensemble.score_lcb(o, hist_s, lcb_beta=0.0) for o in h_l]))
+                    out_w = float(np.mean([ensemble.score_lcb(o, hist_s, lcb_beta=0.0) for o in ev_w]))
+                    out_l = float(np.mean([ensemble.score_lcb(o, hist_s, lcb_beta=0.0) for o in ev_l]))
+                    override_checks.append(
+                        LocalPreferenceOverrideCheck(
+                            scenario_name=scen_name,
+                            history_pairs=n_h,
+                            in_history_winner_score=in_w,
+                            in_history_loser_score=in_l,
+                            heldout_winner_score=out_w,
+                            heldout_loser_score=out_l,
+                        )
+                    )
+
+    # 5. Pure-NumPy CPU single-shot latency (representative member, matches ESP32/CPU scoring).
+    n_bench = 50
+    t_b0 = time.perf_counter()
+    for _ in range(n_bench):
+        rep.score(obs_classic, pair_hist)
+    ms_per_shot = ((time.perf_counter() - t_b0) * 1000.0) / float(n_bench)
+
+    taste_sanity = RewardTasteSanityReport(
+        lcb_beta=beta,
+        classic_1_20_mean=c_mu,
+        classic_1_20_lcb=c_lcb,
+        lever_1_20_mean=l_mu,
+        lever_1_20_lcb=l_lcb,
+        flat_9bar_1_20_mean=f_mu,
+        flat_9bar_1_20_lcb=f_lcb,
+        stretched_1_38_mean=s_mu,
+        stretched_1_38_lcb=s_lcb,
+        channel_blowout_mean=ch_mu,
+        channel_blowout_lcb=ch_lcb,
+        choked_1_12_lcb=ck_lcb,
+        ood_extreme_1_48_std=ex_sd,
+        classic_1_20_std=c_sd,
+        smoothness_bias=smooth_bias,
+        smoothness_mae=smooth_mae,
+        telescopic_max_error=tele_err,
+    )
+    cpu_parity = CpuParityAudit(
+        artifact_bytes=artifact_bytes,
+        load_ms=load_ms,
+        inference_ms=ms_per_shot,
+        inference_unit="shot",
+        max_abs_diff_vs_pytorch=max_diff,
+        antisymmetry_max_err=anti_err,
+    )
+    gates = evaluate_sequence_reward_gates(
+        oof_metrics=oof_metrics,
+        taste_sanity=taste_sanity,
+        cpu_parity=cpu_parity,
+        local_override_checks=override_checks,
+    )
+    return SequencePreferenceRewardAuditReport(
+        ensemble_size=ensemble.ensemble_size,
+        oof_metrics=oof_metrics,
+        taste_sanity=taste_sanity,
+        cpu_parity=cpu_parity,
+        gates=gates,
+        local_override_checks=tuple(override_checks),
     )

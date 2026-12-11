@@ -27,6 +27,12 @@ from espresso_rl.domain.preference_reward import (
     PreferenceRewardArtifact,
     RatedPreferenceShot,
 )
+from espresso_rl.domain.sequence_preference_reward import (
+    SequencePreferenceRewardEnsembleArtifact,
+    SequenceShotObservation,
+    build_sequence_reward_trajectory_from_episode,
+    extract_shot_physical_summary_8d_from_sequence,
+)
 from espresso_rl.optimizers.hydraulic_world_model_trainer import (
     VectorizedHydraulicGRUEnsemble,
     load_world_model_checkpoint,
@@ -35,6 +41,11 @@ from espresso_rl.optimizers.neubay_actor_critic import (
     NeubayActorCriticTrainer,
     NeubayTrainingConfig,
     PolicyShotContext,
+)
+from espresso_rl.optimizers.sequence_preference_reward_trainer import (
+    GpuSequenceRewardEnsembleScorer,
+    PrecomputedSequenceHistory,
+    distribute_2hz_rewards_to_4hz,
 )
 from espresso_rl.ports.hydraulic_world_model import (
     HydraulicEpisodeSource,
@@ -45,6 +56,7 @@ from espresso_rl.ports.preference_reward import (
     PreferenceRewardSource,
     PreferenceRewardStore,
 )
+from espresso_rl.ports.sequence_preference_reward import SequencePreferenceRewardStore
 
 
 @dataclass(frozen=True)
@@ -76,9 +88,15 @@ def build_policy_shot_contexts(
     dual_limit: bool = False,
     history_encoding_mode: str = HISTORY_ENCODING_LEGACY,
     max_contexts: int | None = None,
+    sequence_reward_ensemble: SequencePreferenceRewardEnsembleArtifact | None = None,
+    sequence_lcb_beta: float | None = None,
+    use_sequence_history_encoder: bool = False,
+    device: str = "auto",
     seed: int = 17,
 ) -> list[PolicyShotContext]:
     """Join canonical 4 Hz hydraulic episodes with strictly-causal bean histories H_bean."""
+    if use_sequence_history_encoder and sequence_reward_ensemble is None:
+        raise ValueError("use_sequence_history_encoder=True requires sequence_reward_ensemble")
     h_mode = validate_history_encoding_mode(history_encoding_mode)
     ep_by_id: dict[str, HydraulicTrainingEpisode] = {}
     for ep in episodes:
@@ -115,6 +133,36 @@ def build_policy_shot_contexts(
     contexts: list[PolicyShotContext] = []
     max_hist = reward_artifact.max_history_pairs
 
+    # Optional Sequence RbRL K_R ensemble pre-encoding for dense per-step LCB rewards.
+    seq_scorer: GpuSequenceRewardEnsembleScorer | None = None
+    seq_obs_by_sid: dict[str, SequenceShotObservation] = {}
+    seq_sid_to_idx: dict[str, int] = {}
+    seq_emb_table: np.ndarray | None = None
+    seq_phys_table: np.ndarray | None = None
+    if sequence_reward_ensemble is not None and matched_ids:
+        seq_scorer = GpuSequenceRewardEnsembleScorer(sequence_reward_ensemble, device=device)
+        needed_sids = set(matched_ids)
+        for sid in matched_ids:
+            rs = shot_by_id[sid]
+            for p in pairs_by_bean.get((rs.user_id, rs.bean_session_key), ()):
+                if p.new_shot_id in ep_by_id and p.anchor_shot_id in ep_by_id:
+                    needed_sids.add(p.new_shot_id)
+                    needed_sids.add(p.anchor_shot_id)
+        all_seq_sids = sorted(needed_sids)
+        obs_list: list[SequenceShotObservation] = []
+        for idx_s, s_id in enumerate(all_seq_sids):
+            seq_sid_to_idx[s_id] = idx_s
+            roast_f = float(shot_by_id[s_id].features.values[-1]) if s_id in shot_by_id else 0.0
+            o = build_sequence_reward_trajectory_from_episode(ep_by_id[s_id], roast_level_code=roast_f)
+            seq_obs_by_sid[s_id] = o
+            obs_list.append(o)
+        seq_emb_table = seq_scorer.encode_observations_base_embs(obs_list)
+        seq_phys_table = np.stack([extract_shot_physical_summary_8d_from_sequence(o) for o in obs_list], axis=0)
+
+    pending_seq_obs: list[SequenceShotObservation] = []
+    pending_seq_hists: list[PrecomputedSequenceHistory | None] = []
+    pending_t_lens: list[int] = []
+
     for sid in matched_ids:
         ep = ep_by_id[sid]
         rs = shot_by_id[sid]
@@ -122,6 +170,9 @@ def build_policy_shot_contexts(
 
         # Strictly causal prior comparisons on this bean session (never referencing current shot `sid`).
         past_obs: list[HistoricalPreferenceObservation] = []
+        past_w_sids: list[str] = []
+        past_l_sids: list[str] = []
+        past_confs: list[float] = []
         prior_shot_ids: list[str] = []
         seen_prior: set[str] = set()
         for p in bean_pairs:
@@ -139,6 +190,9 @@ def build_policy_shot_contexts(
                     confidence=conf,
                 )
             )
+            past_w_sids.append(w_sid)
+            past_l_sids.append(l_sid)
+            past_confs.append(conf)
             for psid in (w_sid, l_sid):
                 if psid not in seen_prior:
                     seen_prior.add(psid)
@@ -147,6 +201,31 @@ def build_policy_shot_contexts(
         recent_obs = tuple(past_obs[-max_hist:])
         prior_feats = tuple(shot_by_id[psid].features for psid in prior_shot_ids)
         history = BeanPreferenceHistory(comparisons=recent_obs, prior_shot_features=prior_feats)
+
+        seq_hist_cache: PrecomputedSequenceHistory | None = None
+        cur_seq_obs: SequenceShotObservation | None = None
+        if seq_scorer is not None and seq_emb_table is not None:
+            cur_seq_obs = seq_obs_by_sid[sid]
+            valid_w_i: list[int] = []
+            valid_l_i: list[int] = []
+            valid_c: list[float] = []
+            for ws_id, ls_id, cf in zip(past_w_sids[-max_hist:], past_l_sids[-max_hist:], past_confs[-max_hist:]):
+                if ws_id in seq_sid_to_idx and ls_id in seq_sid_to_idx:
+                    valid_w_i.append(seq_sid_to_idx[ws_id])
+                    valid_l_i.append(seq_sid_to_idx[ls_id])
+                    valid_c.append(cf)
+            valid_p_i = [seq_sid_to_idx[psid] for psid in prior_shot_ids if psid in seq_sid_to_idx]
+            seq_hist_cache = seq_scorer.build_history_from_emb_table(
+                seq_emb_table,
+                winner_indices=valid_w_i,
+                loser_indices=valid_l_i,
+                confidences=valid_c,
+                prior_indices=valid_p_i,
+                phys_table=seq_phys_table,
+            )
+            pending_seq_obs.append(cur_seq_obs)
+            pending_seq_hists.append(seq_hist_cache)
+            pending_t_lens.append(max(2, ep.step_count - 1))
 
         dose_g = float(ep.dose_in_g) if ep.dose_in_g is not None else float(rs.features.values[1])
         actual_yield = float(ep.terminal_yield_g) if ep.terminal_yield_g is not None else float(np.max(ep.sequence.weight_g))
@@ -166,18 +245,29 @@ def build_policy_shot_contexts(
         # equipped starting profiles are explicitly trained via style_randomization_prob and audited directly.
         style_prior = BrewStylePrior.open_adaptive() if dual_limit else None
 
-        bean_ctx = build_bean_taste_context(
-            reward_artifact,
-            history,
-            dose_in_g=dose_g,
-            target_yield_hint_g=y_hint,
-            roast_level_code=roast_code,
-            style_prior=style_prior,
-            history_encoding_mode=h_mode,
-        )
-        hf = hlc = hm = None
-        if uses_history_set_encoder(h_mode):
-            hf, hlc, hm = extract_history_pair_tensors(reward_artifact, history, history_encoding_mode=h_mode)
+        if use_sequence_history_encoder:
+            assert seq_scorer is not None
+            bean_ctx, hf, hlc, hm = seq_scorer.build_actor_history_inputs(
+                seq_hist_cache,
+                dose_in_g=dose_g,
+                target_yield_hint_g=y_hint,
+                roast_level_code=roast_code,
+                style_prior=style_prior,
+                history_encoding_mode=h_mode,
+            )
+        else:
+            bean_ctx = build_bean_taste_context(
+                reward_artifact,
+                history,
+                dose_in_g=dose_g,
+                target_yield_hint_g=y_hint,
+                roast_level_code=roast_code,
+                style_prior=style_prior,
+                history_encoding_mode=h_mode,
+            )
+            hf = hlc = hm = None
+            if uses_history_set_encoder(h_mode):
+                hf, hlc, hm = extract_history_pair_tensors(reward_artifact, history, history_encoding_mode=h_mode)
         human_r = float(reward_artifact.score(rs.features, history))
         contexts.append(
             PolicyShotContext(
@@ -193,8 +283,46 @@ def build_policy_shot_contexts(
                 hist_pair_feats=hf,
                 hist_pair_log_conf=hlc,
                 hist_pair_mask=hm,
+                seq_history_cache=seq_hist_cache,
+                seq_obs=cur_seq_obs,
             )
         )
+
+    if seq_scorer is not None and contexts:
+        # Score all real human episodes in fast GPU chunks so human_h3_reward & dense real_buffer rewards
+        # match the exact Sequence RbRL K_R LCB reward scale!
+        updated: list[PolicyShotContext] = []
+        chunk_sz = 512
+        for s in range(0, len(contexts), chunk_sz):
+            e = min(len(contexts), s + chunk_sz)
+            c_steps, t_bon, _mu, _sd, lcb = seq_scorer.score_batch_steps_lcb(
+                pending_seq_obs[s:e],
+                pending_seq_hists[s:e],
+                lcb_beta=sequence_lcb_beta,
+            )
+            for j in range(e - s):
+                c_old = contexts[s + j]
+                dense_4hz = distribute_2hz_rewards_to_4hz(c_steps[j], float(t_bon[j]), pending_t_lens[s + j])
+                updated.append(
+                    PolicyShotContext(
+                        episode_id=c_old.episode_id,
+                        user_id=c_old.user_id,
+                        episode=c_old.episode,
+                        history=c_old.history,
+                        roast_level_code=c_old.roast_level_code,
+                        target_yield_hint_g=c_old.target_yield_hint_g,
+                        bean_context=c_old.bean_context,
+                        human_h3_reward=float(lcb[j]),
+                        style_prior=c_old.style_prior,
+                        hist_pair_feats=c_old.hist_pair_feats,
+                        hist_pair_log_conf=c_old.hist_pair_log_conf,
+                        hist_pair_mask=c_old.hist_pair_mask,
+                        seq_history_cache=c_old.seq_history_cache,
+                        real_dense_rewards=dense_4hz,
+                        seq_obs=c_old.seq_obs,
+                    )
+                )
+        contexts = updated
     return contexts
 
 
@@ -232,6 +360,8 @@ class NeubayPolicyTrainingService:
         world_model_store: HydraulicWorldModelStore,
         reward_store: PreferenceRewardStore,
         policy_store: NeubayPolicyStore | None = None,
+        sequence_reward_store: SequencePreferenceRewardStore | None = None,
+        sequence_lcb_beta: float | None = None,
         config: NeubayTrainingConfig | None = None,
         actor_owns_yield: bool = False,
         eval_user_fraction: float = 0.15,
@@ -243,6 +373,8 @@ class NeubayPolicyTrainingService:
         self._world_model_store = world_model_store
         self._reward_store = reward_store
         self._policy_store = policy_store
+        self._sequence_reward_store = sequence_reward_store
+        self._sequence_lcb_beta = sequence_lcb_beta
         self._config = config or NeubayTrainingConfig()
         self._actor_owns_yield = bool(actor_owns_yield)
         self._eval_user_fraction = eval_user_fraction
@@ -261,6 +393,12 @@ class NeubayPolicyTrainingService:
         if reward_art is None:
             raise ValueError("H3 preference reward artifact not found in configured store")
 
+        seq_ensemble: SequencePreferenceRewardEnsembleArtifact | None = None
+        if self._sequence_reward_store is not None:
+            seq_ensemble = self._sequence_reward_store.load_ensemble()
+            if seq_ensemble is None:
+                raise ValueError("Sequence RbRL preference reward ensemble not found in configured store")
+
         episodes = self._hydraulic_source.list_episodes()
         rated_shots = self._preference_source.load_rated_shots()
         pref_pairs = self._preference_source.load_preference_pairs()
@@ -274,6 +412,10 @@ class NeubayPolicyTrainingService:
             dual_limit=self._config.dual_limit,
             history_encoding_mode=self._config.history_encoding_mode,
             max_contexts=self._max_contexts,
+            sequence_reward_ensemble=seq_ensemble,
+            sequence_lcb_beta=self._sequence_lcb_beta,
+            use_sequence_history_encoder=self._config.use_sequence_history_encoder,
+            device=self._config.device,
             seed=self._config.seed,
         )
         if not contexts:
@@ -291,6 +433,8 @@ class NeubayPolicyTrainingService:
             reward_artifact=reward_art,
             train_contexts=train_ctxs,
             eval_contexts=eval_ctxs,
+            sequence_reward_ensemble=seq_ensemble,
+            sequence_lcb_beta=self._sequence_lcb_beta,
             progress_callback=self._progress_callback,
         )
 
