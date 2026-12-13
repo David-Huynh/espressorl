@@ -722,6 +722,10 @@ class SimulatedRolloutBatch:
     member_indices: np.ndarray
     extracted_features: list[RewardShotFeatures] | None = None
     extracted_seq_obs: list[SequenceShotObservation] | None = None
+    executed_actions: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None
+    commanded_pressures_bar: np.ndarray | None = None
+    commanded_flows_ml_s: np.ndarray | None = None
+    commanded_flow_modes: np.ndarray | None = None
 
 
 class NeubayClosedLoopSimulator:
@@ -773,6 +777,10 @@ class NeubayClosedLoopSimulator:
         score_histories: Sequence[BeanPreferenceHistory] | None = None,
         score_seq_histories: Sequence[PrecomputedSequenceHistory | None] | None = None,
         return_features: bool = False,
+        midshot_log_g_delta: float = 0.0,
+        midshot_perturb_tick: int = 40,
+        open_loop_action_override: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
+        return_executed_actions: bool = False,
     ) -> SimulatedRolloutBatch:
         """Roll out `B` episodes in parallel, each pinned to ONE fixed world-model member k ~ {0..K-1}."""
         b = len(contexts)
@@ -973,6 +981,14 @@ class NeubayClosedLoopSimulator:
         rec_pt_t[:, 0] = prev_p_cmd
         rec_qb_t[:, 0] = cur_qb
         rec_w_t[:, 0] = cur_w
+        rec_pc_t = torch.zeros((b, max_steps), device=dev, dtype=torch.float32) if return_executed_actions else None
+        rec_qc_t = torch.zeros((b, max_steps), device=dev, dtype=torch.float32) if return_executed_actions else None
+        rec_mf_t = torch.zeros((b, max_steps), device=dev, dtype=torch.float32) if return_executed_actions else None
+        executed_acts_list: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = (
+            [] if return_executed_actions else None
+        )
+        perturb_delta = float(midshot_log_g_delta)
+        perturb_tick = int(midshot_perturb_tick)
 
         p_min = float(self.safety.min_pressure_bar)
         p_max = float(self.safety.max_pressure_bar)
@@ -1026,66 +1042,80 @@ class NeubayClosedLoopSimulator:
             live_obs = torch.stack(live_cols, dim=-1)
             obs_t = torch.cat([live_obs, bean_ctx_t], dim=-1)
 
-            if use_ou and ou_eps is not None:
-                if t > 0:
-                    ou_eps = ou_rho_t * ou_eps + ou_sigma_t * torch.randn_like(ou_eps)
-                raw_act_t, actor_h = actor.act_step(obs_t, actor_h, deterministic=False, noise=ou_eps)
-            else:
-                raw_act_t, actor_h = actor.act_step(obs_t, actor_h, deterministic=deterministic)
-
-            a_p = torch.clamp(raw_act_t[:, 0], -1.0, 1.0)
-            if is_dual:
-                a_q = torch.clamp(raw_act_t[:, 1], -1.0, 1.0)
-                a_y = torch.clamp(raw_act_t[:, 2], -1.0, 1.0)
-                a_m = torch.clamp(raw_act_t[:, 3], -1.0, 1.0)
-            else:
-                a_q = zeros_b
-                a_y = torch.clamp(raw_act_t[:, 1], -1.0, 1.0)
-                a_m = zeros_b
-
-            proposed_p = p_lo_t + 0.5 * (a_p + 1.0) * (p_hi_t - p_lo_t)
-            prev_clamped = torch.clamp(prev_p_cmd, p_lo_t, p_hi_t)
-            slew_p = torch.clamp(proposed_p, prev_clamped - max_dp, prev_clamped + max_dp)
-            safe_p = torch.clamp(slew_p, p_lo_t, p_hi_t)
-
-            if is_dual:
-                proposed_q = q_lo_t + 0.5 * (a_q + 1.0) * (q_hi_t - q_lo_t)
-                prev_q_clamped = torch.clamp(prev_q_cmd, q_lo_t, q_hi_t)
-                slew_q = torch.clamp(proposed_q, prev_q_clamped - max_dq, prev_q_clamped + max_dq)
-                safe_q = torch.clamp(slew_q, q_lo_t, q_hi_t)
-            else:
-                prev_q_clamped = torch.full_like(safe_p, flow_lim)
-                safe_q = prev_q_clamped
-
-            safe_y = torch.clamp(y_lo_t + 0.5 * (a_y + 1.0) * (y_hi_t - y_lo_t), self.safety.min_yield_stop_g, self.safety.max_yield_stop_g)
-
-            # Verify zero-trust safety invariants on every active tick (accumulated on GPU to avoid per-tick syncs).
-            viol_cond = (
-                (safe_p < p_lo_t - 1e-5)
-                | (safe_p > p_hi_t + 1e-5)
-                | (safe_p < p_min - 1e-5)
-                | (safe_p > p_max + 1e-5)
-                | (torch.abs(safe_p - prev_clamped) > max_dp + 1e-4)
-                | (safe_y < self.safety.min_yield_stop_g - 1e-5)
-                | (safe_y > self.safety.max_yield_stop_g + 1e-5)
-            )
-            if is_dual:
-                viol_cond = (
-                    viol_cond
-                    | (safe_q < q_lo_t - 1e-5)
-                    | (safe_q > q_hi_t + 1e-5)
-                    | (torch.abs(safe_q - prev_q_clamped) > max_dq + 1e-4)
-                )
-            safety_viol_ticks_t = safety_viol_ticks_t + torch.any(active & viol_cond).to(torch.int64)
-
-            if is_dual:
-                # Learned 4th action decides Flow vs Pressure Mode in adaptive profiles (zero arbitrary bar thresholds).
-                is_flow_cmd = (pref_modes_t == STYLE_MODE_FLOW) | ((pref_modes_t == STYLE_MODE_ADAPTIVE) & (a_m > 0.0))
-                mode_f_act = is_flow_cmd.to(torch.float32)
+            if open_loop_action_override is not None:
+                ol_idx = min(t, len(open_loop_action_override) - 1)
+                safe_p, safe_q, safe_y, mode_f_act = open_loop_action_override[ol_idx]
                 mode_p_act = 1.0 - mode_f_act
+                a_y = torch.zeros_like(safe_y)
+                a_m = torch.where(mode_f_act > 0.5, torch.full_like(mode_f_act, 0.8), torch.full_like(mode_f_act, -0.8))
             else:
-                mode_p_act = ones_b
-                mode_f_act = zeros_b
+                if use_ou and ou_eps is not None:
+                    if t > 0:
+                        ou_eps = ou_rho_t * ou_eps + ou_sigma_t * torch.randn_like(ou_eps)
+                    raw_act_t, actor_h = actor.act_step(obs_t, actor_h, deterministic=False, noise=ou_eps)
+                else:
+                    raw_act_t, actor_h = actor.act_step(obs_t, actor_h, deterministic=deterministic)
+
+                a_p = torch.clamp(raw_act_t[:, 0], -1.0, 1.0)
+                if is_dual:
+                    a_q = torch.clamp(raw_act_t[:, 1], -1.0, 1.0)
+                    a_y = torch.clamp(raw_act_t[:, 2], -1.0, 1.0)
+                    a_m = torch.clamp(raw_act_t[:, 3], -1.0, 1.0)
+                else:
+                    a_q = zeros_b
+                    a_y = torch.clamp(raw_act_t[:, 1], -1.0, 1.0)
+                    a_m = zeros_b
+
+                proposed_p = p_lo_t + 0.5 * (a_p + 1.0) * (p_hi_t - p_lo_t)
+                prev_clamped = torch.clamp(prev_p_cmd, p_lo_t, p_hi_t)
+                slew_p = torch.clamp(proposed_p, prev_clamped - max_dp, prev_clamped + max_dp)
+                safe_p = torch.clamp(slew_p, p_lo_t, p_hi_t)
+
+                if is_dual:
+                    proposed_q = q_lo_t + 0.5 * (a_q + 1.0) * (q_hi_t - q_lo_t)
+                    prev_q_clamped = torch.clamp(prev_q_cmd, q_lo_t, q_hi_t)
+                    slew_q = torch.clamp(proposed_q, prev_q_clamped - max_dq, prev_q_clamped + max_dq)
+                    safe_q = torch.clamp(slew_q, q_lo_t, q_hi_t)
+                else:
+                    prev_q_clamped = torch.full_like(safe_p, flow_lim)
+                    safe_q = prev_q_clamped
+
+                safe_y = torch.clamp(y_lo_t + 0.5 * (a_y + 1.0) * (y_hi_t - y_lo_t), self.safety.min_yield_stop_g, self.safety.max_yield_stop_g)
+
+                # Verify zero-trust safety invariants on every active tick (accumulated on GPU to avoid per-tick syncs).
+                viol_cond = (
+                    (safe_p < p_lo_t - 1e-5)
+                    | (safe_p > p_hi_t + 1e-5)
+                    | (safe_p < p_min - 1e-5)
+                    | (safe_p > p_max + 1e-5)
+                    | (torch.abs(safe_p - prev_clamped) > max_dp + 1e-4)
+                    | (safe_y < self.safety.min_yield_stop_g - 1e-5)
+                    | (safe_y > self.safety.max_yield_stop_g + 1e-5)
+                )
+                if is_dual:
+                    viol_cond = (
+                        viol_cond
+                        | (safe_q < q_lo_t - 1e-5)
+                        | (safe_q > q_hi_t + 1e-5)
+                        | (torch.abs(safe_q - prev_q_clamped) > max_dq + 1e-4)
+                    )
+                safety_viol_ticks_t = safety_viol_ticks_t + torch.any(active & viol_cond).to(torch.int64)
+
+                if is_dual:
+                    # Learned 4th action decides Flow vs Pressure Mode in adaptive profiles (zero arbitrary bar thresholds).
+                    is_flow_cmd = (pref_modes_t == STYLE_MODE_FLOW) | ((pref_modes_t == STYLE_MODE_ADAPTIVE) & (a_m > 0.0))
+                    mode_f_act = is_flow_cmd.to(torch.float32)
+                    mode_p_act = 1.0 - mode_f_act
+                else:
+                    mode_p_act = ones_b
+                    mode_f_act = zeros_b
+
+            if executed_acts_list is not None:
+                executed_acts_list.append((safe_p.clone(), safe_q.clone(), safe_y.clone(), mode_f_act.clone()))
+                assert rec_pc_t is not None and rec_qc_t is not None and rec_mf_t is not None
+                rec_pc_t[:, t] = safe_p
+                rec_qc_t[:, t] = safe_q
+                rec_mf_t[:, t] = mode_f_act
 
             # For ticks inside an episode's real early-shot seed prefix, feed real prefix commands/states.
             in_seed = (t < seed_lens_t) & active
@@ -1144,9 +1174,13 @@ class NeubayClosedLoopSimulator:
                 ones_b,
                 dose_norm_t,
             ]
+            step_g_delta = perturb_delta if (perturb_delta != 0.0 and t >= perturb_tick) else 0.0
             if use_causal_puck:
                 assert puck_log_g0_t is not None
-                wm_cols.append(puck_log_g0_t)
+                g0_step_t = puck_log_g0_t + step_g_delta if step_g_delta != 0.0 else puck_log_g0_t
+                wm_cols.append(g0_step_t)
+            else:
+                g0_step_t = None
             wm_in = torch.stack(wm_cols, dim=-1)  # (B, 14 or 15)
 
             proj = torch.bmm(wm_in.unsqueeze(1), in_w).squeeze(1) + in_b
@@ -1170,15 +1204,17 @@ class NeubayClosedLoopSimulator:
             hs_gate = torch.exp(-wp_clamped * 0.05)
             if use_causal_puck:
                 assert puck_w1 is not None and puck_b1 is not None and puck_w2 is not None and puck_b2 is not None
-                assert puck_log_g0_t is not None and base_g_t is not None
-                u_puck = torch.stack((puck_log_g0_t, wp_norm_wm, dose_norm_t, temp_norm_t), dim=-1)
+                assert g0_step_t is not None and base_g_t is not None
+                base_g_step = torch.exp(g0_step_t) if step_g_delta != 0.0 else base_g_t
+                u_puck = torch.stack((g0_step_t, wp_norm_wm, dose_norm_t, temp_norm_t), dim=-1)
                 p_h1 = F.silu(torch.bmm(u_puck.unsqueeze(1), puck_w1).squeeze(1) + puck_b1)
                 p_raw = torch.bmm(p_h1.unsqueeze(1), puck_w2).squeeze(1) + puck_b2
-                g_bev = base_g_t * torch.sigmoid(p_raw[:, 0]) * torch.exp(0.65 * torch.tanh(p_raw[:, 1]))
-                g_pump = base_g_t * torch.sigmoid(p_raw[:, 2]) * torch.exp(0.65 * torch.tanh(p_raw[:, 3]))
+                g_bev = base_g_step * torch.sigmoid(p_raw[:, 0]) * torch.exp(0.65 * torch.tanh(p_raw[:, 1]))
+                g_pump = base_g_step * torch.sigmoid(p_raw[:, 2]) * torch.exp(0.65 * torch.tanh(p_raw[:, 3]))
             else:
-                g_pump = F.softplus(raw_wm[:, 2])
-                g_bev = F.softplus(raw_wm[:, 3])
+                g_scale = math.exp(step_g_delta) if step_g_delta != 0.0 else 1.0
+                g_pump = F.softplus(raw_wm[:, 2]) * g_scale
+                g_bev = F.softplus(raw_wm[:, 3]) * g_scale
             q_fill = F.softplus(raw_wm[:, 7]) * hs_gate
             q_flow_ctrl = torch.clamp(cur_qp + alpha_ctrl * (cmd_q_wm - cur_qp) + raw_wm[:, 8] * 1.5, 0.0, 15.0)
             if wm.dual_limit_physics:
@@ -1390,6 +1426,10 @@ class NeubayClosedLoopSimulator:
             member_indices=k_np,
             extracted_features=extracted_feats,
             extracted_seq_obs=seq_obs_batch if (return_features and use_seq_rm) else None,
+            executed_actions=executed_acts_list,
+            commanded_pressures_bar=rec_pc_t.cpu().numpy() if rec_pc_t is not None else None,
+            commanded_flows_ml_s=rec_qc_t.cpu().numpy() if rec_qc_t is not None else None,
+            commanded_flow_modes=rec_mf_t.cpu().numpy() if rec_mf_t is not None else None,
         )
 
     @torch.no_grad()

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Sequence
 
 from espresso_rl.adapters.file_neubay_policy_store import FileNeubayPolicyStore
+from espresso_rl.adapters.file_sequence_preference_reward_store import FileSequencePreferenceRewardStore
 from espresso_rl.adapters.gaggimate_shot_export import FileHydraulicWorldModelStore
 from espresso_rl.adapters.packed_hydraulic_cache import PackedHydraulicCacheSource
 from espresso_rl.adapters.visualizer_preference_reward_source import (
@@ -33,8 +34,10 @@ from espresso_rl.application.neubay_policy_training import (
 from espresso_rl.domain.model_audit import (
     format_neubay_policy_audit_markdown,
     format_preference_reward_audit_markdown,
+    format_sequence_reward_audit_markdown,
     format_world_model_audit_markdown,
 )
+from espresso_rl.domain.neubay_policy import HISTORY_ENCODER_SEQUENCE_A3
 from espresso_rl.domain.preference_reward import PreferenceRewardEvalMetrics
 from espresso_rl.optimizers.hydraulic_world_model_trainer import (
     VectorizedHydraulicGRUEnsemble,
@@ -43,6 +46,7 @@ from espresso_rl.optimizers.hydraulic_world_model_trainer import (
 from espresso_rl.optimizers.model_auditor import (
     audit_neubay_policy,
     audit_preference_reward,
+    audit_sequence_preference_reward,
     audit_world_model,
 )
 from espresso_rl.optimizers.preference_reward_trainer import PreferenceRewardConfig
@@ -96,20 +100,23 @@ def _load_saved_h3_metrics(reward_path: Path) -> PreferenceRewardEvalMetrics | N
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run production audits and release gates on EspressoRL models.")
     parser.add_argument("--hydraulic-cache", type=Path, default=Path("data/cache/hydraulic_corpus_v1.npz"))
-    parser.add_argument("--rated-cache", type=Path, default=Path("data/cache/rated_preference_corpus_v1.npz"))
+    parser.add_argument("--rated-cache", type=Path, default=Path("data/cache/rated_preference_corpus_v2.npz"))
     parser.add_argument("--world-model", type=Path, default=None, help="Audit this K-member world model JSON.")
     parser.add_argument("--reward-model", type=Path, default=None, help="Audit this H3 preference reward JSON.")
+    parser.add_argument("--sequence-reward", type=Path, default=None, help="Audit this A3 Sequence RbRL reward ensemble JSON (also used as primary or cross-family judge for policy audits).")
     parser.add_argument("--policy", type=Path, default=None, help="Audit this Step 3 NEUBAY Actor JSON.")
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Audit default production world-model, H3 reward-model, and policy paths.",
+        help="Audit default production world-model, H3 reward-model, A3 sequence-reward, and policy paths.",
     )
     parser.add_argument("--run-h3-cv", action="store_true", help="Re-run leak-free 5-fold H3 unseen-user CV during audit.")
     parser.add_argument("--wm-max-episodes", type=int, default=512)
     parser.add_argument("--policy-eval-episodes", type=int, default=256)
     parser.add_argument("--policy-bags", type=int, default=48)
     parser.add_argument("--actor-owns-yield", action="store_true", help="Evaluate policy contexts using dose-anchored nominal yield.")
+    parser.add_argument("--sequence-lcb-beta", type=float, default=None, help="Optional LCB beta override for A3 scoring.")
+    parser.add_argument("--skip-disturbance", action="store_true", help="Skip mid-shot channeling/choke disturbance rejection audit.")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--strict-gates", action="store_true", help="Exit with code 2 if any release gate fails.")
@@ -119,14 +126,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parents[2]
     wm_path = args.world_model
     rew_path = args.reward_model
+    seq_rew_path = args.sequence_reward
     pol_path = args.policy
     if args.all:
-        wm_path = wm_path or (repo_root / "data/models/hydraulic_world_model_k100.json")
-        rew_path = rew_path or (repo_root / "data/models/preference_reward_h3.json")
-        pol_path = pol_path or (repo_root / "data/models/neubay_actor_v5_dual.json")
+        wm_path = wm_path or (repo_root / "data/models/hydraulic_world_model_k100_v2.json")
+        rew_path = rew_path or (repo_root / "data/models/preference_reward_h3_v2.json")
+        seq_rew_path = seq_rew_path or (repo_root / "data/models/sequence_reward_rbrl_k5.json")
+        pol_path = pol_path or (repo_root / "data/models/neubay_actor_v9_single.json")
 
-    if wm_path is None and rew_path is None and pol_path is None:
-        parser.error("specify at least one of --world-model, --reward-model, --policy, or --all")
+    if wm_path is None and rew_path is None and seq_rew_path is None and pol_path is None:
+        parser.error("specify at least one of --world-model, --reward-model, --sequence-reward, --policy, or --all")
 
     verify_sha = not args.no_verify_checksum
     all_passed = True
@@ -190,7 +199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             loaded_rew,
             oof_metrics=saved_m,
             rated_shots=r_shots,
-            preference_pairs=r_pairs if args.run_h3_cv else None,
+            preference_pairs=r_pairs,
             run_cv=args.run_h3_cv,
             cv_config=PreferenceRewardConfig(device=args.device, seed=args.seed),
             artifact_bytes=rew_path.stat().st_size,
@@ -202,10 +211,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         print()
         all_passed = all_passed and rew_report.all_gates_passed
 
+    loaded_seq_rew = None
+    if seq_rew_path is not None:
+        t0 = time.perf_counter()
+        loaded_seq_rew = FileSequencePreferenceRewardStore(seq_rew_path).load_ensemble()
+        load_ms = (time.perf_counter() - t0) * 1000.0
+        if loaded_seq_rew is None:
+            raise FileNotFoundError(f"sequence reward artifact not found: {seq_rew_path}")
+        saved_sm = _load_saved_h3_metrics(seq_rew_path)
+        eps_s = _get_episodes() if args.hydraulic_cache.is_file() else None
+        r_shots_s, r_pairs_s = _get_rated() if args.rated_cache.is_file() else (None, None)
+        seq_report = audit_sequence_preference_reward(
+            loaded_seq_rew,
+            oof_metrics=saved_sm,
+            episodes=eps_s,
+            rated_shots=r_shots_s,
+            preference_pairs=r_pairs_s,
+            lcb_beta=args.sequence_lcb_beta,
+            device=args.device,
+            artifact_bytes=seq_rew_path.stat().st_size,
+            load_ms=load_ms,
+        )
+        md = format_sequence_reward_audit_markdown(seq_report)
+        _write_audit_artifacts(seq_rew_path, seq_report.to_dict(), md)
+        print(md)
+        print()
+        all_passed = all_passed and seq_report.all_gates_passed
+
     if pol_path is not None:
         # Policy audit requires world model and H3 reward model (default to standard production paths if not passed).
-        wm_for_pol_path = wm_path or (repo_root / "data/models/hydraulic_world_model_k100.json")
-        rew_for_pol_path = rew_path or (repo_root / "data/models/preference_reward_h3.json")
+        wm_for_pol_path = wm_path or (repo_root / "data/models/hydraulic_world_model_k100_v2.json")
+        rew_for_pol_path = rew_path or (repo_root / "data/models/preference_reward_h3_v2.json")
         if loaded_wm is None:
             raw_wm = FileHydraulicWorldModelStore(wm_for_pol_path).load_checkpoint()
             if raw_wm is None:
@@ -224,6 +260,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if pol_art is None:
             raise FileNotFoundError(f"policy artifact not found: {pol_path}")
 
+        use_seq_enc = pol_art.history_encoder_type == HISTORY_ENCODER_SEQUENCE_A3
+        if loaded_seq_rew is None and use_seq_enc:
+            default_seq_path = repo_root / "data/models/sequence_reward_rbrl_k5.json"
+            if default_seq_path.is_file():
+                loaded_seq_rew = FileSequencePreferenceRewardStore(default_seq_path).load_ensemble()
+        primary_seq_ens = loaded_seq_rew if use_seq_enc else None
+        cross_seq_ens = loaded_seq_rew if not use_seq_enc else None
+
         eps = _get_episodes()
         r_shots, r_pairs = _get_rated()
         contexts = build_policy_shot_contexts(
@@ -234,6 +278,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             actor_owns_yield=args.actor_owns_yield,
             dual_limit=pol_art.dual_limit,
             history_encoding_mode=pol_art.history_encoding_mode,
+            sequence_reward_ensemble=primary_seq_ens,
+            sequence_lcb_beta=args.sequence_lcb_beta,
+            use_sequence_history_encoder=use_seq_enc,
+            device=args.device,
             seed=args.seed,
         )
         _tr_c, eval_ctxs = split_contexts_by_user(contexts, eval_user_fraction=0.15, seed=args.seed)
@@ -243,6 +291,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             loaded_rew,
             eval_ctxs,
             rated_shots=r_shots,
+            preference_pairs=r_pairs,
+            episodes=eps,
+            sequence_reward_ensemble=primary_seq_ens,
+            cross_family_sequence_reward=cross_seq_ens,
+            sequence_lcb_beta=args.sequence_lcb_beta,
+            run_disturbance_audit=not args.skip_disturbance,
             eval_episodes=args.policy_eval_episodes,
             bag_count=args.policy_bags,
             artifact_bytes=pol_path.stat().st_size,

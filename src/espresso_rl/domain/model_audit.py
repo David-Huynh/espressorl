@@ -5,7 +5,72 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 from espresso_rl.domain.neubay_policy import NeubayPolicyEvalMetrics
-from espresso_rl.domain.preference_reward import PreferenceRewardEvalMetrics
+from espresso_rl.domain.preference_reward import PreferenceRewardEvalMetrics, RewardShotFeatures
+
+DEFAULT_JUDGE_MIN_COMPETENCE_ACCURACY = 0.60
+DEFAULT_JUDGE_MIN_COMPETENCE_PAIRS = 20
+
+CANONICAL_SHOT_ARCHETYPES: tuple[str, ...] = (
+    "declining_lever",
+    "classic_9bar",
+    "modern_turbo",
+    "soup",
+    "ristretto",
+    "long_allonge",
+    "other",
+)
+
+ARCHETYPE_LABELS: dict[str, str] = {
+    "declining_lever": "Declining Lever (P>=7.5, dec>=2.5b, 1.8-2.5x)",
+    "classic_9bar": "Classic 9-Bar (P>=8.5, 1.7-2.2x, 24-36s)",
+    "modern_turbo": "Modern Turbo (P 4.0-6.5, 2.3-3.2x, 12-22s)",
+    "soup": "True SOUP (P<=3.5, >=2.8x)",
+    "ristretto": "Ristretto (<=1.55x, P>=6.5)",
+    "long_allonge": "Long / Allonge (>=3.2x, P>3.5)",
+    "other": "Other / Transitional Shots",
+}
+
+
+def classify_shot_archetype(
+    *,
+    peak_pressure_bar: float,
+    brew_ratio: float,
+    shot_time_s: float,
+    dose_g: float,
+    pressure_decline_bar: float = 0.0,
+) -> str:
+    """Deterministically assign a canonical mutually-exclusive espresso archetype label."""
+    peak_p = _clean_float(peak_pressure_bar, "peak_pressure_bar")
+    ratio = _clean_float(brew_ratio, "brew_ratio")
+    time_s = _clean_float(shot_time_s, "shot_time_s")
+    dose = _clean_float(dose_g, "dose_g")
+    decline = _clean_float(pressure_decline_bar, "pressure_decline_bar")
+
+    if peak_p <= 3.5 and ratio >= 2.8 and 15.0 <= dose <= 22.0:
+        return "soup"
+    if 4.0 <= peak_p <= 6.5 and 2.3 <= ratio <= 3.2 and 12.0 <= time_s <= 22.0:
+        return "modern_turbo"
+    if ratio <= 1.55 and peak_p >= 6.5 and 15.0 <= dose <= 22.0:
+        return "ristretto"
+    if ratio >= 3.2 and peak_p > 3.5 and 15.0 <= dose <= 22.0:
+        return "long_allonge"
+    if peak_p >= 7.5 and decline >= 2.5 and 1.8 <= ratio <= 2.5 and 22.0 <= time_s <= 42.0:
+        return "declining_lever"
+    if peak_p >= 8.5 and 1.7 <= ratio <= 2.2 and 24.0 <= time_s <= 36.0:
+        return "classic_9bar"
+    return "other"
+
+
+def classify_reward_features_archetype(features: RewardShotFeatures) -> str:
+    """Classify a canonical 22D `RewardShotFeatures` vector into its espresso archetype."""
+    v = features.values
+    return classify_shot_archetype(
+        peak_pressure_bar=float(v[9]),
+        brew_ratio=float(v[0]),
+        shot_time_s=float(v[2]),
+        dose_g=float(v[1]),
+        pressure_decline_bar=float(v[11]),
+    )
 
 
 def _clean_float(val: float, name: str) -> float:
@@ -199,6 +264,49 @@ class LocalPreferenceOverrideCheck:
 
 
 @dataclass(frozen=True)
+class JudgeArchetypeCompetence:
+    """Empirical cold-scoring calibration and within-archetype pairwise competence of a reward judge."""
+
+    archetype: str
+    shot_count: int
+    cold_score_mean: float
+    cold_score_lcb: float
+    within_pair_count: int
+    within_pair_accuracy: float | None
+    is_competent: bool
+    cold_score_std: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.archetype not in ARCHETYPE_LABELS:
+            raise ValueError(f"unsupported archetype: {self.archetype!r}")
+        if int(self.shot_count) < 0 or int(self.within_pair_count) < 0:
+            raise ValueError("shot_count and within_pair_count must be >= 0")
+        _clean_float(self.cold_score_mean, "cold_score_mean")
+        _clean_float(self.cold_score_lcb, "cold_score_lcb")
+        if self.cold_score_std is not None:
+            std_v = _clean_float(self.cold_score_std, "cold_score_std")
+            if std_v < 0.0:
+                raise ValueError("cold_score_std must be >= 0")
+        if self.within_pair_accuracy is not None:
+            acc = _clean_float(self.within_pair_accuracy, "within_pair_accuracy")
+            if not (0.0 <= acc <= 1.0):
+                raise ValueError("within_pair_accuracy must be in [0.0, 1.0]")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "archetype": self.archetype,
+            "label": ARCHETYPE_LABELS[self.archetype],
+            "shot_count": int(self.shot_count),
+            "cold_score_mean": float(self.cold_score_mean),
+            "cold_score_std": None if self.cold_score_std is None else float(self.cold_score_std),
+            "cold_score_lcb": float(self.cold_score_lcb),
+            "within_pair_count": int(self.within_pair_count),
+            "within_pair_accuracy": None if self.within_pair_accuracy is None else float(self.within_pair_accuracy),
+            "is_competent": bool(self.is_competent),
+        }
+
+
+@dataclass(frozen=True)
 class PreferenceRewardAuditReport:
     """Production audit report for the H3 History-Conditioned Preference Reward Model."""
 
@@ -206,6 +314,7 @@ class PreferenceRewardAuditReport:
     cpu_parity: CpuParityAudit
     gates: tuple[AuditGateResult, ...]
     local_override_checks: tuple[LocalPreferenceOverrideCheck, ...] = ()
+    archetype_competence: tuple[JudgeArchetypeCompetence, ...] = ()
 
     @property
     def all_gates_passed(self) -> bool:
@@ -217,6 +326,7 @@ class PreferenceRewardAuditReport:
             "all_gates_passed": self.all_gates_passed,
             "oof_metrics": None if self.oof_metrics is None else self.oof_metrics.to_dict(),
             "local_override_checks": [c.to_dict() for c in self.local_override_checks],
+            "archetype_competence": [a.to_dict() for a in self.archetype_competence],
             "cpu_parity": self.cpu_parity.to_dict(),
             "gates": [g.to_dict() for g in self.gates],
         }
@@ -276,6 +386,7 @@ class SequencePreferenceRewardAuditReport:
     cpu_parity: CpuParityAudit
     gates: tuple[AuditGateResult, ...]
     local_override_checks: tuple[LocalPreferenceOverrideCheck, ...] = ()
+    archetype_competence: tuple[JudgeArchetypeCompetence, ...] = ()
 
     @property
     def all_gates_passed(self) -> bool:
@@ -289,6 +400,7 @@ class SequencePreferenceRewardAuditReport:
             "oof_metrics": None if self.oof_metrics is None else self.oof_metrics.to_dict(),
             "taste_sanity": self.taste_sanity.to_dict(),
             "local_override_checks": [c.to_dict() for c in self.local_override_checks],
+            "archetype_competence": [a.to_dict() for a in self.archetype_competence],
             "cpu_parity": self.cpu_parity.to_dict(),
             "gates": [g.to_dict() for g in self.gates],
         }
@@ -305,9 +417,15 @@ class StyleResponseRow:
     mean_brew_ratio: float
     mean_shot_time_s: float
     mean_h3_style_score: float
+    mean_tail_pressure_bar: float | None = None
+    mean_flow_gs: float | None = None
+    peak_flow_gs: float | None = None
+    flow_mode_pct: float | None = None
+    timeout_pct: float | None = None
+    cross_judge_score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "style_name": self.style_name,
             "mean_peak_pressure_bar": float(self.mean_peak_pressure_bar),
             "mean_pressure_bar": float(self.mean_pressure_bar),
@@ -315,6 +433,186 @@ class StyleResponseRow:
             "mean_brew_ratio": float(self.mean_brew_ratio),
             "mean_shot_time_s": float(self.mean_shot_time_s),
             "mean_h3_style_score": float(self.mean_h3_style_score),
+        }
+        if self.mean_tail_pressure_bar is not None:
+            out["mean_tail_pressure_bar"] = float(self.mean_tail_pressure_bar)
+        if self.mean_flow_gs is not None:
+            out["mean_flow_gs"] = float(self.mean_flow_gs)
+        if self.peak_flow_gs is not None:
+            out["peak_flow_gs"] = float(self.peak_flow_gs)
+        if self.flow_mode_pct is not None:
+            out["flow_mode_pct"] = float(self.flow_mode_pct)
+        if self.timeout_pct is not None:
+            out["timeout_pct"] = float(self.timeout_pct)
+        if self.cross_judge_score is not None:
+            out["cross_judge_score"] = float(self.cross_judge_score)
+        return out
+
+
+@dataclass(frozen=True)
+class CrossFamilyRegimeRow:
+    """Per-archetype actor vs. human comparison under primary RM and an independent cross-family judge."""
+
+    archetype: str
+    eval_episodes: int
+    judge_within_pair_count: int
+    judge_within_pair_accuracy: float | None
+    judge_competent: bool
+    human_primary_score: float
+    actor_primary_score: float
+    primary_win_rate: float
+    human_judge_score: float
+    actor_judge_score: float
+    judge_gain: float
+    judge_win_rate: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "archetype": self.archetype,
+            "label": ARCHETYPE_LABELS.get(self.archetype, self.archetype),
+            "eval_episodes": int(self.eval_episodes),
+            "judge_within_pair_count": int(self.judge_within_pair_count),
+            "judge_within_pair_accuracy": None if self.judge_within_pair_accuracy is None else float(self.judge_within_pair_accuracy),
+            "judge_competent": bool(self.judge_competent),
+            "human_primary_score": float(self.human_primary_score),
+            "actor_primary_score": float(self.actor_primary_score),
+            "primary_win_rate": float(self.primary_win_rate),
+            "human_judge_score": float(self.human_judge_score),
+            "actor_judge_score": float(self.actor_judge_score),
+            "judge_gain": float(self.judge_gain),
+            "judge_win_rate": float(self.judge_win_rate),
+        }
+
+
+@dataclass(frozen=True)
+class CrossFamilyJudgeReport:
+    """Competence-gated independent cross-family judge audit detecting single-family reward hacking."""
+
+    primary_name: str
+    judge_name: str
+    min_competence_accuracy: float
+    min_competence_pairs: int
+    total_episodes: int
+    overall_primary_gain: float
+    overall_primary_win_rate: float
+    overall_judge_gain: float
+    overall_judge_win_rate: float
+    qualified_episodes: int
+    qualified_archetypes: tuple[str, ...]
+    excluded_low_competence_archetypes: tuple[str, ...]
+    qualified_judge_gain: float | None
+    qualified_judge_win_rate: float | None
+    human_flow_mode_pct: float
+    actor_flow_mode_pct: float
+    human_mean_flow_gs: float
+    actor_mean_flow_gs: float
+    human_tail_pressure_bar: float
+    actor_tail_pressure_bar: float
+    human_timeout_pct: float
+    actor_timeout_pct: float
+    regime_rows: tuple[CrossFamilyRegimeRow, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "primary_name": self.primary_name,
+            "judge_name": self.judge_name,
+            "min_competence_accuracy": float(self.min_competence_accuracy),
+            "min_competence_pairs": int(self.min_competence_pairs),
+            "total_episodes": int(self.total_episodes),
+            "overall_primary_gain": float(self.overall_primary_gain),
+            "overall_primary_win_rate": float(self.overall_primary_win_rate),
+            "overall_judge_gain": float(self.overall_judge_gain),
+            "overall_judge_win_rate": float(self.overall_judge_win_rate),
+            "qualified_episodes": int(self.qualified_episodes),
+            "qualified_archetypes": list(self.qualified_archetypes),
+            "excluded_low_competence_archetypes": list(self.excluded_low_competence_archetypes),
+            "qualified_judge_gain": None if self.qualified_judge_gain is None else float(self.qualified_judge_gain),
+            "qualified_judge_win_rate": None if self.qualified_judge_win_rate is None else float(self.qualified_judge_win_rate),
+            "human_flow_mode_pct": float(self.human_flow_mode_pct),
+            "actor_flow_mode_pct": float(self.actor_flow_mode_pct),
+            "human_mean_flow_gs": float(self.human_mean_flow_gs),
+            "actor_mean_flow_gs": float(self.actor_mean_flow_gs),
+            "human_tail_pressure_bar": float(self.human_tail_pressure_bar),
+            "actor_tail_pressure_bar": float(self.actor_tail_pressure_bar),
+            "human_timeout_pct": float(self.human_timeout_pct),
+            "actor_timeout_pct": float(self.actor_timeout_pct),
+            "regime_rows": [r.to_dict() for r in self.regime_rows],
+        }
+
+
+@dataclass(frozen=True)
+class DisturbanceScenarioRow:
+    """Post-perturbation control & reward telemetry for one mid-shot disturbance scenario."""
+
+    scenario_name: str
+    post_p_cmd_bar: float
+    post_q_cmd_ml_s: float
+    post_flow_mode_pct: float
+    post_real_flow_gs: float
+    mean_brew_ratio: float
+    mean_shot_time_s: float
+    primary_score: float
+    cross_judge_score: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scenario_name": self.scenario_name,
+            "post_p_cmd_bar": float(self.post_p_cmd_bar),
+            "post_q_cmd_ml_s": float(self.post_q_cmd_ml_s),
+            "post_flow_mode_pct": float(self.post_flow_mode_pct),
+            "post_real_flow_gs": float(self.post_real_flow_gs),
+            "mean_brew_ratio": float(self.mean_brew_ratio),
+            "mean_shot_time_s": float(self.mean_shot_time_s),
+            "primary_score": float(self.primary_score),
+            "cross_judge_score": None if self.cross_judge_score is None else float(self.cross_judge_score),
+        }
+
+
+@dataclass(frozen=True)
+class DisturbanceRejectionReport:
+    """Closed-loop vs. open-loop mid-shot channeling (+logG) and choke (-logG) disturbance rejection."""
+
+    evaluated_episodes: int
+    perturb_time_s: float
+    channeling_delta_log_g: float
+    choke_delta_log_g: float
+    baseline: DisturbanceScenarioRow
+    channeling_closed_loop: DisturbanceScenarioRow
+    channeling_open_loop: DisturbanceScenarioRow
+    choke_closed_loop: DisturbanceScenarioRow
+    choke_open_loop: DisturbanceScenarioRow
+
+    @property
+    def channeling_dp_cmd_vs_open_bar(self) -> float:
+        return float(self.channeling_closed_loop.post_p_cmd_bar - self.channeling_open_loop.post_p_cmd_bar)
+
+    @property
+    def channeling_primary_recovery(self) -> float:
+        return float(self.channeling_closed_loop.primary_score - self.channeling_open_loop.primary_score)
+
+    @property
+    def choke_dp_cmd_vs_open_bar(self) -> float:
+        return float(self.choke_closed_loop.post_p_cmd_bar - self.choke_open_loop.post_p_cmd_bar)
+
+    @property
+    def choke_primary_recovery(self) -> float:
+        return float(self.choke_closed_loop.primary_score - self.choke_open_loop.primary_score)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "evaluated_episodes": int(self.evaluated_episodes),
+            "perturb_time_s": float(self.perturb_time_s),
+            "channeling_delta_log_g": float(self.channeling_delta_log_g),
+            "choke_delta_log_g": float(self.choke_delta_log_g),
+            "channeling_dp_cmd_vs_open_bar": self.channeling_dp_cmd_vs_open_bar,
+            "channeling_primary_recovery": self.channeling_primary_recovery,
+            "choke_dp_cmd_vs_open_bar": self.choke_dp_cmd_vs_open_bar,
+            "choke_primary_recovery": self.choke_primary_recovery,
+            "baseline": self.baseline.to_dict(),
+            "channeling_closed_loop": self.channeling_closed_loop.to_dict(),
+            "channeling_open_loop": self.channeling_open_loop.to_dict(),
+            "choke_closed_loop": self.choke_closed_loop.to_dict(),
+            "choke_open_loop": self.choke_open_loop.to_dict(),
         }
 
 
@@ -381,6 +679,8 @@ class NeubayPolicyAuditReport:
     cpu_parity: CpuParityAudit
     gates: tuple[AuditGateResult, ...]
     coarse_soup_style_responses: tuple[StyleResponseRow, ...] = ()
+    cross_family_judge: CrossFamilyJudgeReport | None = None
+    disturbance_rejection: DisturbanceRejectionReport | None = None
 
     @property
     def all_gates_passed(self) -> bool:
@@ -399,6 +699,8 @@ class NeubayPolicyAuditReport:
             "style_responses": [r.to_dict() for r in self.style_responses],
             "coarse_soup_style_responses": [r.to_dict() for r in self.coarse_soup_style_responses],
             "sequential_bags": [r.to_dict() for r in self.sequential_bags],
+            "cross_family_judge": None if self.cross_family_judge is None else self.cross_family_judge.to_dict(),
+            "disturbance_rejection": None if self.disturbance_rejection is None else self.disturbance_rejection.to_dict(),
             "cpu_parity": self.cpu_parity.to_dict(),
             "gates": [g.to_dict() for g in self.gates],
         }
@@ -483,11 +785,58 @@ def evaluate_world_model_gates(
     return tuple(gates)
 
 
+def _append_archetype_reward_gates(
+    gates: list[AuditGateResult],
+    archetype_competence: Sequence[JudgeArchetypeCompetence],
+) -> None:
+    if not archetype_competence:
+        return
+    classic_rows = [
+        r for r in archetype_competence
+        if r.archetype in ("classic_9bar", "declining_lever") and r.shot_count >= 20
+    ]
+    lowp_rows = [
+        r for r in archetype_competence
+        if r.archetype in ("soup", "modern_turbo") and r.shot_count >= 20
+    ]
+    if classic_rows and lowp_rows:
+        best_classic = max(classic_rows, key=lambda r: r.cold_score_lcb)
+        worst_lowp = min(lowp_rows, key=lambda r: r.cold_score_lcb)
+        cold_gap = float(best_classic.cold_score_lcb - worst_lowp.cold_score_lcb)
+        gates.append(
+            AuditGateResult(
+                "archetype_cold_balance",
+                math.isfinite(cold_gap) and cold_gap <= 0.35,
+                f"Cold LCB gap ({best_classic.archetype} {best_classic.cold_score_lcb:+.3f} vs. "
+                f"{worst_lowp.archetype} {worst_lowp.cold_score_lcb:+.3f}) = {cold_gap:+.3f} (must be <= 0.350)",
+            )
+        )
+    paired_canonical = [
+        r for r in archetype_competence
+        if r.archetype != "other"
+        and r.within_pair_count >= DEFAULT_JUDGE_MIN_COMPETENCE_PAIRS
+        and r.within_pair_accuracy is not None
+    ]
+    if paired_canonical:
+        worst_pair = min(paired_canonical, key=lambda r: float(r.within_pair_accuracy or 0.0))
+        worst_acc = float(worst_pair.within_pair_accuracy or 0.0)
+        n_comp = sum(1 for r in paired_canonical if r.is_competent)
+        gates.append(
+            AuditGateResult(
+                "archetype_competent_coverage",
+                worst_acc >= 0.55,
+                f"Worst within-archetype pairwise accuracy = {100.0 * worst_acc:.1f}% in {worst_pair.archetype} "
+                f"(n={worst_pair.within_pair_count}; must be >= 55.0%; {n_comp}/{len(paired_canonical)} archetypes >= 60% competent)",
+            )
+        )
+
+
 def evaluate_preference_reward_gates(
     *,
     oof_metrics: PreferenceRewardEvalMetrics | None,
     cpu_parity: CpuParityAudit,
     local_override_checks: Sequence[LocalPreferenceOverrideCheck] = (),
+    archetype_competence: Sequence[JudgeArchetypeCompetence] = (),
 ) -> tuple[AuditGateResult, ...]:
     gates: list[AuditGateResult] = [
         AuditGateResult(
@@ -543,6 +892,7 @@ def evaluate_preference_reward_gates(
                 f"held-out margin = {worst.heldout_margin:+.4f} (both must be > 0)",
             )
         )
+    _append_archetype_reward_gates(gates, archetype_competence)
     return tuple(gates)
 
 
@@ -552,6 +902,7 @@ def evaluate_sequence_reward_gates(
     taste_sanity: RewardTasteSanityReport,
     cpu_parity: CpuParityAudit,
     local_override_checks: Sequence[LocalPreferenceOverrideCheck] = (),
+    archetype_competence: Sequence[JudgeArchetypeCompetence] = (),
 ) -> tuple[AuditGateResult, ...]:
     """Evaluate production release & anti-hack taste sanity gates for Sequence RbRL reward ensembles."""
     gates = list(
@@ -559,6 +910,7 @@ def evaluate_sequence_reward_gates(
             oof_metrics=oof_metrics,
             cpu_parity=cpu_parity,
             local_override_checks=local_override_checks,
+            archetype_competence=archetype_competence,
         )
     )
     ts = taste_sanity
@@ -599,6 +951,9 @@ def evaluate_neubay_policy_gates(
     eval_metrics: NeubayPolicyEvalMetrics,
     warm_ablation: WarmCausalAblation | None,
     cpu_parity: CpuParityAudit,
+    cross_family_judge: CrossFamilyJudgeReport | None = None,
+    disturbance_rejection: DisturbanceRejectionReport | None = None,
+    coarse_soup_style_responses: Sequence[StyleResponseRow] = (),
 ) -> tuple[AuditGateResult, ...]:
     aa = eval_metrics.actor_audit
     gates: list[AuditGateResult] = [
@@ -637,6 +992,58 @@ def evaluate_neubay_policy_gates(
                 f"true vs. no preference history lift = {warm_ablation.lift_true_vs_zero:+.4f}",
             )
         )
+    if (
+        cross_family_judge is not None
+        and cross_family_judge.qualified_episodes >= 10
+        and cross_family_judge.qualified_judge_gain is not None
+        and cross_family_judge.qualified_judge_win_rate is not None
+    ):
+        q_gain = float(cross_family_judge.qualified_judge_gain)
+        q_win = float(cross_family_judge.qualified_judge_win_rate)
+        q_arch = ", ".join(cross_family_judge.qualified_archetypes) or "none"
+        ex_arch = ", ".join(cross_family_judge.excluded_low_competence_archetypes) or "none"
+        gates.append(
+            AuditGateResult(
+                "cross_family_qualified_transfer",
+                q_gain > 0.0 and q_win >= 0.52,
+                f"{cross_family_judge.judge_name} on competent archetypes [{q_arch}] (n={cross_family_judge.qualified_episodes}; "
+                f"excluded low-competence [{ex_arch}]): gain = {q_gain:+.4f} (> 0), win rate = {100.0 * q_win:.1f}% (>= 52.0%)",
+            )
+        )
+    if disturbance_rejection is not None and disturbance_rejection.evaluated_episodes >= 8:
+        chan_dp = disturbance_rejection.channeling_dp_cmd_vs_open_bar
+        chan_rec = disturbance_rejection.channeling_primary_recovery
+        choke_dp = disturbance_rejection.choke_dp_cmd_vs_open_bar
+        dist_ok = (chan_dp <= -0.30) and (chan_rec >= -0.02) and (choke_dp >= 0.30)
+        gates.append(
+            AuditGateResult(
+                "closed_loop_disturbance_rejection",
+                dist_ok,
+                f"Channeling (+{disturbance_rejection.channeling_delta_log_g:.1f} logG): dP_cmd vs. open-loop = {chan_dp:+.2f} bar (<= -0.30), "
+                f"reward recovery = {chan_rec:+.4f} (>= -0.02); Choke ({disturbance_rejection.choke_delta_log_g:+.1f} logG): "
+                f"dP_cmd vs. open-loop = {choke_dp:+.2f} bar (>= +0.30)",
+            )
+        )
+    equipped_soup_rows = [
+        r for r in coarse_soup_style_responses
+        if "Equipped SOUP" in r.style_name
+        and r.flow_mode_pct is not None
+        and r.flow_mode_pct >= 50.0
+        and r.mean_flow_gs is not None
+        and r.timeout_pct is not None
+    ]
+    if equipped_soup_rows:
+        worst_soup = max(equipped_soup_rows, key=lambda r: float(r.timeout_pct or 0.0) - 25.0 * float(r.mean_flow_gs or 0.0))
+        soup_ok = float(worst_soup.timeout_pct or 0.0) <= 35.0 and float(worst_soup.mean_flow_gs or 0.0) >= 1.40
+        gates.append(
+            AuditGateResult(
+                "soup_flow_control_health",
+                soup_ok,
+                f"Worst Equipped SOUP Flow-Mode scenario ({worst_soup.style_name}): "
+                f"mean flow = {float(worst_soup.mean_flow_gs or 0.0):.2f} g/s (>= 1.40), "
+                f"timeout rate = {float(worst_soup.timeout_pct or 0.0):.1f}% (<= 35.0%)",
+            )
+        )
     return tuple(gates)
 
 
@@ -645,6 +1052,91 @@ def _fmt_gates(gates: Sequence[AuditGateResult]) -> list[str]:
     for g in gates:
         verdict = "**PASS**" if g.passed else "**FAIL**"
         lines.append(f"| `{g.name}` | {verdict} | {g.detail} |")
+    return lines
+
+
+def _fmt_archetype_competence(rows: Sequence[JudgeArchetypeCompetence]) -> list[str]:
+    if not rows:
+        return []
+    has_std = any(r.cold_score_std is not None for r in rows)
+    lines = [
+        "",
+        "## Real Visualizer Archetype Calibration & Judge Competence (Cold / No History)",
+        "",
+    ]
+    if has_std:
+        lines.extend(
+            [
+                "| Espresso Archetype | Shots | Cold Mean | Cold Std | Cold LCB | Within-Style Pairs | Pair Accuracy | Judge Status |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "| Espresso Archetype | Shots | Cold Score | Within-Style Pairs | Pair Accuracy | Judge Status |",
+                "| :--- | ---: | ---: | ---: | ---: | :---: |",
+            ]
+        )
+    for r in rows:
+        label = ARCHETYPE_LABELS.get(r.archetype, r.archetype)
+        acc_s = "—" if r.within_pair_accuracy is None else f"{100.0 * r.within_pair_accuracy:.1f}%"
+        if r.within_pair_count < DEFAULT_JUDGE_MIN_COMPETENCE_PAIRS:
+            badge = "LOW_N"
+        elif r.is_competent:
+            badge = "**COMPETENT**"
+        else:
+            badge = "LOW_COMPETENCE"
+        if has_std:
+            sd_s = "—" if r.cold_score_std is None else f"{r.cold_score_std:.3f}"
+            lines.append(
+                f"| {label} | {r.shot_count} | {r.cold_score_mean:+.3f} | {sd_s} | {r.cold_score_lcb:+.3f} | "
+                f"{r.within_pair_count} | {acc_s} | {badge} |"
+            )
+        else:
+            lines.append(
+                f"| {label} | {r.shot_count} | {r.cold_score_mean:+.3f} | {r.within_pair_count} | {acc_s} | {badge} |"
+            )
+    return lines
+
+
+def _fmt_style_table(heading: str, first_col: str, rows: Sequence[StyleResponseRow]) -> list[str]:
+    has_flow = any(r.mean_flow_gs is not None or r.flow_mode_pct is not None for r in rows)
+    has_judge = any(r.cross_judge_score is not None for r in rows)
+    lines = ["", heading, ""]
+    if has_flow:
+        hdr = f"| {first_col} | Peak P | Mean P | Tail P | Mean Q | Flow-Mode | Yield | Ratio | Time | Timeout | Primary Score |"
+        sep = "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+        if has_judge:
+            hdr += " Cross-Judge |"
+            sep += " ---: |"
+        lines.extend([hdr, sep])
+        for r in rows:
+            tp_s = "—" if r.mean_tail_pressure_bar is None else f"{r.mean_tail_pressure_bar:.2f} b"
+            mq_s = "—" if r.mean_flow_gs is None else f"{r.mean_flow_gs:.2f} g/s"
+            fm_s = "—" if r.flow_mode_pct is None else f"{r.flow_mode_pct:.0f}%"
+            to_s = "—" if r.timeout_pct is None else f"{r.timeout_pct:.0f}%"
+            row_s = (
+                f"| {r.style_name} | {r.mean_peak_pressure_bar:.2f} b | {r.mean_pressure_bar:.2f} b | {tp_s} | "
+                f"{mq_s} | {fm_s} | {r.mean_yield_g:.1f} g | {r.mean_brew_ratio:.2f}x | {r.mean_shot_time_s:.1f} s | "
+                f"{to_s} | {r.mean_h3_style_score:+.4f} |"
+            )
+            if has_judge:
+                cj_s = "—" if r.cross_judge_score is None else f"{r.cross_judge_score:+.4f}"
+                row_s += f" {cj_s} |"
+            lines.append(row_s)
+    else:
+        lines.extend(
+            [
+                f"| {first_col} | Peak Pressure (bar) | Mean Pressure (bar) | Beverage Yield (g) | Brew Ratio | Shot Duration (s) | Style Taste Score |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for r in rows:
+            lines.append(
+                f"| {r.style_name} | {r.mean_peak_pressure_bar:.2f} bar | {r.mean_pressure_bar:.2f} bar | "
+                f"{r.mean_yield_g:.1f} g | {r.mean_brew_ratio:.2f}x | {r.mean_shot_time_s:.1f} s | {r.mean_h3_style_score:+.4f} |"
+            )
     return lines
 
 
@@ -790,6 +1282,7 @@ def format_preference_reward_audit_markdown(report: PreferenceRewardAuditReport)
                 f"{c.in_history_winner_score:+.4f} vs. {c.in_history_loser_score:+.4f} ({c.in_history_margin:+.4f}) | "
                 f"{c.heldout_winner_score:+.4f} vs. {c.heldout_loser_score:+.4f} ({c.heldout_margin:+.4f}) | {verdict} |"
             )
+    lines.extend(_fmt_archetype_competence(report.archetype_competence))
     lines.append("")
     lines.extend(_fmt_gates(report.gates))
     return "\n".join(lines)
@@ -841,35 +1334,82 @@ def format_neubay_policy_audit_markdown(report: NeubayPolicyAuditReport) -> str:
             f"| Hardware Safety Violations | {ha.safety_violations} | **{aa.safety_violations}** |",
         ]
     )
+    if report.cross_family_judge is not None:
+        cf = report.cross_family_judge
+        q_arch = ", ".join(cf.qualified_archetypes) if cf.qualified_archetypes else "none"
+        ex_arch = ", ".join(cf.excluded_low_competence_archetypes) if cf.excluded_low_competence_archetypes else "none"
+        q_summary = (
+            f"Gain **`{cf.qualified_judge_gain:+.4f}`**, Win Rate **`{100.0 * cf.qualified_judge_win_rate:.1f}%`** (`n={cf.qualified_episodes}`)"
+            if cf.qualified_judge_gain is not None and cf.qualified_judge_win_rate is not None
+            else f"No archetypes met competence gate (`n={cf.qualified_episodes}`)"
+        )
+        lines.extend(
+            [
+                "",
+                "## Competence-Gated Cross-Family Judge Audit (Anti-Reward-Hacking)",
+                "",
+                f"- Primary Training RM: `{cf.primary_name}` (`Gain {cf.overall_primary_gain:+.4f}`, `Win {100.0 * cf.overall_primary_win_rate:.1f}%`, `n={cf.total_episodes}`)",
+                f"- Independent Cross-Family Judge: `{cf.judge_name}` (competence threshold `>= {100.0 * cf.min_competence_accuracy:.0f}%` on `>= {cf.min_competence_pairs}` real within-style pairs)",
+                f"- **Competence-Gated Verdict** (`[{q_arch}]`; excluded low-competence `[{ex_arch}]`): {q_summary}",
+                f"- Unfiltered Overall Cross-Judge: Gain `{cf.overall_judge_gain:+.4f}`, Win Rate `{100.0 * cf.overall_judge_win_rate:.1f}%`",
+                f"- Control & Flow Health (Human vs. Actor): Flow-Mode `{cf.human_flow_mode_pct:.1f}% -> {cf.actor_flow_mode_pct:.1f}%` | "
+                f"Mean Flow `{cf.human_mean_flow_gs:.2f} -> {cf.actor_mean_flow_gs:.2f} g/s` | "
+                f"Tail Pressure `{cf.human_tail_pressure_bar:.2f} -> {cf.actor_tail_pressure_bar:.2f} bar` | "
+                f"Timeouts `{cf.human_timeout_pct:.1f}% -> {cf.actor_timeout_pct:.1f}%`",
+                "",
+                "| Archetype | Eval Shots | Judge Acc (n) | Gate Status | Primary Win % | Cross-Judge Gain | Cross-Judge Win % |",
+                "| :--- | ---: | ---: | :---: | ---: | ---: | ---: |",
+            ]
+        )
+        for rr in cf.regime_rows:
+            j_acc = "—" if rr.judge_within_pair_accuracy is None else f"{100.0 * rr.judge_within_pair_accuracy:.1f}% ({rr.judge_within_pair_count})"
+            j_stat = "**QUALIFIED**" if rr.judge_competent else "EXCLUDED"
+            lines.append(
+                f"| {ARCHETYPE_LABELS.get(rr.archetype, rr.archetype)} | {rr.eval_episodes} | {j_acc} | {j_stat} | "
+                f"{100.0 * rr.primary_win_rate:.1f}% | {rr.judge_gain:+.4f} | {100.0 * rr.judge_win_rate:.1f}% |"
+            )
     if report.style_responses:
         lines.extend(
-            [
-                "",
+            _fmt_style_table(
                 "## Brew Style Responsiveness Audit (Frozen Unseen Pucks with Synthetic Style Histories)",
-                "",
-                "| Preference History Style | Peak Pressure (bar) | Mean Pressure (bar) | Beverage Yield (g) | Brew Ratio | Shot Duration (s) | Style Taste Score |",
-                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
-            ]
-        )
-        for r in report.style_responses:
-            lines.append(
-                f"| {r.style_name} | {r.mean_peak_pressure_bar:.2f} bar | {r.mean_pressure_bar:.2f} bar | "
-                f"{r.mean_yield_g:.1f} g | {r.mean_brew_ratio:.2f}x | {r.mean_shot_time_s:.1f} s | {r.mean_h3_style_score:+.4f} |"
+                "Preference History Style",
+                report.style_responses,
             )
+        )
     if report.coarse_soup_style_responses:
+        lines.extend(
+            _fmt_style_table(
+                "## Real Coarse-Grind SOUP Puck Responsiveness Audit (Early-Telemetry Seeded Pucks)",
+                "Preference History & Goal on Real SOUP Pucks",
+                report.coarse_soup_style_responses,
+            )
+        )
+    if report.disturbance_rejection is not None:
+        dr = report.disturbance_rejection
         lines.extend(
             [
                 "",
-                "## Real Coarse-Grind SOUP Puck Responsiveness Audit (Early-Telemetry Seeded Pucks)",
+                f"## Mid-Shot Disturbance Rejection Audit (n={dr.evaluated_episodes} Unseen Pucks, Step Perturbation at t={dr.perturb_time_s:.1f} s)",
                 "",
-                "| Preference History & Goal on Real SOUP Pucks | Peak Pressure (bar) | Mean Pressure (bar) | Beverage Yield (g) | Brew Ratio | Shot Duration (s) | Style Taste Score |",
-                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+                f"- Channeling (`+{dr.channeling_delta_log_g:.1f} logG`): Closed-Loop vs. Open-Loop `dP_cmd = {dr.channeling_dp_cmd_vs_open_bar:+.2f} bar`, Primary Recovery `{dr.channeling_primary_recovery:+.4f}`",
+                f"- Choke (`{dr.choke_delta_log_g:+.1f} logG`): Closed-Loop vs. Open-Loop `dP_cmd = {dr.choke_dp_cmd_vs_open_bar:+.2f} bar`, Primary Recovery `{dr.choke_primary_recovery:+.4f}`",
+                "",
+                "| Scenario | Post P_cmd | Post Q_cmd | Post Flow-Mode | Post Real Flow | Ratio | Shot Time | Primary Score | Cross-Judge |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )
-        for r in report.coarse_soup_style_responses:
+        for row in (
+            dr.baseline,
+            dr.channeling_closed_loop,
+            dr.channeling_open_loop,
+            dr.choke_closed_loop,
+            dr.choke_open_loop,
+        ):
+            cj = "—" if row.cross_judge_score is None else f"{row.cross_judge_score:+.4f}"
             lines.append(
-                f"| {r.style_name} | {r.mean_peak_pressure_bar:.2f} bar | {r.mean_pressure_bar:.2f} bar | "
-                f"{r.mean_yield_g:.1f} g | {r.mean_brew_ratio:.2f}x | {r.mean_shot_time_s:.1f} s | {r.mean_h3_style_score:+.4f} |"
+                f"| {row.scenario_name} | {row.post_p_cmd_bar:.2f} b | {row.post_q_cmd_ml_s:.2f} ml/s | "
+                f"{row.post_flow_mode_pct:.1f}% | {row.post_real_flow_gs:.2f} g/s | {row.mean_brew_ratio:.2f}x | "
+                f"{row.mean_shot_time_s:.1f} s | {row.primary_score:+.4f} | {cj} |"
             )
     if report.sequential_bags:
         lines.extend(
@@ -955,6 +1495,7 @@ def format_sequence_reward_audit_markdown(report: SequencePreferenceRewardAuditR
                 f"{c.in_history_winner_score:+.4f} vs. {c.in_history_loser_score:+.4f} ({c.in_history_margin:+.4f}) | "
                 f"{c.heldout_winner_score:+.4f} vs. {c.heldout_loser_score:+.4f} ({c.heldout_margin:+.4f}) | {v} |"
             )
+    lines.extend(_fmt_archetype_competence(report.archetype_competence))
     lines.append("")
     lines.extend(_fmt_gates(report.gates))
     return "\n".join(lines)

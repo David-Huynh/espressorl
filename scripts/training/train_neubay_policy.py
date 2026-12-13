@@ -293,6 +293,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             rew_art,
             eval_c,
             rated_shots=r_shots,
+            preference_pairs=r_pairs,
             episodes=eps_all,
             sequence_reward_ensemble=seq_ens,
             sequence_lcb_beta=args.sequence_lcb_beta,

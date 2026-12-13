@@ -103,12 +103,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         assert reloaded is not None
         all_eps = hyd_src.list_episodes()
         all_shots = pref_src.load_rated_shots()
+        all_pairs = pref_src.load_preference_pairs()
         audit_rep = audit_sequence_preference_reward(
             reloaded,
             oof_metrics=report.metrics,
             episodes=all_eps,
             rated_shots=all_shots,
+            preference_pairs=all_pairs,
             lcb_beta=args.lcb_beta,
+            device=args.device,
             artifact_bytes=args.out.stat().st_size if args.out.is_file() else 0,
             load_ms=ld_ms,
         )

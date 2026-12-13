@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import json
+import math
 import sys
 import tempfile
 import unittest
@@ -10,6 +12,7 @@ import numpy as np
 import torch
 
 from espresso_rl.adapters.file_neubay_policy_store import FileNeubayPolicyStore
+from espresso_rl.adapters.file_sequence_preference_reward_store import FileSequencePreferenceRewardStore
 from espresso_rl.adapters.gaggimate_shot_export import (
     FileHydraulicWorldModelStore,
     parse_gaggimate_export_payload,
@@ -19,20 +22,31 @@ from espresso_rl.adapters.visualizer_preference_reward_source import (
     FilePreferenceRewardStore,
     build_packed_preference_cache,
 )
+from espresso_rl.application.neubay_policy_training import build_policy_shot_contexts
 from espresso_rl.domain.hydraulic_world_model import HydraulicWorldModelEvalMetrics
 from espresso_rl.domain.model_audit import (
     CpuParityAudit,
+    CrossFamilyJudgeReport,
+    CrossFamilyRegimeRow,
+    DisturbanceRejectionReport,
+    DisturbanceScenarioRow,
+    JudgeArchetypeCompetence,
     LocalPreferenceOverrideCheck,
+    StyleResponseRow,
     WarmCausalAblation,
     WorldModelRegimeBucket,
+    classify_shot_archetype,
     evaluate_neubay_policy_gates,
     evaluate_preference_reward_gates,
     evaluate_world_model_gates,
     format_neubay_policy_audit_markdown,
     format_preference_reward_audit_markdown,
+    format_sequence_reward_audit_markdown,
     format_world_model_audit_markdown,
 )
 from espresso_rl.domain.neubay_policy import (
+    HISTORY_ENCODER_SEQUENCE_A3,
+    HISTORY_ENCODING_DEEPSETS,
     AntiHackAuditMetrics,
     DistributionSummary,
     NeubayPolicyEvalMetrics,
@@ -45,6 +59,7 @@ from espresso_rl.domain.preference_reward import (
     RatedPreferenceShot,
     extract_reward_features_22d,
 )
+from espresso_rl.domain.sequence_preference_reward import SequencePreferenceRewardEnsembleArtifact
 from espresso_rl.optimizers.hydraulic_world_model_trainer import (
     HydraulicWorldModelConfig,
     VectorizedHydraulicGRUEnsemble,
@@ -53,11 +68,13 @@ from espresso_rl.optimizers.hydraulic_world_model_trainer import (
 from espresso_rl.optimizers.model_auditor import (
     audit_neubay_policy,
     audit_preference_reward,
+    audit_sequence_preference_reward,
     audit_world_model,
 )
 from espresso_rl.optimizers.neubay_actor_critic import (
     RecurrentTanhGaussianActor,
 )
+from espresso_rl.optimizers.sequence_preference_reward_trainer import PurePerStepRbRLMLP
 from test_hydraulic_world_model_training import _make_gaggimate_v8_export
 from test_neubay_actor_critic import _make_dummy_reward_artifact
 
@@ -354,8 +371,377 @@ class ModelAuditTests(unittest.TestCase):
                 self.assertIn("cf_flow_9bar_gs", wm_audit_json)
                 rew_audit_json = json.loads(rew_path.with_suffix(".audit.json").read_text(encoding="utf-8"))
                 self.assertIn("local_override_checks", rew_audit_json)
+                self.assertIn("archetype_competence", rew_audit_json)
             finally:
                 sys.path.remove(str(scripts_dir))
+
+    def test_archetype_classifier_boundaries_and_invalid_inputs(self) -> None:
+        self.assertEqual(
+            classify_shot_archetype(peak_pressure_bar=2.4, brew_ratio=3.2, shot_time_s=22.0, dose_g=18.0),
+            "soup",
+        )
+        self.assertEqual(
+            classify_shot_archetype(peak_pressure_bar=5.5, brew_ratio=2.7, shot_time_s=16.0, dose_g=18.0),
+            "modern_turbo",
+        )
+        self.assertEqual(
+            classify_shot_archetype(peak_pressure_bar=8.8, brew_ratio=1.35, shot_time_s=28.0, dose_g=18.0),
+            "ristretto",
+        )
+        self.assertEqual(
+            classify_shot_archetype(peak_pressure_bar=6.0, brew_ratio=3.6, shot_time_s=34.0, dose_g=18.0),
+            "long_allonge",
+        )
+        # Declining lever takes priority over flat classic 9-bar when decline >= 2.5 bar.
+        self.assertEqual(
+            classify_shot_archetype(
+                peak_pressure_bar=9.0,
+                brew_ratio=2.0,
+                shot_time_s=30.0,
+                dose_g=18.0,
+                pressure_decline_bar=3.5,
+            ),
+            "declining_lever",
+        )
+        self.assertEqual(
+            classify_shot_archetype(
+                peak_pressure_bar=9.0,
+                brew_ratio=2.0,
+                shot_time_s=30.0,
+                dose_g=18.0,
+                pressure_decline_bar=0.6,
+            ),
+            "classic_9bar",
+        )
+        self.assertEqual(
+            classify_shot_archetype(peak_pressure_bar=7.0, brew_ratio=2.2, shot_time_s=26.0, dose_g=18.0),
+            "other",
+        )
+        with self.assertRaises(ValueError):
+            classify_shot_archetype(peak_pressure_bar=math.nan, brew_ratio=2.0, shot_time_s=28.0, dose_g=18.0)
+        with self.assertRaises(ValueError):
+            JudgeArchetypeCompetence("unknown_style", 10, 0.0, 0.0, 5, 0.5, False)
+        with self.assertRaises(ValueError):
+            JudgeArchetypeCompetence("soup", 10, 0.0, 0.0, 5, 1.2, False)
+        with self.assertRaises(ValueError):
+            JudgeArchetypeCompetence("soup", -1, 0.0, 0.0, 5, 0.5, False)
+
+    def test_competence_gated_cross_family_and_disturbance_and_soup_gates(self) -> None:
+        cp_ok = CpuParityAudit(100_000, 5.0, 0.2, "4Hz tick", 1e-6, 0.0)
+        # 1. Reward model archetype balance + competence coverage gates.
+        comp_biased = (
+            JudgeArchetypeCompetence("declining_lever", 500, -0.19, -0.36, 120, 0.63, True, cold_score_std=0.22),
+            JudgeArchetypeCompetence("soup", 300, -0.72, -0.93, 80, 0.66, True, cold_score_std=0.28),
+            JudgeArchetypeCompetence("ristretto", 400, -0.50, -0.66, 60, 0.47, False, cold_score_std=0.21),
+        )
+        g_rm_fail = evaluate_preference_reward_gates(oof_metrics=None, cpu_parity=cp_ok, archetype_competence=comp_biased)
+        self.assertTrue(any(g.name == "archetype_cold_balance" and not g.passed for g in g_rm_fail))
+        self.assertTrue(any(g.name == "archetype_competent_coverage" and not g.passed for g in g_rm_fail))
+
+        comp_balanced = (
+            JudgeArchetypeCompetence("declining_lever", 500, -0.25, -0.40, 120, 0.72, True, cold_score_std=0.20),
+            JudgeArchetypeCompetence("soup", 300, -0.35, -0.52, 80, 0.68, True, cold_score_std=0.22),
+            JudgeArchetypeCompetence("modern_turbo", 400, -0.30, -0.46, 90, 0.71, True, cold_score_std=0.21),
+        )
+        g_rm_pass = evaluate_preference_reward_gates(oof_metrics=None, cpu_parity=cp_ok, archetype_competence=comp_balanced)
+        self.assertTrue(any(g.name == "archetype_cold_balance" and g.passed for g in g_rm_pass))
+        self.assertTrue(any(g.name == "archetype_competent_coverage" and g.passed for g in g_rm_pass))
+
+        # 2. Policy competence-gated cross-family transfer gate.
+        ds = DistributionSummary(mean=32.0, p05=20.0, p50=32.0, p95=48.0)
+        ds_slew = DistributionSummary(mean=0.2, p05=0.1, p50=0.2, p95=0.3)
+        ds_z = DistributionSummary(mean=2.2, p05=1.2, p50=2.2, p95=3.2)
+        audit_ok = AntiHackAuditMetrics(ds, ds, ds, ds, ds, ds_slew, ds_z, safety_violations=0)
+        m_ok = NeubayPolicyEvalMetrics(64, 8, 4, -0.4, -0.2, 0.2, 0.68, -0.5, 0.05, audit_ok, audit_ok)
+
+        # Passes when qualified archetypes pass even if excluded low-competence archetypes have negative overall gain!
+        cf_pass = CrossFamilyJudgeReport(
+            primary_name="A3",
+            judge_name="H3-v2",
+            min_competence_accuracy=0.60,
+            min_competence_pairs=20,
+            total_episodes=60,
+            overall_primary_gain=0.15,
+            overall_primary_win_rate=0.68,
+            overall_judge_gain=-0.03,
+            overall_judge_win_rate=0.47,
+            qualified_episodes=40,
+            qualified_archetypes=("declining_lever", "classic_9bar"),
+            excluded_low_competence_archetypes=("modern_turbo", "soup"),
+            qualified_judge_gain=0.12,
+            qualified_judge_win_rate=0.65,
+            human_flow_mode_pct=39.0,
+            actor_flow_mode_pct=28.0,
+            human_mean_flow_gs=1.41,
+            actor_mean_flow_gs=1.45,
+            human_tail_pressure_bar=5.3,
+            actor_tail_pressure_bar=5.8,
+            human_timeout_pct=9.0,
+            actor_timeout_pct=4.0,
+            regime_rows=(
+                CrossFamilyRegimeRow("declining_lever", 20, 120, 0.78, True, -0.2, -0.1, 0.65, -0.4, -0.28, 0.12, 0.65),
+                CrossFamilyRegimeRow("soup", 20, 80, 0.53, False, -0.4, -0.2, 0.70, -0.3, -0.60, -0.30, 0.15),
+            ),
+        )
+        g_cf_pass = evaluate_neubay_policy_gates(eval_metrics=m_ok, warm_ablation=None, cpu_parity=cp_ok, cross_family_judge=cf_pass)
+        self.assertTrue(any(g.name == "cross_family_qualified_transfer" and g.passed for g in g_cf_pass))
+
+        # Fails when actor fails transfer on qualified high-competence archetypes (single-family reward hacking!).
+        cf_hack = CrossFamilyJudgeReport(
+            **{**cf_pass.__dict__, "qualified_judge_gain": -0.02, "qualified_judge_win_rate": 0.48}
+        )
+        g_cf_fail = evaluate_neubay_policy_gates(eval_metrics=m_ok, warm_ablation=None, cpu_parity=cp_ok, cross_family_judge=cf_hack)
+        self.assertTrue(any(g.name == "cross_family_qualified_transfer" and not g.passed for g in g_cf_fail))
+
+        # Never gates when no archetype meets the competence threshold (qualified_episodes == 0).
+        cf_blind = CrossFamilyJudgeReport(
+            **{
+                **cf_pass.__dict__,
+                "qualified_episodes": 0,
+                "qualified_archetypes": (),
+                "qualified_judge_gain": None,
+                "qualified_judge_win_rate": None,
+            }
+        )
+        g_cf_blind = evaluate_neubay_policy_gates(eval_metrics=m_ok, warm_ablation=None, cpu_parity=cp_ok, cross_family_judge=cf_blind)
+        self.assertFalse(any(g.name == "cross_family_qualified_transfer" for g in g_cf_blind))
+
+        # 3. Disturbance rejection gate (pass vs open-loop non-response fail).
+        dr_pass = DisturbanceRejectionReport(
+            evaluated_episodes=24,
+            perturb_time_s=10.0,
+            channeling_delta_log_g=1.0,
+            choke_delta_log_g=-1.0,
+            baseline=DisturbanceScenarioRow("Base", 8.0, 3.0, 0.0, 1.5, 2.0, 32.0, -0.30),
+            channeling_closed_loop=DisturbanceScenarioRow("Chan CL", 6.2, 2.5, 10.0, 2.4, 2.1, 27.0, -0.42),
+            channeling_open_loop=DisturbanceScenarioRow("Chan OL", 8.8, 3.0, 0.0, 3.3, 2.4, 23.0, -0.57),
+            choke_closed_loop=DisturbanceScenarioRow("Choke CL", 9.4, 3.2, 0.0, 0.9, 1.9, 49.0, -0.45),
+            choke_open_loop=DisturbanceScenarioRow("Choke OL", 7.3, 3.0, 0.0, 0.7, 1.7, 55.0, -0.52),
+        )
+        dr_fail = DisturbanceRejectionReport(
+            **{
+                **dr_pass.__dict__,
+                "channeling_closed_loop": DisturbanceScenarioRow("Chan CL", 8.8, 3.0, 0.0, 3.3, 2.4, 23.0, -0.57),
+            }
+        )
+        self.assertTrue(
+            any(
+                g.name == "closed_loop_disturbance_rejection" and g.passed
+                for g in evaluate_neubay_policy_gates(eval_metrics=m_ok, warm_ablation=None, cpu_parity=cp_ok, disturbance_rejection=dr_pass)
+            )
+        )
+        self.assertTrue(
+            any(
+                g.name == "closed_loop_disturbance_rejection" and not g.passed
+                for g in evaluate_neubay_policy_gates(eval_metrics=m_ok, warm_ablation=None, cpu_parity=cp_ok, disturbance_rejection=dr_fail)
+            )
+        )
+
+        # 4. SOUP Flow-Mode control health gate (catches starvation & timeouts).
+        soup_starved = (
+            StyleResponseRow(
+                "Equipped SOUP Starting Profile on Real SOUP Pucks (Shot 1 Cold)",
+                1.3, 0.6, 40.0, 2.2, 52.0, -0.70,
+                mean_tail_pressure_bar=0.5, mean_flow_gs=1.16, peak_flow_gs=1.9, flow_mode_pct=97.0, timeout_pct=60.0,
+            ),
+        )
+        soup_healthy = (
+            StyleResponseRow(
+                "Equipped SOUP Starting Profile on Real SOUP Pucks (Shot 1 Cold)",
+                2.2, 1.4, 54.0, 3.0, 29.0, -0.18,
+                mean_tail_pressure_bar=1.2, mean_flow_gs=2.15, peak_flow_gs=3.2, flow_mode_pct=95.0, timeout_pct=8.0,
+            ),
+        )
+        self.assertTrue(
+            any(
+                g.name == "soup_flow_control_health" and not g.passed
+                for g in evaluate_neubay_policy_gates(eval_metrics=m_ok, warm_ablation=None, cpu_parity=cp_ok, coarse_soup_style_responses=soup_starved)
+            )
+        )
+        self.assertTrue(
+            any(
+                g.name == "soup_flow_control_health" and g.passed
+                for g in evaluate_neubay_policy_gates(eval_metrics=m_ok, warm_ablation=None, cpu_parity=cp_ok, coarse_soup_style_responses=soup_healthy)
+            )
+        )
+
+    def test_cross_family_sequence_judge_and_disturbance_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            torch.manual_seed(11)
+            wm = VectorizedHydraulicGRUEnsemble(ensemble_size=4, hidden_dim=16, num_layers=1)
+            rew_art = _make_dummy_reward_artifact(emb_dim=8)
+            m1 = PurePerStepRbRLMLP(step_hidden_dim=8, emb_dim=8, phi_hidden_dim=12, dropout=0.0).to_artifact(temperature=2.0)
+            m2 = PurePerStepRbRLMLP(step_hidden_dim=8, emb_dim=8, phi_hidden_dim=12, dropout=0.0).to_artifact(temperature=2.0)
+            seq_ens = SequencePreferenceRewardEnsembleArtifact(members=(m1, m2), representative_index=0, default_lcb_beta=0.5)
+
+            obs_d = policy_obs_dim(8, dual_limit=True, history_encoding_mode=HISTORY_ENCODING_DEEPSETS, history_set_out_dim=8)
+            actor = RecurrentTanhGaussianActor(
+                obs_d,
+                rnn_hidden_dim=16,
+                mlp_hidden_dim=16,
+                skip_bean_context=True,
+                dual_limit=True,
+                h3_emb_dim=8,
+                history_encoding_mode=HISTORY_ENCODING_DEEPSETS,
+                history_set_hidden_dim=12,
+                history_set_out_dim=8,
+            )
+            pol_art = actor.to_artifact(
+                h3_emb_dim=8,
+                safety_config=PolicySafetyConfig.for_actor_owned_yield(),
+                world_model_ensemble_size=4,
+                training_steps=25,
+                history_encoder_type=HISTORY_ENCODER_SEQUENCE_A3,
+            )
+
+            episodes = []
+            rated_shots = []
+            pref_pairs = []
+            for u_idx in range(4):
+                uid = f"u{u_idx}"
+                sids = []
+                for s_idx in range(3):
+                    ts = 1_700_000_000 + u_idx * 10_000 + s_idx * 600
+                    p_set = 2.8 if s_idx == 0 else 9.0
+                    raw = _make_gaggimate_v8_export(
+                        shot_id=f"u{u_idx}_s{s_idx}",
+                        with_scale=True,
+                        puck_conductance=0.70 if s_idx == 0 else 0.45,
+                        steady_pressure_bar=p_set,
+                        dose_in="18.0",
+                        timestamp=ts,
+                    )
+                    ep = parse_gaggimate_export_payload(raw, trust_weight=1.0, context_group_key=uid)
+                    episodes.append(ep)
+                    seq = ep.sequence
+                    n = ep.step_count
+                    feat22 = extract_reward_features_22d(
+                        elapsed_s=np.arange(n, dtype=np.float64) * ep.dt_s,
+                        pressure_bar=seq.pressure_bar,
+                        pressure_target_bar=seq.pressure_target_bar,
+                        beverage_flow_gs=seq.beverage_flow_g_s,
+                        weight_g=seq.weight_g,
+                        temperature_c=seq.temperature_c,
+                        valve_open=seq.valve_open,
+                        dose_g=18.0,
+                        beverage_out_g=float(ep.terminal_yield_g or np.max(seq.weight_g)),
+                        shot_time_s=float((n - 1) * ep.dt_s),
+                        roast_level_code=3.0,
+                    )
+                    sids.append((ep.episode_id, ts))
+                    rated_shots.append(RatedPreferenceShot(ep.episode_id, uid, "bean_1", ts, feat22, 1.0))
+                for j in range(1, len(sids)):
+                    pref_pairs.append(
+                        BeanPreferencePair(f"{uid}_p{j}", uid, "bean_1", sids[j][0], sids[j - 1][0], 1, 2.0, sids[j][1], 1.0)
+                    )
+
+            seq_rep = audit_sequence_preference_reward(
+                seq_ens,
+                episodes=episodes,
+                rated_shots=rated_shots,
+                preference_pairs=pref_pairs,
+                device="cpu",
+            )
+            self.assertGreater(len(seq_rep.archetype_competence), 0)
+            seq_md = format_sequence_reward_audit_markdown(seq_rep)
+            self.assertIn("Real Visualizer Archetype Calibration & Judge Competence", seq_md)
+
+            ctxs = build_policy_shot_contexts(
+                episodes=episodes,
+                rated_shots=rated_shots,
+                preference_pairs=pref_pairs,
+                reward_artifact=rew_art,
+                actor_owns_yield=True,
+                dual_limit=True,
+                history_encoding_mode=HISTORY_ENCODING_DEEPSETS,
+                sequence_reward_ensemble=seq_ens,
+                use_sequence_history_encoder=True,
+                device="cpu",
+                seed=11,
+            )
+            pol_rep = audit_neubay_policy(
+                pol_art,
+                wm,
+                rew_art,
+                ctxs,
+                rated_shots=rated_shots,
+                preference_pairs=pref_pairs,
+                episodes=episodes,
+                sequence_reward_ensemble=seq_ens,
+                eval_episodes=8,
+                bag_count=4,
+                device="cpu",
+                seed=11,
+            )
+            self.assertIsNotNone(pol_rep.cross_family_judge)
+            self.assertIsNotNone(pol_rep.disturbance_rejection)
+            assert pol_rep.cross_family_judge is not None
+            assert pol_rep.disturbance_rejection is not None
+            self.assertEqual(pol_rep.cross_family_judge.judge_name, "H3-v2 (22D Summary GP)")
+            self.assertEqual(pol_rep.disturbance_rejection.evaluated_episodes, 4)
+            if pol_rep.style_responses:
+                self.assertIsNotNone(pol_rep.style_responses[0].mean_flow_gs)
+                self.assertIsNotNone(pol_rep.style_responses[0].flow_mode_pct)
+                self.assertIsNotNone(pol_rep.style_responses[0].timeout_pct)
+            pol_md = format_neubay_policy_audit_markdown(pol_rep)
+            self.assertIn("Competence-Gated Cross-Family Judge Audit", pol_md)
+            self.assertIn("Mid-Shot Disturbance Rejection Audit", pol_md)
+            self.assertIn("Flow-Mode", pol_md)
+
+            # Verify --sequence-reward CLI flag works end-to-end.
+            seq_path = tmp_path / "seq_rm.json"
+            seq_metrics = PreferenceRewardEvalMetrics(
+                total_queries=12,
+                unseen_user_count=4,
+                overall_accuracy=0.65,
+                z12_accuracy=0.70,
+                z20_accuracy=0.75,
+                high_contrast_accuracy=0.75,
+                calibrated_nll=0.60,
+                temperature=2.0,
+            )
+            FileSequencePreferenceRewardStore(seq_path).save_ensemble(seq_ens, seq_metrics)
+            hyd_cache = tmp_path / "hyd.npz"
+            rat_cache = tmp_path / "rat.npz"
+            build_packed_hydraulic_cache(episodes, hyd_cache)
+            build_packed_preference_cache(rated_shots, pref_pairs, rat_cache)
+            scripts_dir = Path(__file__).parents[1] / "scripts" / "evaluation"
+            sys.path.insert(0, str(scripts_dir))
+            try:
+                import audit_models as cli
+
+                rc = cli.main(
+                    [
+                        "--hydraulic-cache", str(hyd_cache),
+                        "--rated-cache", str(rat_cache),
+                        "--sequence-reward", str(seq_path),
+                        "--device", "cpu",
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                self.assertTrue(seq_path.with_suffix(".audit.json").is_file())
+                seq_json = json.loads(seq_path.with_suffix(".audit.json").read_text(encoding="utf-8"))
+                self.assertIn("archetype_competence", seq_json)
+            finally:
+                sys.path.remove(str(scripts_dir))
+
+    def test_domain_model_audit_hexagonal_boundary(self) -> None:
+        audit_domain_path = Path(__file__).parents[1] / "src" / "espresso_rl" / "domain" / "model_audit.py"
+        tree = ast.parse(audit_domain_path.read_text(encoding="utf-8"))
+        forbidden_prefixes = ("torch", "espresso_rl.adapters", "espresso_rl.optimizers", "paho", "sqlite3")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertFalse(
+                        alias.name.startswith(forbidden_prefixes),
+                        f"Forbidden import {alias.name!r} in domain/model_audit.py",
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertFalse(
+                    node.module.startswith(forbidden_prefixes),
+                    f"Forbidden import from {node.module!r} in domain/model_audit.py",
+                )
 
 
 if __name__ == "__main__":

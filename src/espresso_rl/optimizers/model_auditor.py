@@ -13,7 +13,15 @@ from espresso_rl.domain.hydraulic_world_model import (
     build_episode_tensors,
 )
 from espresso_rl.domain.model_audit import (
+    CANONICAL_SHOT_ARCHETYPES,
+    DEFAULT_JUDGE_MIN_COMPETENCE_ACCURACY,
+    DEFAULT_JUDGE_MIN_COMPETENCE_PAIRS,
     CpuParityAudit,
+    CrossFamilyJudgeReport,
+    CrossFamilyRegimeRow,
+    DisturbanceRejectionReport,
+    DisturbanceScenarioRow,
+    JudgeArchetypeCompetence,
     LocalPreferenceOverrideCheck,
     NeubayPolicyAuditReport,
     PreferenceRewardAuditReport,
@@ -25,6 +33,7 @@ from espresso_rl.domain.model_audit import (
     WorldModelAuditReport,
     WorldModelHorizonBucket,
     WorldModelRegimeBucket,
+    classify_reward_features_archetype,
     evaluate_neubay_policy_gates,
     evaluate_preference_reward_gates,
     evaluate_sequence_reward_gates,
@@ -491,6 +500,683 @@ def audit_world_model(
     )
 
 
+def _compute_h3_archetype_competence(
+    reward_artifact: PreferenceRewardArtifact,
+    rated_shots: Sequence[RatedPreferenceShot],
+    preference_pairs: Sequence[BeanPreferencePair] | None = None,
+    *,
+    min_acc: float = DEFAULT_JUDGE_MIN_COMPETENCE_ACCURACY,
+    min_pairs: int = DEFAULT_JUDGE_MIN_COMPETENCE_PAIRS,
+    max_cold_shots_per_archetype: int = 600,
+) -> tuple[JudgeArchetypeCompetence, ...]:
+    """Calibrate cold H3-v2 scoring and within-archetype pairwise accuracy across canonical espresso regimes."""
+    if not rated_shots:
+        return ()
+    shot_by_id: dict[str, RatedPreferenceShot] = {}
+    arch_by_id: dict[str, str] = {}
+    buckets: dict[str, list[RatedPreferenceShot]] = {a: [] for a in CANONICAL_SHOT_ARCHETYPES}
+    for s in rated_shots:
+        shot_by_id[s.shot_id] = s
+        arch = classify_reward_features_archetype(s.features)
+        arch_by_id[s.shot_id] = arch
+        buckets[arch].append(s)
+
+    pairs_by_arch: dict[str, list[BeanPreferencePair]] = {a: [] for a in CANONICAL_SHOT_ARCHETYPES}
+    if preference_pairs:
+        for p in preference_pairs:
+            if p.label not in (-1, 1):
+                continue
+            a_new = arch_by_id.get(p.new_shot_id)
+            a_anc = arch_by_id.get(p.anchor_shot_id)
+            if a_new is not None and a_new == a_anc:
+                pairs_by_arch[a_new].append(p)
+
+    score_cache: dict[str, float] = {}
+
+    def _score_id(sid: str) -> float:
+        val = score_cache.get(sid)
+        if val is None:
+            val = float(reward_artifact.score(shot_by_id[sid].features, None))
+            score_cache[sid] = val
+        return val
+
+    rows: list[JudgeArchetypeCompetence] = []
+    for arch in CANONICAL_SHOT_ARCHETYPES:
+        shots = buckets[arch]
+        if not shots:
+            continue
+        if len(shots) > max_cold_shots_per_archetype:
+            idxs = np.linspace(0, len(shots) - 1, num=max_cold_shots_per_archetype, dtype=np.int64)
+            sample_shots = [shots[int(i)] for i in idxs]
+        else:
+            sample_shots = shots
+        cold_vals = np.asarray([_score_id(s.shot_id) for s in sample_shots], dtype=np.float64)
+        cold_mu = float(np.mean(cold_vals))
+
+        apairs = pairs_by_arch[arch]
+        n_pairs = len(apairs)
+        if n_pairs > 0:
+            correct = 0
+            for p in apairs:
+                sn = _score_id(p.new_shot_id)
+                sa = _score_id(p.anchor_shot_id)
+                if (p.label == 1 and sn > sa) or (p.label == -1 and sa > sn):
+                    correct += 1
+            acc: float | None = float(correct) / float(n_pairs)
+        else:
+            acc = None
+        is_comp = bool(n_pairs >= int(min_pairs) and acc is not None and acc >= float(min_acc))
+        rows.append(
+            JudgeArchetypeCompetence(
+                archetype=arch,
+                shot_count=len(shots),
+                cold_score_mean=cold_mu,
+                cold_score_std=None,
+                cold_score_lcb=cold_mu,
+                within_pair_count=n_pairs,
+                within_pair_accuracy=acc,
+                is_competent=is_comp,
+            )
+        )
+    return tuple(rows)
+
+
+@torch.no_grad()
+def _compute_sequence_archetype_competence(
+    ensemble: SequencePreferenceRewardEnsembleArtifact,
+    episodes: Sequence[HydraulicTrainingEpisode],
+    rated_shots: Sequence[RatedPreferenceShot],
+    preference_pairs: Sequence[BeanPreferencePair] | None = None,
+    *,
+    lcb_beta: float | None = None,
+    device: str = "auto",
+    min_acc: float = DEFAULT_JUDGE_MIN_COMPETENCE_ACCURACY,
+    min_pairs: int = DEFAULT_JUDGE_MIN_COMPETENCE_PAIRS,
+    max_cold_shots_per_archetype: int = 600,
+) -> tuple[JudgeArchetypeCompetence, ...]:
+    """Calibrate cold Sequence RbRL (A3) ensemble scores & within-archetype pairwise accuracy."""
+    if not episodes or not rated_shots:
+        return ()
+    ep_by_id = {ep.episode_id: ep for ep in episodes if ep.step_count >= 16}
+    shot_by_id: dict[str, RatedPreferenceShot] = {}
+    arch_by_id: dict[str, str] = {}
+    buckets: dict[str, list[RatedPreferenceShot]] = {a: [] for a in CANONICAL_SHOT_ARCHETYPES}
+    for s in rated_shots:
+        if s.shot_id not in ep_by_id:
+            continue
+        shot_by_id[s.shot_id] = s
+        arch = classify_reward_features_archetype(s.features)
+        arch_by_id[s.shot_id] = arch
+        buckets[arch].append(s)
+
+    if not shot_by_id:
+        return ()
+
+    pairs_by_arch: dict[str, list[BeanPreferencePair]] = {a: [] for a in CANONICAL_SHOT_ARCHETYPES}
+    needed_ids: set[str] = set()
+    sampled_by_arch: dict[str, list[str]] = {}
+    for arch in CANONICAL_SHOT_ARCHETYPES:
+        shots = buckets[arch]
+        if not shots:
+            continue
+        if len(shots) > max_cold_shots_per_archetype:
+            idxs = np.linspace(0, len(shots) - 1, num=max_cold_shots_per_archetype, dtype=np.int64)
+            s_ids = [shots[int(i)].shot_id for i in idxs]
+        else:
+            s_ids = [s.shot_id for s in shots]
+        sampled_by_arch[arch] = s_ids
+        needed_ids.update(s_ids)
+
+    if preference_pairs:
+        for p in preference_pairs:
+            if p.label not in (-1, 1):
+                continue
+            a_new = arch_by_id.get(p.new_shot_id)
+            a_anc = arch_by_id.get(p.anchor_shot_id)
+            if a_new is not None and a_new == a_anc:
+                pairs_by_arch[a_new].append(p)
+                needed_ids.add(p.new_shot_id)
+                needed_ids.add(p.anchor_shot_id)
+
+    ordered_ids = sorted(needed_ids)
+    obs_list = [
+        build_sequence_reward_trajectory_from_episode(
+            ep_by_id[sid],
+            roast_level_code=float(shot_by_id[sid].features.values[-1]),
+        )
+        for sid in ordered_ids
+    ]
+    dev = resolve_torch_device(device)
+    scorer = GpuSequenceRewardEnsembleScorer(ensemble, device=dev)
+    beta = ensemble.default_lcb_beta if lcb_beta is None else float(lcb_beta)
+    mu_map: dict[str, float] = {}
+    sd_map: dict[str, float] = {}
+    lcb_map: dict[str, float] = {}
+    chunk_sz = 256
+    for start in range(0, len(ordered_ids), chunk_sz):
+        c_ids = ordered_ids[start : start + chunk_sz]
+        c_obs = obs_list[start : start + chunk_sz]
+        _, _, mu_arr, sd_arr, lcb_arr = scorer.score_batch_steps_lcb(c_obs, [None] * len(c_obs), lcb_beta=beta)
+        for j, sid in enumerate(c_ids):
+            mu_map[sid] = float(mu_arr[j])
+            sd_map[sid] = float(sd_arr[j])
+            lcb_map[sid] = float(lcb_arr[j])
+
+    rows: list[JudgeArchetypeCompetence] = []
+    for arch in CANONICAL_SHOT_ARCHETYPES:
+        shots = buckets[arch]
+        if not shots:
+            continue
+        s_ids = sampled_by_arch[arch]
+        cold_mu = float(np.mean([mu_map[sid] for sid in s_ids]))
+        cold_sd = float(np.mean([sd_map[sid] for sid in s_ids]))
+        cold_lcb = float(np.mean([lcb_map[sid] for sid in s_ids]))
+
+        apairs = pairs_by_arch[arch]
+        n_pairs = len(apairs)
+        if n_pairs > 0:
+            correct = 0
+            for p in apairs:
+                sn = mu_map[p.new_shot_id]
+                sa = mu_map[p.anchor_shot_id]
+                if (p.label == 1 and sn > sa) or (p.label == -1 and sa > sn):
+                    correct += 1
+            acc: float | None = float(correct) / float(n_pairs)
+        else:
+            acc = None
+        is_comp = bool(n_pairs >= int(min_pairs) and acc is not None and acc >= float(min_acc))
+        rows.append(
+            JudgeArchetypeCompetence(
+                archetype=arch,
+                shot_count=len(shots),
+                cold_score_mean=cold_mu,
+                cold_score_std=cold_sd,
+                cold_score_lcb=cold_lcb,
+                within_pair_count=n_pairs,
+                within_pair_accuracy=acc,
+                is_competent=is_comp,
+            )
+        )
+    return tuple(rows)
+
+
+def _rollout_physics_summary(rollout_batch, *, dual_limit: bool, max_shot_steps: int = 240) -> tuple[float, float, float, float, float]:
+    """Return `(mean_tail_p_bar, mean_flow_gs, peak_flow_gs, flow_mode_pct, timeout_pct)` for a rollout batch."""
+    tail_ps: list[float] = []
+    mean_qs: list[float] = []
+    peak_qs: list[float] = []
+    fm_fracs: list[float] = []
+    timeouts: list[float] = []
+    to_thresh = max(16, int(max_shot_steps) - 2)
+    for ep in rollout_batch.episodes:
+        p = ep.obs[:, 0].astype(np.float64) * 10.0
+        qb = ep.obs[:, 2].astype(np.float64) * 4.0
+        n_tail = max(1, len(p) // 4)
+        tail_ps.append(float(np.mean(p[-n_tail:])))
+        mean_qs.append(float(np.mean(qb)))
+        peak_qs.append(float(np.max(qb)))
+        timeouts.append(1.0 if len(p) >= to_thresh else 0.0)
+        if dual_limit and ep.act.shape[1] >= 4:
+            fm_fracs.append(float(np.mean(ep.act[:, 3] > 0.0)))
+        else:
+            fm_fracs.append(0.0)
+    return (
+        float(np.mean(tail_ps)),
+        float(np.mean(mean_qs)),
+        float(np.mean(peak_qs)),
+        100.0 * float(np.mean(fm_fracs)),
+        100.0 * float(np.mean(timeouts)),
+    )
+
+
+def _episode_physics_summary(episodes: Sequence[HydraulicTrainingEpisode], *, max_shot_steps: int = 240) -> tuple[float, float, float, float]:
+    """Return `(mean_tail_p_bar, mean_flow_gs, flow_mode_pct, timeout_pct)` for real episodes."""
+    tail_ps: list[float] = []
+    mean_qs: list[float] = []
+    fm_fracs: list[float] = []
+    timeouts: list[float] = []
+    to_thresh = max(16, int(max_shot_steps) - 2)
+    for ep in episodes:
+        seq = ep.sequence
+        p = np.asarray(seq.pressure_bar, dtype=np.float64)
+        qb = np.asarray(seq.beverage_flow_g_s, dtype=np.float64)
+        n_tail = max(1, len(p) // 4)
+        tail_ps.append(float(np.mean(p[-n_tail:])))
+        mean_qs.append(float(np.mean(qb)))
+        fm_fracs.append(float(np.mean(np.asarray(seq.pump_target_mode) == 2)))
+        timeouts.append(1.0 if len(p) >= to_thresh else 0.0)
+    return (
+        float(np.mean(tail_ps)),
+        float(np.mean(mean_qs)),
+        100.0 * float(np.mean(fm_fracs)),
+        100.0 * float(np.mean(timeouts)),
+    )
+
+
+def _rollout_sequence_observations(rollout_batch, contexts: Sequence[PolicyShotContext]) -> list[SequenceShotObservation]:
+    if rollout_batch.extracted_seq_obs is not None:
+        return list(rollout_batch.extracted_seq_obs)
+    out: list[SequenceShotObservation] = []
+    for i, c in enumerate(contexts):
+        ep = rollout_batch.episodes[i]
+        t_len = ep.obs.shape[0]
+        p = ep.obs[:, 0].astype(np.float32) * 10.0
+        qb = ep.obs[:, 2].astype(np.float32) * 4.0
+        w = ep.obs[:, 3].astype(np.float32) * 50.0
+        temp = ep.obs[:, 5].astype(np.float32) * 10.0 + 90.0
+        out.append(
+            build_sequence_reward_trajectory(
+                pressure_bar=p,
+                beverage_flow_gs=qb,
+                weight_g=w,
+                temperature_c=temp,
+                valve_open=np.ones(t_len, dtype=np.bool_),
+                dose_g=float(c.episode.dose_in_g or 18.0),
+                roast_level_code=float(c.roast_level_code),
+                dt_in_s=0.25,
+            )
+        )
+    return out
+
+
+def _build_causal_seq_histories_for_contexts(
+    contexts: Sequence[PolicyShotContext],
+    scorer: GpuSequenceRewardEnsembleScorer,
+    rated_shots: Sequence[RatedPreferenceShot] | None,
+    preference_pairs: Sequence[BeanPreferencePair] | None,
+    episodes: Sequence[HydraulicTrainingEpisode] | None,
+) -> list[PrecomputedSequenceHistory | None]:
+    """Reconstruct strictly causal per-bean `PrecomputedSequenceHistory` for contexts lacking a cached sequence history."""
+    if all(c.seq_history_cache is not None or c.bean_context.history_pair_count == 0 for c in contexts):
+        return [c.seq_history_cache for c in contexts]
+    if not rated_shots or not preference_pairs or not episodes:
+        return [c.seq_history_cache for c in contexts]
+
+    shot_by_id = {s.shot_id: s for s in rated_shots}
+    ep_by_id = {ep.episode_id: ep for ep in episodes if ep.step_count >= 16}
+    pairs_by_ub: dict[tuple[str, str], list[BeanPreferencePair]] = {}
+    for p in preference_pairs:
+        if p.label in (-1, 1):
+            pairs_by_ub.setdefault((p.user_id, p.bean_session_key), []).append(p)
+    for plist in pairs_by_ub.values():
+        plist.sort(key=lambda x: x.timestamp)
+
+    obs_cache: dict[str, SequenceShotObservation] = {}
+
+    def _get_obs(sid: str) -> SequenceShotObservation | None:
+        if sid in obs_cache:
+            return obs_cache[sid]
+        ep = ep_by_id.get(sid)
+        sh = shot_by_id.get(sid)
+        if ep is None or sh is None:
+            return None
+        obs = build_sequence_reward_trajectory_from_episode(ep, roast_level_code=float(sh.features.values[-1]))
+        obs_cache[sid] = obs
+        return obs
+
+    out: list[PrecomputedSequenceHistory | None] = []
+    max_h = scorer.max_hist
+    for c in contexts:
+        if c.seq_history_cache is not None:
+            out.append(c.seq_history_cache)
+            continue
+        sh_cur = shot_by_id.get(c.episode_id)
+        if sh_cur is None:
+            out.append(None)
+            continue
+        prior_pairs = [
+            p for p in pairs_by_ub.get((sh_cur.user_id, sh_cur.bean_session_key), ())
+            if p.timestamp < sh_cur.timestamp and p.new_shot_id != sh_cur.shot_id and p.anchor_shot_id != sh_cur.shot_id
+        ][-max_h:]
+        comps: list[SequenceHistoricalPreferenceObservation] = []
+        priors: list[SequenceShotObservation] = []
+        for p in prior_pairs:
+            w_id = p.new_shot_id if p.label == 1 else p.anchor_shot_id
+            l_id = p.anchor_shot_id if p.label == 1 else p.new_shot_id
+            wo = _get_obs(w_id)
+            lo = _get_obs(l_id)
+            if wo is not None and lo is not None:
+                conf = float(np.clip(abs(p.z_margin) / 2.0, 0.25, 2.0))
+                comps.append(SequenceHistoricalPreferenceObservation(wo, lo, confidence=conf))
+                priors.extend([wo, lo])
+        if comps:
+            out.append(
+                scorer.precompute_history(
+                    SequencePreferenceHistory(comparisons=tuple(comps), prior_shot_observations=tuple(priors))
+                )
+            )
+        else:
+            out.append(None)
+    return out
+
+
+def _audit_cross_family_judge(
+    *,
+    actor: RecurrentTanhGaussianActor,
+    actor_artifact: NeubayActorArtifact,
+    sim: NeubayClosedLoopSimulator,
+    eval_sub: Sequence[PolicyShotContext],
+    reward_artifact: PreferenceRewardArtifact,
+    primary_seq_scorer: GpuSequenceRewardEnsembleScorer | None,
+    cross_seq_ensemble: SequencePreferenceRewardEnsembleArtifact | None,
+    sequence_lcb_beta: float | None,
+    rated_shots: Sequence[RatedPreferenceShot] | None,
+    preference_pairs: Sequence[BeanPreferencePair] | None,
+    episodes: Sequence[HydraulicTrainingEpisode] | None,
+    device: torch.device,
+    seed: int,
+    min_acc: float = DEFAULT_JUDGE_MIN_COMPETENCE_ACCURACY,
+    min_pairs: int = DEFAULT_JUDGE_MIN_COMPETENCE_PAIRS,
+) -> CrossFamilyJudgeReport | None:
+    """Audit unseen-user actor rollouts vs. humans using an independent competence-gated cross-family judge."""
+    if not eval_sub:
+        return None
+    if primary_seq_scorer is None and cross_seq_ensemble is None:
+        return None
+
+    k_eval = np.random.default_rng(seed + 777).integers(0, sim.wm.ensemble_size, size=len(eval_sub)).tolist()
+    rb = sim.rollout_batch(
+        actor,
+        eval_sub,
+        rng=np.random.default_rng(1),
+        deterministic=True,
+        fixed_member_indices=k_eval,
+        return_features=True,
+    )
+
+    shot_by_id = {s.shot_id: s for s in rated_shots} if rated_shots else {}
+    human_feats: list[RewardShotFeatures] = []
+    for c in eval_sub:
+        rs = shot_by_id.get(c.episode_id)
+        if rs is not None:
+            human_feats.append(rs.features)
+        else:
+            seq = c.episode.sequence
+            n_st = c.episode.step_count
+            human_feats.append(
+                extract_reward_features_22d(
+                    elapsed_s=np.arange(n_st, dtype=np.float64) * c.episode.dt_s,
+                    pressure_bar=seq.pressure_bar,
+                    pressure_target_bar=seq.pressure_target_bar,
+                    beverage_flow_gs=seq.beverage_flow_g_s,
+                    weight_g=seq.weight_g,
+                    temperature_c=seq.temperature_c,
+                    valve_open=seq.valve_open,
+                    dose_g=float(c.episode.dose_in_g or 18.0),
+                    beverage_out_g=float(c.episode.terminal_yield_g or np.max(seq.weight_g)),
+                    shot_time_s=float((n_st - 1) * c.episode.dt_s),
+                    roast_level_code=c.roast_level_code,
+                )
+            )
+    actor_feats = rb.extracted_features if rb.extracted_features is not None else _extract_batch_features(rb, eval_sub)
+
+    human_primary = np.asarray([float(c.human_h3_reward) for c in eval_sub], dtype=np.float64)
+    actor_primary = rb.h3_rewards.astype(np.float64)
+
+    if primary_seq_scorer is not None:
+        primary_name = f"A3 Sequence RbRL (K={primary_seq_scorer.ensemble.ensemble_size})"
+        judge_name = "H3-v2 (22D Summary GP)"
+        human_judge = np.asarray([reward_artifact.score(f, c.history) for f, c in zip(human_feats, eval_sub)], dtype=np.float64)
+        actor_judge = np.asarray([reward_artifact.score(f, c.history) for f, c in zip(actor_feats, eval_sub)], dtype=np.float64)
+        comp_rows = (
+            _compute_h3_archetype_competence(
+                reward_artifact,
+                rated_shots,
+                preference_pairs,
+                min_acc=min_acc,
+                min_pairs=min_pairs,
+            )
+            if rated_shots
+            else ()
+        )
+    else:
+        assert cross_seq_ensemble is not None
+        primary_name = "H3-v2 (22D Summary GP)"
+        judge_name = f"A3 Sequence RbRL (K={cross_seq_ensemble.ensemble_size})"
+        cross_scorer = GpuSequenceRewardEnsembleScorer(cross_seq_ensemble, device=device)
+        beta = cross_seq_ensemble.default_lcb_beta if sequence_lcb_beta is None else float(sequence_lcb_beta)
+        sh_list = _build_causal_seq_histories_for_contexts(eval_sub, cross_scorer, rated_shots, preference_pairs, episodes)
+        hum_seq_obs = [
+            c.seq_obs if c.seq_obs is not None else build_sequence_reward_trajectory_from_episode(c.episode, roast_level_code=c.roast_level_code)
+            for c in eval_sub
+        ]
+        act_seq_obs = _rollout_sequence_observations(rb, eval_sub)
+        _, _, _, _, hum_lcb = cross_scorer.score_batch_steps_lcb(hum_seq_obs, sh_list, lcb_beta=beta)
+        _, _, _, _, act_lcb = cross_scorer.score_batch_steps_lcb(act_seq_obs, sh_list, lcb_beta=beta)
+        human_judge = hum_lcb.astype(np.float64)
+        actor_judge = act_lcb.astype(np.float64)
+        comp_rows = (
+            _compute_sequence_archetype_competence(
+                cross_seq_ensemble,
+                episodes,
+                rated_shots,
+                preference_pairs,
+                lcb_beta=beta,
+                device=str(device),
+                min_acc=min_acc,
+                min_pairs=min_pairs,
+            )
+            if (episodes and rated_shots)
+            else ()
+        )
+
+    comp_by_arch = {r.archetype: r for r in comp_rows}
+    eval_archs = [classify_reward_features_archetype(f) for f in human_feats]
+
+    regime_rows: list[CrossFamilyRegimeRow] = []
+    qualified_mask = np.zeros(len(eval_sub), dtype=bool)
+    qualified_archs: list[str] = []
+    excluded_archs: list[str] = []
+
+    for arch in CANONICAL_SHOT_ARCHETYPES:
+        idxs = [i for i, a in enumerate(eval_archs) if a == arch]
+        if not idxs:
+            continue
+        idx_arr = np.asarray(idxs, dtype=np.int64)
+        cr = comp_by_arch.get(arch)
+        j_n = cr.within_pair_count if cr is not None else 0
+        j_acc = cr.within_pair_accuracy if cr is not None else None
+        j_comp = bool(cr.is_competent) if cr is not None else False
+        if j_comp:
+            qualified_mask[idx_arr] = True
+            qualified_archs.append(arch)
+        else:
+            excluded_archs.append(arch)
+        regime_rows.append(
+            CrossFamilyRegimeRow(
+                archetype=arch,
+                eval_episodes=len(idxs),
+                judge_within_pair_count=j_n,
+                judge_within_pair_accuracy=j_acc,
+                judge_competent=j_comp,
+                human_primary_score=float(np.mean(human_primary[idx_arr])),
+                actor_primary_score=float(np.mean(actor_primary[idx_arr])),
+                primary_win_rate=float(np.mean(actor_primary[idx_arr] > human_primary[idx_arr])),
+                human_judge_score=float(np.mean(human_judge[idx_arr])),
+                actor_judge_score=float(np.mean(actor_judge[idx_arr])),
+                judge_gain=float(np.mean(actor_judge[idx_arr] - human_judge[idx_arr])),
+                judge_win_rate=float(np.mean(actor_judge[idx_arr] > human_judge[idx_arr])),
+            )
+        )
+
+    q_count = int(np.sum(qualified_mask))
+    q_gain = float(np.mean(actor_judge[qualified_mask] - human_judge[qualified_mask])) if q_count > 0 else None
+    q_win = float(np.mean(actor_judge[qualified_mask] > human_judge[qualified_mask])) if q_count > 0 else None
+
+    h_tail_p, h_mean_q, h_fm_pct, h_to_pct = _episode_physics_summary(
+        [c.episode for c in eval_sub],
+        max_shot_steps=actor_artifact.safety_config.max_shot_steps,
+    )
+    a_tail_p, a_mean_q, _a_pk_q, a_fm_pct, a_to_pct = _rollout_physics_summary(
+        rb,
+        dual_limit=actor_artifact.dual_limit,
+        max_shot_steps=actor_artifact.safety_config.max_shot_steps,
+    )
+
+    return CrossFamilyJudgeReport(
+        primary_name=primary_name,
+        judge_name=judge_name,
+        min_competence_accuracy=float(min_acc),
+        min_competence_pairs=int(min_pairs),
+        total_episodes=len(eval_sub),
+        overall_primary_gain=float(np.mean(actor_primary - human_primary)),
+        overall_primary_win_rate=float(np.mean(actor_primary > human_primary)),
+        overall_judge_gain=float(np.mean(actor_judge - human_judge)),
+        overall_judge_win_rate=float(np.mean(actor_judge > human_judge)),
+        qualified_episodes=q_count,
+        qualified_archetypes=tuple(qualified_archs),
+        excluded_low_competence_archetypes=tuple(excluded_archs),
+        qualified_judge_gain=q_gain,
+        qualified_judge_win_rate=q_win,
+        human_flow_mode_pct=h_fm_pct,
+        actor_flow_mode_pct=a_fm_pct,
+        human_mean_flow_gs=h_mean_q,
+        actor_mean_flow_gs=a_mean_q,
+        human_tail_pressure_bar=h_tail_p,
+        actor_tail_pressure_bar=a_tail_p,
+        human_timeout_pct=h_to_pct,
+        actor_timeout_pct=a_to_pct,
+        regime_rows=tuple(regime_rows),
+    )
+
+
+def _audit_disturbance_rejection(
+    *,
+    actor: RecurrentTanhGaussianActor,
+    sim: NeubayClosedLoopSimulator,
+    eval_sub: Sequence[PolicyShotContext],
+    reward_artifact: PreferenceRewardArtifact,
+    primary_seq_scorer: GpuSequenceRewardEnsembleScorer | None,
+    cross_seq_scorer: GpuSequenceRewardEnsembleScorer | None,
+    cross_seq_histories: Sequence[PrecomputedSequenceHistory | None] | None,
+    sequence_lcb_beta: float | None,
+    max_episodes: int = 48,
+    perturb_tick: int = 40,
+    channeling_delta_log_g: float = 1.0,
+    choke_delta_log_g: float = -1.0,
+    seed: int = 77,
+) -> DisturbanceRejectionReport | None:
+    """Test closed-loop vs. open-loop recovery under mid-shot channeling (+logG) and choke (-logG)."""
+    if len(eval_sub) < 4:
+        return None
+    n = min(max_episodes, len(eval_sub))
+    idxs = np.linspace(0, len(eval_sub) - 1, num=n, dtype=np.int64)
+    ctxs = [eval_sub[int(i)] for i in idxs]
+    k_idx = np.random.default_rng(seed).integers(0, sim.wm.ensemble_size, size=n).tolist()
+    sh_sub = [cross_seq_histories[int(i)] for i in idxs] if cross_seq_histories is not None else None
+
+    def _summarize(name: str, rb) -> DisturbanceScenarioRow:
+        post_pc: list[float] = []
+        post_qc: list[float] = []
+        post_mf: list[float] = []
+        post_qr: list[float] = []
+        pc = rb.commanded_pressures_bar
+        qc = rb.commanded_flows_ml_s
+        mf = rb.commanded_flow_modes
+        assert pc is not None and qc is not None and mf is not None
+        for i, ep in enumerate(rb.episodes):
+            t_len = ep.obs.shape[0]
+            start_t = perturb_tick if t_len > perturb_tick + 4 else max(0, t_len // 2)
+            post_pc.append(float(np.mean(pc[i, start_t:t_len])))
+            post_qc.append(float(np.mean(qc[i, start_t:t_len])))
+            post_mf.append(float(np.mean(mf[i, start_t:t_len])))
+            post_qr.append(float(np.mean(ep.obs[start_t:t_len, 2].astype(np.float64) * 4.0)))
+        cj_score: float | None = None
+        if primary_seq_scorer is not None:
+            feats = rb.extracted_features if rb.extracted_features is not None else _extract_batch_features(rb, ctxs)
+            cj_score = float(np.mean([reward_artifact.score(f, c.history) for f, c in zip(feats, ctxs)]))
+        elif cross_seq_scorer is not None:
+            seq_obs = _rollout_sequence_observations(rb, ctxs)
+            beta = cross_seq_scorer.ensemble.default_lcb_beta if sequence_lcb_beta is None else float(sequence_lcb_beta)
+            _, _, _, _, lcb_arr = cross_seq_scorer.score_batch_steps_lcb(
+                seq_obs,
+                sh_sub if sh_sub is not None else [None] * len(ctxs),
+                lcb_beta=beta,
+            )
+            cj_score = float(np.mean(lcb_arr))
+        return DisturbanceScenarioRow(
+            scenario_name=name,
+            post_p_cmd_bar=float(np.mean(post_pc)),
+            post_q_cmd_ml_s=float(np.mean(post_qc)),
+            post_flow_mode_pct=100.0 * float(np.mean(post_mf)),
+            post_real_flow_gs=float(np.mean(post_qr)),
+            mean_brew_ratio=float(np.mean(rb.brew_ratios)),
+            mean_shot_time_s=float(np.mean(rb.shot_times_s)),
+            primary_score=float(np.mean(rb.h3_rewards)),
+            cross_judge_score=cj_score,
+        )
+
+    rb_base = sim.rollout_batch(
+        actor,
+        ctxs,
+        rng=np.random.default_rng(1),
+        deterministic=True,
+        fixed_member_indices=k_idx,
+        return_features=True,
+        return_executed_actions=True,
+    )
+    base_acts = rb_base.executed_actions
+    assert base_acts is not None
+
+    rb_ch_cl = sim.rollout_batch(
+        actor,
+        ctxs,
+        rng=np.random.default_rng(1),
+        deterministic=True,
+        fixed_member_indices=k_idx,
+        return_features=True,
+        midshot_log_g_delta=channeling_delta_log_g,
+        midshot_perturb_tick=perturb_tick,
+        return_executed_actions=True,
+    )
+    rb_ch_ol = sim.rollout_batch(
+        actor,
+        ctxs,
+        rng=np.random.default_rng(1),
+        deterministic=True,
+        fixed_member_indices=k_idx,
+        return_features=True,
+        midshot_log_g_delta=channeling_delta_log_g,
+        midshot_perturb_tick=perturb_tick,
+        open_loop_action_override=base_acts,
+        return_executed_actions=True,
+    )
+    rb_ck_cl = sim.rollout_batch(
+        actor,
+        ctxs,
+        rng=np.random.default_rng(1),
+        deterministic=True,
+        fixed_member_indices=k_idx,
+        return_features=True,
+        midshot_log_g_delta=choke_delta_log_g,
+        midshot_perturb_tick=perturb_tick,
+        return_executed_actions=True,
+    )
+    rb_ck_ol = sim.rollout_batch(
+        actor,
+        ctxs,
+        rng=np.random.default_rng(1),
+        deterministic=True,
+        fixed_member_indices=k_idx,
+        return_features=True,
+        midshot_log_g_delta=choke_delta_log_g,
+        midshot_perturb_tick=perturb_tick,
+        open_loop_action_override=base_acts,
+        return_executed_actions=True,
+    )
+    return DisturbanceRejectionReport(
+        evaluated_episodes=n,
+        perturb_time_s=float(perturb_tick) * 0.25,
+        channeling_delta_log_g=float(channeling_delta_log_g),
+        choke_delta_log_g=float(choke_delta_log_g),
+        baseline=_summarize("Baseline (Unperturbed)", rb_base),
+        channeling_closed_loop=_summarize(f"Channeling (+{channeling_delta_log_g:.1f} logG) Closed-Loop", rb_ch_cl),
+        channeling_open_loop=_summarize(f"Channeling (+{channeling_delta_log_g:.1f} logG) Open-Loop", rb_ch_ol),
+        choke_closed_loop=_summarize(f"Choke ({choke_delta_log_g:+.1f} logG) Closed-Loop", rb_ck_cl),
+        choke_open_loop=_summarize(f"Choke ({choke_delta_log_g:+.1f} logG) Open-Loop", rb_ck_ol),
+    )
+
+
 @torch.no_grad()
 def audit_preference_reward(
     reward_artifact: PreferenceRewardArtifact,
@@ -617,14 +1303,22 @@ def audit_preference_reward(
                     )
                 )
 
+    archetype_comp = (
+        _compute_h3_archetype_competence(reward_artifact, rated_shots, preference_pairs)
+        if rated_shots is not None and len(rated_shots) > 0
+        else ()
+    )
+
     gates = evaluate_preference_reward_gates(
         oof_metrics=metrics,
         cpu_parity=cpu_parity,
         local_override_checks=override_checks,
+        archetype_competence=archetype_comp,
     )
     return PreferenceRewardAuditReport(
         oof_metrics=metrics,
         local_override_checks=tuple(override_checks),
+        archetype_competence=archetype_comp,
         cpu_parity=cpu_parity,
         gates=gates,
     )
@@ -856,10 +1550,13 @@ def audit_neubay_policy(
     eval_contexts: Sequence[PolicyShotContext],
     *,
     rated_shots: Sequence[RatedPreferenceShot] | None = None,
+    preference_pairs: Sequence[BeanPreferencePair] | None = None,
     episodes: Sequence[HydraulicTrainingEpisode] | None = None,
     coarse_soup_contexts: Sequence[PolicyShotContext] | None = None,
     sequence_reward_ensemble: SequencePreferenceRewardEnsembleArtifact | None = None,
+    cross_family_sequence_reward: SequencePreferenceRewardEnsembleArtifact | None = None,
     sequence_lcb_beta: float | None = None,
+    run_disturbance_audit: bool = True,
     eval_episodes: int = 256,
     bag_count: int = 48,
     artifact_bytes: int = 0,
@@ -879,6 +1576,11 @@ def audit_neubay_policy(
     seq_scorer = (
         GpuSequenceRewardEnsembleScorer(sequence_reward_ensemble, device=dev)
         if sequence_reward_ensemble is not None
+        else None
+    )
+    cross_seq_scorer = (
+        GpuSequenceRewardEnsembleScorer(cross_family_sequence_reward, device=dev)
+        if (seq_scorer is None and cross_family_sequence_reward is not None)
         else None
     )
     sim = NeubayClosedLoopSimulator(
@@ -1086,12 +1788,26 @@ def audit_neubay_policy(
                 seq_scorer=seq_scorer,
                 use_sequence_history_encoder=use_seq_enc,
             )
-            rb_s = sim.rollout_batch(actor, ctxs_s, rng=np.random.default_rng(1), deterministic=True, fixed_member_indices=k_bags.tolist())
+            rb_s = sim.rollout_batch(actor, ctxs_s, rng=np.random.default_rng(1), deterministic=True, fixed_member_indices=k_bags.tolist(), return_features=True)
+            feats_s = rb_s.extracted_features if rb_s.extracted_features is not None else _extract_batch_features(rb_s, ctxs_s)
+            h3_score_s = float(np.mean([reward_artifact.score(f, h_s) for f in feats_s])) if h_s.comparisons else float(np.mean([reward_artifact.score(f, None) for f in feats_s]))
             if seq_scorer is not None:
                 score_s = float(np.mean(rb_s.h3_rewards))
+                cross_j_s: float | None = h3_score_s
             else:
-                feats_s = _extract_batch_features(rb_s, ctxs_s)
-                score_s = float(np.mean([reward_artifact.score(f, h_s) for f in feats_s])) if h_s.comparisons else float(np.mean(rb_s.h3_rewards))
+                score_s = h3_score_s if h_s.comparisons else float(np.mean(rb_s.h3_rewards))
+                if cross_seq_scorer is not None:
+                    act_obs_s = _rollout_sequence_observations(rb_s, ctxs_s)
+                    beta_c = cross_seq_scorer.ensemble.default_lcb_beta if sequence_lcb_beta is None else float(sequence_lcb_beta)
+                    _, _, _, _, lcb_s = cross_seq_scorer.score_batch_steps_lcb(act_obs_s, [None] * len(act_obs_s), lcb_beta=beta_c)
+                    cross_j_s = float(np.mean(lcb_s))
+                else:
+                    cross_j_s = None
+            tail_p_s, mean_q_s, peak_q_s, fm_pct_s, to_pct_s = _rollout_physics_summary(
+                rb_s,
+                dual_limit=actor_artifact.dual_limit,
+                max_shot_steps=actor_artifact.safety_config.max_shot_steps,
+            )
             style_rows.append(
                 StyleResponseRow(
                     style_name=s_name,
@@ -1101,6 +1817,12 @@ def audit_neubay_policy(
                     mean_brew_ratio=float(rb_s.brew_ratios.mean()),
                     mean_shot_time_s=float(rb_s.shot_times_s.mean()),
                     mean_h3_style_score=score_s,
+                    mean_tail_pressure_bar=tail_p_s,
+                    mean_flow_gs=mean_q_s,
+                    peak_flow_gs=peak_q_s,
+                    flow_mode_pct=fm_pct_s,
+                    timeout_pct=to_pct_s,
+                    cross_judge_score=cross_j_s,
                 )
             )
 
@@ -1151,12 +1873,27 @@ def audit_neubay_policy(
                     seed_prefix_prob=1.0,
                     max_seed_prefix_steps=16,
                     fixed_member_indices=k_sp.tolist(),
+                    return_features=True,
                 )
+                feats_sp = rb_sp.extracted_features if rb_sp.extracted_features is not None else _extract_batch_features(rb_sp, ctxs_sp)
+                h3_score_sp = float(np.mean([reward_artifact.score(f, h_sp) for f in feats_sp])) if h_sp.comparisons else float(np.mean([reward_artifact.score(f, None) for f in feats_sp]))
                 if seq_scorer is not None:
                     score_sp = float(np.mean(rb_sp.h3_rewards))
+                    cross_j_sp: float | None = h3_score_sp
                 else:
-                    feats_sp = _extract_batch_features(rb_sp, ctxs_sp)
-                    score_sp = float(np.mean([reward_artifact.score(f, h_sp) for f in feats_sp])) if h_sp.comparisons else float(np.mean(rb_sp.h3_rewards))
+                    score_sp = h3_score_sp if h_sp.comparisons else float(np.mean(rb_sp.h3_rewards))
+                    if cross_seq_scorer is not None:
+                        act_obs_sp = _rollout_sequence_observations(rb_sp, ctxs_sp)
+                        beta_c = cross_seq_scorer.ensemble.default_lcb_beta if sequence_lcb_beta is None else float(sequence_lcb_beta)
+                        _, _, _, _, lcb_sp = cross_seq_scorer.score_batch_steps_lcb(act_obs_sp, [None] * len(act_obs_sp), lcb_beta=beta_c)
+                        cross_j_sp = float(np.mean(lcb_sp))
+                    else:
+                        cross_j_sp = None
+                tail_p_sp, mean_q_sp, peak_q_sp, fm_pct_sp, to_pct_sp = _rollout_physics_summary(
+                    rb_sp,
+                    dual_limit=actor_artifact.dual_limit,
+                    max_shot_steps=actor_artifact.safety_config.max_shot_steps,
+                )
                 coarse_soup_rows.append(
                     StyleResponseRow(
                         style_name=sp_name,
@@ -1166,6 +1903,12 @@ def audit_neubay_policy(
                         mean_brew_ratio=float(rb_sp.brew_ratios.mean()),
                         mean_shot_time_s=float(rb_sp.shot_times_s.mean()),
                         mean_h3_style_score=score_sp,
+                        mean_tail_pressure_bar=tail_p_sp,
+                        mean_flow_gs=mean_q_sp,
+                        peak_flow_gs=peak_q_sp,
+                        flow_mode_pct=fm_pct_sp,
+                        timeout_pct=to_pct_sp,
+                        cross_judge_score=cross_j_sp,
                     )
                 )
 
@@ -1344,6 +2087,44 @@ def audit_neubay_policy(
         _a, h_bench = actor_artifact.step_raw_numpy(sample_obs[i % len(sample_obs)], h_bench)
     ms_per_tick = ((time.perf_counter() - t_b0) * 1000.0) / float(n_ticks)
 
+    # 3b. Competence-Gated Cross-Family Judge Audit & Mid-Shot Disturbance Rejection Audit.
+    cross_family_judge = _audit_cross_family_judge(
+        actor=actor,
+        actor_artifact=actor_artifact,
+        sim=sim,
+        eval_sub=eval_sub,
+        reward_artifact=reward_artifact,
+        primary_seq_scorer=seq_scorer,
+        cross_seq_ensemble=cross_family_sequence_reward if seq_scorer is None else None,
+        sequence_lcb_beta=sequence_lcb_beta,
+        rated_shots=rated_shots,
+        preference_pairs=preference_pairs,
+        episodes=episodes,
+        device=dev,
+        seed=seed,
+    )
+    cross_seq_hists_for_dist = (
+        _build_causal_seq_histories_for_contexts(eval_sub, cross_seq_scorer, rated_shots, preference_pairs, episodes)
+        if cross_seq_scorer is not None
+        else None
+    )
+    disturbance_rejection = (
+        _audit_disturbance_rejection(
+            actor=actor,
+            sim=sim,
+            eval_sub=eval_sub,
+            reward_artifact=reward_artifact,
+            primary_seq_scorer=seq_scorer,
+            cross_seq_scorer=cross_seq_scorer,
+            cross_seq_histories=cross_seq_hists_for_dist,
+            sequence_lcb_beta=sequence_lcb_beta,
+            max_episodes=min(48, bag_count),
+            seed=seed + 60,
+        )
+        if run_disturbance_audit
+        else None
+    )
+
     cpu_parity = CpuParityAudit(
         artifact_bytes=artifact_bytes,
         load_ms=load_ms,
@@ -1355,6 +2136,9 @@ def audit_neubay_policy(
         eval_metrics=eval_metrics,
         warm_ablation=warm_ablation,
         cpu_parity=cpu_parity,
+        cross_family_judge=cross_family_judge,
+        disturbance_rejection=disturbance_rejection,
+        coarse_soup_style_responses=coarse_soup_rows,
     )
     return NeubayPolicyAuditReport(
         training_steps=actor_artifact.training_steps,
@@ -1366,6 +2150,8 @@ def audit_neubay_policy(
         style_responses=tuple(style_rows),
         coarse_soup_style_responses=tuple(coarse_soup_rows),
         sequential_bags=tuple(seq_rows),
+        cross_family_judge=cross_family_judge,
+        disturbance_rejection=disturbance_rejection,
         cpu_parity=cpu_parity,
         gates=gates,
     )
@@ -1424,7 +2210,9 @@ def audit_sequence_preference_reward(
     oof_metrics: PreferenceRewardEvalMetrics | None = None,
     episodes: Sequence[HydraulicTrainingEpisode] | None = None,
     rated_shots: Sequence[RatedPreferenceShot] | None = None,
+    preference_pairs: Sequence[BeanPreferencePair] | None = None,
     lcb_beta: float | None = None,
+    device: str = "auto",
     artifact_bytes: int = 0,
     load_ms: float = 0.0,
 ) -> SequencePreferenceRewardAuditReport:
@@ -1628,11 +2416,25 @@ def audit_sequence_preference_reward(
         max_abs_diff_vs_pytorch=max_diff,
         antisymmetry_max_err=anti_err,
     )
+    archetype_comp = (
+        _compute_sequence_archetype_competence(
+            ensemble,
+            episodes,
+            rated_shots,
+            preference_pairs,
+            lcb_beta=beta,
+            device=device,
+        )
+        if (episodes and rated_shots)
+        else ()
+    )
+
     gates = evaluate_sequence_reward_gates(
         oof_metrics=oof_metrics,
         taste_sanity=taste_sanity,
         cpu_parity=cpu_parity,
         local_override_checks=override_checks,
+        archetype_competence=archetype_comp,
     )
     return SequencePreferenceRewardAuditReport(
         ensemble_size=ensemble.ensemble_size,
@@ -1641,4 +2443,5 @@ def audit_sequence_preference_reward(
         cpu_parity=cpu_parity,
         gates=gates,
         local_override_checks=tuple(override_checks),
+        archetype_competence=archetype_comp,
     )

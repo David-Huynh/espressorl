@@ -174,10 +174,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         ld_ms = (time.perf_counter() - t_ld) * 1000.0
         assert reloaded is not None
         all_rated_shots = [s for src in sources for s in src.load_rated_shots()]
+        all_pref_pairs = [p for src in sources for p in src.load_preference_pairs()]
         audit_rep = audit_preference_reward(
             reloaded,
             oof_metrics=report.metrics,
             rated_shots=all_rated_shots,
+            preference_pairs=all_pref_pairs,
             artifact_bytes=args.out.stat().st_size if args.out.is_file() else 0,
             load_ms=ld_ms,
         )
