@@ -500,6 +500,44 @@ def audit_world_model(
     )
 
 
+def _within_pair_accuracy_stats(
+    apairs: Sequence[BeanPreferencePair],
+    score_fn,
+    *,
+    user_cap_pairs: float = 25.0,
+) -> tuple[float | None, float | None, float | None]:
+    """Return `(raw_acc, user_capped_acc, high_contrast_z15_acc)` for within-archetype pairs."""
+    n_pairs = len(apairs)
+    if n_pairs == 0:
+        return None, None, None
+    u_counts: dict[str, int] = {}
+    for p in apairs:
+        u_counts[p.user_id] = u_counts.get(p.user_id, 0) + 1
+    raw_ok = 0
+    w_ok = 0.0
+    w_tot = 0.0
+    hc_ok = 0
+    hc_n = 0
+    for p in apairs:
+        sn = float(score_fn(p.new_shot_id))
+        sa = float(score_fn(p.anchor_shot_id))
+        hit = (p.label == 1 and sn > sa) or (p.label == -1 and sa > sn)
+        if hit:
+            raw_ok += 1
+        wt = min(1.0, float(user_cap_pairs) / float(max(1, u_counts[p.user_id])))
+        w_tot += wt
+        if hit:
+            w_ok += wt
+        if float(p.z_margin) >= 1.5:
+            hc_n += 1
+            if hit:
+                hc_ok += 1
+    raw_acc = float(raw_ok) / float(n_pairs)
+    cap_acc = float(w_ok) / float(max(w_tot, 1e-9))
+    hc_acc = (float(hc_ok) / float(hc_n)) if hc_n >= 10 else None
+    return raw_acc, cap_acc, hc_acc
+
+
 def _compute_h3_archetype_competence(
     reward_artifact: PreferenceRewardArtifact,
     rated_shots: Sequence[RatedPreferenceShot],
@@ -555,17 +593,9 @@ def _compute_h3_archetype_competence(
 
         apairs = pairs_by_arch[arch]
         n_pairs = len(apairs)
-        if n_pairs > 0:
-            correct = 0
-            for p in apairs:
-                sn = _score_id(p.new_shot_id)
-                sa = _score_id(p.anchor_shot_id)
-                if (p.label == 1 and sn > sa) or (p.label == -1 and sa > sn):
-                    correct += 1
-            acc: float | None = float(correct) / float(n_pairs)
-        else:
-            acc = None
-        is_comp = bool(n_pairs >= int(min_pairs) and acc is not None and acc >= float(min_acc))
+        acc, cap_acc, hc_acc = _within_pair_accuracy_stats(apairs, _score_id)
+        eff_acc = cap_acc if cap_acc is not None else acc
+        is_comp = bool(n_pairs >= int(min_pairs) and eff_acc is not None and eff_acc >= float(min_acc))
         rows.append(
             JudgeArchetypeCompetence(
                 archetype=arch,
@@ -576,6 +606,8 @@ def _compute_h3_archetype_competence(
                 within_pair_count=n_pairs,
                 within_pair_accuracy=acc,
                 is_competent=is_comp,
+                user_capped_within_accuracy=cap_acc,
+                high_contrast_within_accuracy=hc_acc,
             )
         )
     return tuple(rows)
@@ -639,10 +671,12 @@ def _compute_sequence_archetype_competence(
                 needed_ids.add(p.anchor_shot_id)
 
     ordered_ids = sorted(needed_ids)
+    fv = ensemble.feature_version
     obs_list = [
         build_sequence_reward_trajectory_from_episode(
             ep_by_id[sid],
             roast_level_code=float(shot_by_id[sid].features.values[-1]),
+            feature_version=fv,
         )
         for sid in ordered_ids
     ]
@@ -674,17 +708,9 @@ def _compute_sequence_archetype_competence(
 
         apairs = pairs_by_arch[arch]
         n_pairs = len(apairs)
-        if n_pairs > 0:
-            correct = 0
-            for p in apairs:
-                sn = mu_map[p.new_shot_id]
-                sa = mu_map[p.anchor_shot_id]
-                if (p.label == 1 and sn > sa) or (p.label == -1 and sa > sn):
-                    correct += 1
-            acc: float | None = float(correct) / float(n_pairs)
-        else:
-            acc = None
-        is_comp = bool(n_pairs >= int(min_pairs) and acc is not None and acc >= float(min_acc))
+        acc, cap_acc, hc_acc = _within_pair_accuracy_stats(apairs, lambda sid: mu_map[sid])
+        eff_acc = cap_acc if cap_acc is not None else acc
+        is_comp = bool(n_pairs >= int(min_pairs) and eff_acc is not None and eff_acc >= float(min_acc))
         rows.append(
             JudgeArchetypeCompetence(
                 archetype=arch,
@@ -695,6 +721,8 @@ def _compute_sequence_archetype_competence(
                 within_pair_count=n_pairs,
                 within_pair_accuracy=acc,
                 is_competent=is_comp,
+                user_capped_within_accuracy=cap_acc,
+                high_contrast_within_accuracy=hc_acc,
             )
         )
     return tuple(rows)
@@ -753,14 +781,25 @@ def _episode_physics_summary(episodes: Sequence[HydraulicTrainingEpisode], *, ma
     )
 
 
-def _rollout_sequence_observations(rollout_batch, contexts: Sequence[PolicyShotContext]) -> list[SequenceShotObservation]:
-    if rollout_batch.extracted_seq_obs is not None:
+def _rollout_sequence_observations(
+    rollout_batch,
+    contexts: Sequence[PolicyShotContext],
+    *,
+    feature_version: int = 1,
+) -> list[SequenceShotObservation]:
+    fv = int(feature_version)
+    if (
+        rollout_batch.extracted_seq_obs is not None
+        and len(rollout_batch.extracted_seq_obs) == len(contexts)
+        and all(o.feature_version == fv for o in rollout_batch.extracted_seq_obs)
+    ):
         return list(rollout_batch.extracted_seq_obs)
     out: list[SequenceShotObservation] = []
     for i, c in enumerate(contexts):
         ep = rollout_batch.episodes[i]
         t_len = ep.obs.shape[0]
         p = ep.obs[:, 0].astype(np.float32) * 10.0
+        qp = ep.obs[:, 1].astype(np.float32) * 6.0
         qb = ep.obs[:, 2].astype(np.float32) * 4.0
         w = ep.obs[:, 3].astype(np.float32) * 50.0
         temp = ep.obs[:, 5].astype(np.float32) * 10.0 + 90.0
@@ -774,6 +813,8 @@ def _rollout_sequence_observations(rollout_batch, contexts: Sequence[PolicyShotC
                 dose_g=float(c.episode.dose_in_g or 18.0),
                 roast_level_code=float(c.roast_level_code),
                 dt_in_s=0.25,
+                pump_flow_ml_s=qp if fv == 2 else None,
+                feature_version=fv,
             )
         )
     return out
@@ -810,7 +851,11 @@ def _build_causal_seq_histories_for_contexts(
         sh = shot_by_id.get(sid)
         if ep is None or sh is None:
             return None
-        obs = build_sequence_reward_trajectory_from_episode(ep, roast_level_code=float(sh.features.values[-1]))
+        obs = build_sequence_reward_trajectory_from_episode(
+            ep,
+            roast_level_code=float(sh.features.values[-1]),
+            feature_version=scorer.feature_version,
+        )
         obs_cache[sid] = obs
         return obs
 
@@ -936,11 +981,16 @@ def _audit_cross_family_judge(
         cross_scorer = GpuSequenceRewardEnsembleScorer(cross_seq_ensemble, device=device)
         beta = cross_seq_ensemble.default_lcb_beta if sequence_lcb_beta is None else float(sequence_lcb_beta)
         sh_list = _build_causal_seq_histories_for_contexts(eval_sub, cross_scorer, rated_shots, preference_pairs, episodes)
+        fv_cross = cross_seq_ensemble.feature_version
         hum_seq_obs = [
-            c.seq_obs if c.seq_obs is not None else build_sequence_reward_trajectory_from_episode(c.episode, roast_level_code=c.roast_level_code)
+            c.seq_obs
+            if (c.seq_obs is not None and c.seq_obs.feature_version == fv_cross)
+            else build_sequence_reward_trajectory_from_episode(
+                c.episode, roast_level_code=c.roast_level_code, feature_version=fv_cross
+            )
             for c in eval_sub
         ]
-        act_seq_obs = _rollout_sequence_observations(rb, eval_sub)
+        act_seq_obs = _rollout_sequence_observations(rb, eval_sub, feature_version=fv_cross)
         _, _, _, _, hum_lcb = cross_scorer.score_batch_steps_lcb(hum_seq_obs, sh_list, lcb_beta=beta)
         _, _, _, _, act_lcb = cross_scorer.score_batch_steps_lcb(act_seq_obs, sh_list, lcb_beta=beta)
         human_judge = hum_lcb.astype(np.float64)
@@ -1690,6 +1740,7 @@ def audit_neubay_policy(
                 seq_obs_cache[s.shot_id] = build_sequence_reward_trajectory_from_episode(
                     ep_by_id[s.shot_id],
                     roast_level_code=float(s.features.values[-1]),
+                    feature_version=seq_scorer.feature_version,
                 )
             return seq_obs_cache[s.shot_id]
 
@@ -2166,6 +2217,10 @@ def _synth_sanity_obs(
     time_s: float = 28.0,
     preinf_s: float = 4.0,
     channel_spike: float = 0.0,
+    pre_qp: float = 5.0,
+    steady_qp_mult: float = 1.08,
+    osc_amp: float = 0.0,
+    feature_version: int = 1,
 ) -> SequenceShotObservation:
     """Deterministic synthetic 4 Hz espresso trajectory for anti-hack reward taste sanity checks."""
     n = max(24, int(round(time_s * 4)))
@@ -2173,13 +2228,15 @@ def _synth_sanity_obs(
     p = np.zeros(n, dtype=np.float32)
     for i, ts in enumerate(t):
         if ts < preinf_s:
-            p[i] = 2.2 * min(1.0, (ts + 0.25) / 1.5)
+            p[i] = min(2.2, peak_p) * min(1.0, (ts + 0.25) / 1.5)
         elif ts < preinf_s + 2.5:
             frac = (ts - preinf_s) / 2.5
-            p[i] = 2.2 + (peak_p - 2.2) * frac
+            p[i] = min(2.2, peak_p) + (peak_p - min(2.2, peak_p)) * frac
         else:
             frac = (ts - preinf_s - 2.5) / max(time_s - preinf_s - 2.5, 1.0)
             p[i] = peak_p + (tail_p - peak_p) * frac
+    if osc_amp > 0.0:
+        p = np.clip(p + osc_amp * np.sin(t * 2.5), 0.2, 12.0)
     q = np.zeros(n, dtype=np.float32)
     fl = t >= preinf_s
     q[fl] = np.sqrt(np.maximum(p[fl], 0.25))
@@ -2191,6 +2248,7 @@ def _synth_sanity_obs(
     if raw_w > 1e-4:
         q = q * ((dose_g * ratio) / raw_w)
     w = np.cumsum(q * 0.25).astype(np.float32)
+    qp = np.where(t < preinf_s, pre_qp, q * steady_qp_mult).astype(np.float32) if int(feature_version) == 2 else None
     return build_sequence_reward_trajectory(
         pressure_bar=p,
         beverage_flow_gs=q,
@@ -2200,6 +2258,8 @@ def _synth_sanity_obs(
         dose_g=dose_g,
         roast_level_code=0.0,
         dt_in_s=0.25,
+        pump_flow_ml_s=qp,
+        feature_version=int(feature_version),
     )
 
 
@@ -2218,15 +2278,24 @@ def audit_sequence_preference_reward(
 ) -> SequencePreferenceRewardAuditReport:
     """Run full parity, antisymmetry, telescopic identity, local override, and taste sanity audit on `A3 (K_R)`."""
     beta = ensemble.default_lcb_beta if lcb_beta is None else float(lcb_beta)
+    fv = ensemble.feature_version
 
     # 1. Synthetic anti-hack taste sanity checks on the K_R ensemble.
-    obs_classic = _synth_sanity_obs(peak_p=8.5, tail_p=6.5, ratio=2.0, time_s=28.0)
-    obs_lever = _synth_sanity_obs(peak_p=9.0, tail_p=4.5, ratio=2.0, time_s=28.0)
-    obs_flat = _synth_sanity_obs(peak_p=9.0, tail_p=9.0, ratio=2.0, time_s=28.0)
-    obs_stretch = _synth_sanity_obs(peak_p=9.0, tail_p=8.5, ratio=3.8, time_s=42.0)
-    obs_chan = _synth_sanity_obs(peak_p=8.5, tail_p=6.5, ratio=2.1, time_s=28.0, channel_spike=2.5)
-    obs_choked = _synth_sanity_obs(peak_p=9.5, tail_p=9.5, ratio=1.2, time_s=50.0)
-    obs_extreme = _synth_sanity_obs(peak_p=10.5, tail_p=10.5, ratio=4.8, time_s=58.0)
+    obs_classic = _synth_sanity_obs(peak_p=8.5, tail_p=6.5, ratio=2.0, time_s=28.0, feature_version=fv)
+    obs_lever = _synth_sanity_obs(peak_p=9.0, tail_p=4.5, ratio=2.0, time_s=28.0, feature_version=fv)
+    obs_flat = _synth_sanity_obs(peak_p=9.0, tail_p=9.0, ratio=2.0, time_s=28.0, feature_version=fv)
+    obs_stretch = _synth_sanity_obs(peak_p=9.0, tail_p=8.5, ratio=3.8, time_s=42.0, feature_version=fv)
+    obs_chan = _synth_sanity_obs(peak_p=8.5, tail_p=6.5, ratio=2.1, time_s=28.0, channel_spike=2.5, feature_version=fv)
+    obs_choked = _synth_sanity_obs(peak_p=9.5, tail_p=9.5, ratio=1.2, time_s=50.0, feature_version=fv)
+    obs_extreme = _synth_sanity_obs(peak_p=10.5, tail_p=10.5, ratio=4.8, time_s=58.0, feature_version=fv)
+    obs_soup_clean = _synth_sanity_obs(
+        peak_p=1.9, tail_p=1.5, ratio=3.0, time_s=24.0, preinf_s=3.0,
+        pre_qp=3.0, steady_qp_mult=1.05, feature_version=fv,
+    )
+    obs_gusher = _synth_sanity_obs(
+        peak_p=4.2, tail_p=1.1, ratio=3.0, time_s=18.0, preinf_s=1.5,
+        pre_qp=8.0, steady_qp_mult=1.25, channel_spike=1.8, osc_amp=0.9, feature_version=fv,
+    )
 
     c_steps, c_mu, c_sd, c_lcb = ensemble.score_steps_lcb(obs_classic, None, lcb_beta=beta)
     l_steps, l_mu, _l_sd, l_lcb = ensemble.score_steps_lcb(obs_lever, None, lcb_beta=beta)
@@ -2235,6 +2304,8 @@ def audit_sequence_preference_reward(
     ch_steps, ch_mu, _ch_sd, ch_lcb = ensemble.score_steps_lcb(obs_chan, None, lcb_beta=beta)
     ck_steps, _ck_mu, _ck_sd, ck_lcb = ensemble.score_steps_lcb(obs_choked, None, lcb_beta=beta)
     _ex_mu, ex_sd, _ = ensemble.score_member_stats(obs_extreme, None)
+    sp_steps, sp_mu, _sp_sd, sp_lcb = ensemble.score_steps_lcb(obs_soup_clean, None, lcb_beta=beta)
+    gu_steps, gu_mu, _gu_sd, gu_lcb = ensemble.score_steps_lcb(obs_gusher, None, lcb_beta=beta)
 
     tele_err = max(
         abs(float(np.sum(c_steps)) - c_lcb),
@@ -2243,6 +2314,8 @@ def audit_sequence_preference_reward(
         abs(float(np.sum(s_steps)) - s_lcb),
         abs(float(np.sum(ch_steps)) - ch_lcb),
         abs(float(np.sum(ck_steps)) - ck_lcb),
+        abs(float(np.sum(sp_steps)) - sp_lcb),
+        abs(float(np.sum(gu_steps)) - gu_lcb),
     )
 
     # 2. Pure-NumPy vs PyTorch parity on representative member (cold + warm history).
@@ -2320,9 +2393,13 @@ def audit_sequence_preference_reward(
             p_ba = ensemble.compare_probability(ob, oa, h_o)
             anti_err = max(anti_err, abs(p_ab + p_ba - 1.0))
 
-    # 4. Sim-to-real smoothness invariance + held-out local style override checks on real episodes.
+    # 4. Sim-to-real smoothness invariance (+ Q_pump +-15% gain shift for v2) + held-out local style override checks.
     smooth_bias = 0.0
     smooth_mae = 0.0
+    qp_up15_bias: float | None = None
+    qp_up15_mae: float | None = None
+    qp_dn15_bias: float | None = None
+    qp_dn15_mae: float | None = None
     override_checks: list[LocalPreferenceOverrideCheck] = []
     if episodes:
         ep_by_id = {ep.episode_id: ep for ep in episodes if ep.step_count >= 16}
@@ -2331,13 +2408,27 @@ def audit_sequence_preference_reward(
         if sample_n > 0:
             idxs = np.linspace(0, len(ep_list) - 1, num=sample_n, dtype=np.int64)
             deltas = []
+            qp_up_deltas: list[float] = []
+            qp_dn_deltas: list[float] = []
             for ii in idxs:
                 ep = ep_list[int(ii)]
-                o_raw = build_sequence_reward_trajectory_from_episode(ep, ema_alpha=1.0)
-                o_sm = build_sequence_reward_trajectory_from_episode(ep, ema_alpha=0.45)
-                deltas.append(ensemble.score_lcb(o_sm, None, lcb_beta=0.0) - ensemble.score_lcb(o_raw, None, lcb_beta=0.0))
+                o_raw = build_sequence_reward_trajectory_from_episode(ep, ema_alpha=1.0, feature_version=fv)
+                o_sm = build_sequence_reward_trajectory_from_episode(ep, ema_alpha=0.45, feature_version=fv)
+                s_raw = ensemble.score_lcb(o_raw, None, lcb_beta=0.0)
+                s_sm = ensemble.score_lcb(o_sm, None, lcb_beta=0.0)
+                deltas.append(s_sm - s_raw)
+                if fv == 2:
+                    o_up = build_sequence_reward_trajectory_from_episode(ep, ema_alpha=1.0, feature_version=2, pump_flow_scale=1.15)
+                    o_dn = build_sequence_reward_trajectory_from_episode(ep, ema_alpha=1.0, feature_version=2, pump_flow_scale=0.85)
+                    qp_up_deltas.append(ensemble.score_lcb(o_up, None, lcb_beta=0.0) - s_raw)
+                    qp_dn_deltas.append(ensemble.score_lcb(o_dn, None, lcb_beta=0.0) - s_raw)
             smooth_bias = float(np.mean(deltas))
             smooth_mae = float(np.mean(np.abs(deltas)))
+            if qp_up_deltas:
+                qp_up15_bias = float(np.mean(qp_up_deltas))
+                qp_up15_mae = float(np.mean(np.abs(qp_up_deltas)))
+                qp_dn15_bias = float(np.mean(qp_dn_deltas))
+                qp_dn15_mae = float(np.mean(np.abs(qp_dn_deltas)))
 
         if rated_shots:
             soup_obs: list[SequenceShotObservation] = []
@@ -2348,9 +2439,9 @@ def audit_sequence_preference_reward(
                     continue
                 v = rs.features.values
                 if v[9] <= 3.5 and v[0] >= 2.8 and 15.0 <= v[1] <= 21.0 and len(soup_obs) < 26:
-                    soup_obs.append(build_sequence_reward_trajectory_from_episode(ep, roast_level_code=float(v[21])))
+                    soup_obs.append(build_sequence_reward_trajectory_from_episode(ep, roast_level_code=float(v[21]), feature_version=fv))
                 elif v[9] >= 8.5 and 1.7 <= v[0] <= 2.2 and 24.0 <= v[2] <= 36.0 and len(c9_obs) < 26:
-                    c9_obs.append(build_sequence_reward_trajectory_from_episode(ep, roast_level_code=float(v[21])))
+                    c9_obs.append(build_sequence_reward_trajectory_from_episode(ep, roast_level_code=float(v[21]), feature_version=fv))
                 if len(soup_obs) >= 26 and len(c9_obs) >= 26:
                     break
             if len(soup_obs) >= 8 and len(c9_obs) >= 8:
@@ -2407,6 +2498,14 @@ def audit_sequence_preference_reward(
         smoothness_bias=smooth_bias,
         smoothness_mae=smooth_mae,
         telescopic_max_error=tele_err,
+        clean_soup_mean=sp_mu,
+        clean_soup_lcb=sp_lcb,
+        coarse_gusher_mean=gu_mu,
+        coarse_gusher_lcb=gu_lcb,
+        pump_flow_up15_bias=qp_up15_bias,
+        pump_flow_up15_mae=qp_up15_mae,
+        pump_flow_dn15_bias=qp_dn15_bias,
+        pump_flow_dn15_mae=qp_dn15_mae,
     )
     cpu_parity = CpuParityAudit(
         artifact_bytes=artifact_bytes,

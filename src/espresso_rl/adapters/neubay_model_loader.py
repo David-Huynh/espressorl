@@ -29,6 +29,7 @@ from espresso_rl.domain.preference_reward import PreferenceRewardArtifact
 from espresso_rl.domain.sequence_preference_reward import (
     SEQ_REWARD_ENSEMBLE_FORMAT,
     SEQ_REWARD_FORMAT,
+    SEQ_REWARD_SUPPORTED_FORMATS,
     SequencePreferenceRewardArtifact,
     SequencePreferenceRewardEnsembleArtifact,
 )
@@ -81,7 +82,7 @@ def _load_encoder_file(
         fmt = data.get("format")
         if fmt == SEQ_REWARD_ENSEMBLE_FORMAT:
             return None, SequencePreferenceRewardEnsembleArtifact.from_dict(data).representative_member, len(raw)
-        if fmt == SEQ_REWARD_FORMAT:
+        if fmt in SEQ_REWARD_SUPPORTED_FORMATS:
             return None, SequencePreferenceRewardArtifact.from_dict(data), len(raw)
         return PreferenceRewardArtifact.from_dict(data), None, len(raw)
     if len(raw) < 4:

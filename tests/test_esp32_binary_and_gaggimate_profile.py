@@ -629,6 +629,67 @@ class Esp32BinaryCodecAndGaggimateProfileTests(unittest.TestCase):
             finally:
                 sys.path.remove(str(export_dir))
 
+    def test_a3e1_v2_causal_tcn_binary_roundtrip_signing_and_tamper_rejection(self) -> None:
+        import torch
+        from espresso_rl.domain.sequence_preference_reward import (
+            SEQ_REWARD_ENCODER_TCN,
+            SEQ_REWARD_V2_FORMAT,
+            SEQ_REWARD_V2_IN_DIM,
+            SEQ_REWARD_V2_TERM_DIM,
+            SequenceHistoricalPreferenceObservation,
+            SequencePreferenceHistory,
+            build_sequence_reward_trajectory,
+        )
+        from espresso_rl.optimizers.sequence_preference_reward_trainer import CausalTcnRbRLModel
+
+        torch.manual_seed(99)
+        tcn_art = CausalTcnRbRLModel(step_hidden_dim=12, emb_dim=8, phi_hidden_dim=16, dropout=0.0).to_artifact(temperature=1.5)
+        seed, pub = generate_keypair()
+        _, wrong_pub = generate_keypair()
+
+        raw = encode_sequence_reward_bin(tcn_art, signing_seed=seed)
+        decoded = decode_sequence_reward_bin(raw, public_key=pub, require_signature=True)
+        self.assertEqual(decoded.format, SEQ_REWARD_V2_FORMAT)
+        self.assertEqual(decoded.encoder_type, SEQ_REWARD_ENCODER_TCN)
+        self.assertEqual(decoded.in_dim, SEQ_REWARD_V2_IN_DIM)
+        self.assertEqual(decoded.term_dim, SEQ_REWARD_V2_TERM_DIM)
+        self.assertEqual(decoded.feature_version, 2)
+
+        n = 48
+        t = np.arange(n, dtype=np.float32) * 0.25
+        p = np.where(t < 3.0, 1.8, 2.1).astype(np.float32)
+        q = np.where(t < 3.0, 0.0, 2.2).astype(np.float32)
+        w = np.cumsum(q * 0.25).astype(np.float32)
+        qp = np.where(t < 3.0, 3.2, 2.4).astype(np.float32)
+        obs1 = build_sequence_reward_trajectory(
+            pressure_bar=p, beverage_flow_gs=q, weight_g=w,
+            temperature_c=np.full(n, 93.0, dtype=np.float32),
+            valve_open=np.ones(n, dtype=np.bool_), dose_g=18.0,
+            pump_flow_ml_s=qp, feature_version=2,
+        )
+        obs2 = build_sequence_reward_trajectory(
+            pressure_bar=p * 3.5, beverage_flow_gs=q * 0.7, weight_g=w * 0.7,
+            temperature_c=np.full(n, 93.0, dtype=np.float32),
+            valve_open=np.ones(n, dtype=np.bool_), dose_g=18.0,
+            pump_flow_ml_s=qp * 0.8, feature_version=2,
+        )
+        hist = SequencePreferenceHistory(
+            comparisons=(SequenceHistoricalPreferenceObservation(obs1, obs2, 1.0),),
+            prior_shot_observations=(obs1, obs2),
+        )
+        self.assertAlmostEqual(tcn_art.score(obs1, hist), decoded.score(obs1, hist), places=5)
+        np.testing.assert_allclose(tcn_art.encode_embedding(obs1, hist), decoded.encode_embedding(obs1, hist), atol=1e-5)
+
+        # Tampering / wrong key / unsigned rejection.
+        with self.assertRaises(ValueError):
+            decode_sequence_reward_bin(raw, public_key=wrong_pub, require_signature=True)
+        with self.assertRaises(ValueError):
+            decode_sequence_reward_bin(encode_sequence_reward_bin(tcn_art), public_key=pub, require_signature=True)
+        corrupted = bytearray(raw)
+        corrupted[len(corrupted) // 2] ^= 0x40
+        with self.assertRaises(ValueError):
+            decode_sequence_reward_bin(bytes(corrupted), public_key=pub, require_signature=True)
+
 
 if __name__ == "__main__":
     unittest.main()

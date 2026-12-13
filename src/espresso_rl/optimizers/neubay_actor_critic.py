@@ -975,10 +975,12 @@ class NeubayClosedLoopSimulator:
         rec_act = torch.zeros((b, max_steps, act_dim), device=dev, dtype=torch.float32)
         rec_p_t = torch.zeros((b, max_steps + 1), device=dev, dtype=torch.float32)
         rec_pt_t = torch.zeros((b, max_steps + 1), device=dev, dtype=torch.float32)
+        rec_qp_t = torch.zeros((b, max_steps + 1), device=dev, dtype=torch.float32)
         rec_qb_t = torch.zeros((b, max_steps + 1), device=dev, dtype=torch.float32)
         rec_w_t = torch.zeros((b, max_steps + 1), device=dev, dtype=torch.float32)
         rec_p_t[:, 0] = cur_p
         rec_pt_t[:, 0] = prev_p_cmd
+        rec_qp_t[:, 0] = cur_qp
         rec_qb_t[:, 0] = cur_qb
         rec_w_t[:, 0] = cur_w
         rec_pc_t = torch.zeros((b, max_steps), device=dev, dtype=torch.float32) if return_executed_actions else None
@@ -1276,6 +1278,7 @@ class NeubayClosedLoopSimulator:
 
             rec_p_t[:, t + 1] = cur_p
             rec_pt_t[:, t + 1] = cmd_p_wm
+            rec_qp_t[:, t + 1] = cur_qp
             rec_qb_t[:, t + 1] = cur_qb
             rec_w_t[:, t + 1] = cur_w
 
@@ -1292,6 +1295,7 @@ class NeubayClosedLoopSimulator:
         # Single bulk GPU->CPU transfer after rollout finishes.
         rec_p = rec_p_t.cpu().numpy()
         rec_pt = rec_pt_t.cpu().numpy()
+        rec_qp = rec_qp_t.cpu().numpy()
         rec_qb = rec_qb_t.cpu().numpy()
         rec_w = rec_w_t.cpu().numpy()
         end_step = end_step_t.cpu().numpy()
@@ -1347,6 +1351,8 @@ class NeubayClosedLoopSimulator:
             z_vec = standardize_reward_features(feat22.as_array()[None, :], self._med, self._sc)[0]
 
             if use_seq_rm:
+                assert self.sequence_reward_scorer is not None
+                fv = self.sequence_reward_scorer.feature_version
                 sim_obs = build_sequence_reward_trajectory(
                     pressure_bar=p_arr,
                     beverage_flow_gs=qb_arr,
@@ -1356,6 +1362,8 @@ class NeubayClosedLoopSimulator:
                     dose_g=dose_i,
                     roast_level_code=c.roast_level_code,
                     dt_in_s=dt_s,
+                    pump_flow_ml_s=rec_qp[i, :n_pts] if fv == 2 else None,
+                    feature_version=fv,
                 )
                 seq_obs_batch.append(sim_obs)
                 seq_hist_batch.append(score_seq_histories[i] if score_seq_histories is not None else c.seq_history_cache)
@@ -2340,8 +2348,9 @@ def sample_bracketed_training_context(
         prior_feats.append(w_feat)
         prior_feats.append(l_feat)
         if sequence_reward_scorer is not None:
-            wo = w_ctx.seq_obs if w_ctx.seq_obs is not None else build_sequence_reward_trajectory_from_episode(w_ctx.episode, roast_level_code=w_ctx.roast_level_code)
-            lo = l_ctx.seq_obs if l_ctx.seq_obs is not None else build_sequence_reward_trajectory_from_episode(l_ctx.episode, roast_level_code=l_ctx.roast_level_code)
+            fv_pair = sequence_reward_scorer.feature_version
+            wo = w_ctx.seq_obs if (w_ctx.seq_obs is not None and w_ctx.seq_obs.feature_version == fv_pair) else build_sequence_reward_trajectory_from_episode(w_ctx.episode, roast_level_code=w_ctx.roast_level_code, feature_version=fv_pair)
+            lo = l_ctx.seq_obs if (l_ctx.seq_obs is not None and l_ctx.seq_obs.feature_version == fv_pair) else build_sequence_reward_trajectory_from_episode(l_ctx.episode, roast_level_code=l_ctx.roast_level_code, feature_version=fv_pair)
             seq_obs_list.append(SequenceHistoricalPreferenceObservation(wo, lo, confidence=conf))
             seq_prior_obs.append(wo)
             seq_prior_obs.append(lo)
@@ -2545,7 +2554,8 @@ class NeubayActorCriticTrainer:
             if ep.next_shot_obs0 is None:
                 c = train_contexts[idx]
                 if cfg.use_sequence_history_encoder and seq_scorer is not None:
-                    real_obs = c.seq_obs if c.seq_obs is not None else build_sequence_reward_trajectory_from_episode(c.episode, roast_level_code=c.roast_level_code)
+                    fv_real = seq_scorer.feature_version
+                    real_obs = c.seq_obs if (c.seq_obs is not None and c.seq_obs.feature_version == fv_real) else build_sequence_reward_trajectory_from_episode(c.episode, roast_level_code=c.roast_level_code, feature_version=fv_real)
                     next_sh = advance_stationary_sequence_history(
                         c.seq_history_cache,
                         real_obs,

@@ -124,7 +124,11 @@ def extract_shot_record_reward_features(shot: ShotRecord) -> RewardShotFeatures 
         return None
 
 
-def extract_shot_record_sequence_observation(shot: ShotRecord) -> SequenceShotObservation | None:
+def extract_shot_record_sequence_observation(
+    shot: ShotRecord,
+    *,
+    feature_version: int = 1,
+) -> SequenceShotObservation | None:
     """Extract a canonical 2 Hz `SequenceShotObservation` from a stored `ShotRecord` for A3 encoding."""
     seq = shot.fixed_cadence_sequence
     if seq is None or seq.step_count < 4:
@@ -134,6 +138,7 @@ def extract_shot_record_sequence_observation(shot: ShotRecord) -> SequenceShotOb
         return None
     dt_s = float(seq.sample_interval_ms) / 1000.0
     elapsed_s = np.arange(seq.step_count, dtype=np.float64) * dt_s
+    fv = int(feature_version)
     try:
         return extract_sequence_reward_observation(
             elapsed_s=elapsed_s,
@@ -144,6 +149,8 @@ def extract_shot_record_sequence_observation(shot: ShotRecord) -> SequenceShotOb
             valve_open=seq.valve_open.astype(bool),
             dose_g=dose_g,
             roast_level_code=0.0,
+            pump_flow_ml_s=seq.pump_flow_ml_s if fv == 2 else None,
+            feature_version=fv,
         )
     except ValueError:
         return None
@@ -271,7 +278,7 @@ class LiveAssistPolicyService:
 
     def _shot_has_usable_telemetry(self, shot: ShotRecord) -> bool:
         if self._seq_encoder is not None:
-            return extract_shot_record_sequence_observation(shot) is not None
+            return extract_shot_record_sequence_observation(shot, feature_version=self._seq_encoder.feature_version) is not None
         return extract_shot_record_reward_features(shot) is not None
 
     def build_stage2_preference_request(
@@ -474,7 +481,11 @@ class LiveAssistPolicyService:
             for sid in (comp.winner_shot_id, comp.loser_shot_id):
                 if sid not in obs_by_shot:
                     record = self._shots.get(sid)
-                    obs = extract_shot_record_sequence_observation(record) if record is not None else None
+                    obs = (
+                        extract_shot_record_sequence_observation(record, feature_version=self._seq_encoder.feature_version)
+                        if record is not None
+                        else None
+                    )
                     if obs is not None:
                         obs_by_shot[sid] = obs
             w_obs = obs_by_shot.get(comp.winner_shot_id)

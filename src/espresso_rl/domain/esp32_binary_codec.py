@@ -52,8 +52,16 @@ from espresso_rl.domain.preference_reward import (
 )
 from espresso_rl.domain.profile import PUMP_TARGET_MODE_FLOW, PUMP_TARGET_MODE_PRESSURE
 from espresso_rl.domain.sequence_preference_reward import (
+    SEQ_REWARD_ENCODER_MLP,
+    SEQ_REWARD_ENCODER_TCN,
+    SEQ_REWARD_FORMAT,
     SEQ_REWARD_IN_DIM,
+    SEQ_REWARD_TCN_DILATION2,
+    SEQ_REWARD_TCN_KERNEL_SIZE,
     SEQ_REWARD_TERM_DIM,
+    SEQ_REWARD_V2_FORMAT,
+    SEQ_REWARD_V2_IN_DIM,
+    SEQ_REWARD_V2_TERM_DIM,
     SequenceHistoricalPreferenceObservation,
     SequencePreferenceHistory,
     SequencePreferenceRewardArtifact,
@@ -80,6 +88,7 @@ ACTOR_FLAG_INT8_PER_CHANNEL = 0x0040
 ACTOR_FLAG_ENCODER_SEQUENCE_A3 = 0x0080
 H3_FLAG_USE_LOCAL_OVERRIDE = 0x0002
 H3_FLAG_HAS_INTERACTION_PRIOR = 0x0004
+A3_FLAG_TCN_V2 = 0x0002
 
 ACTOR_QUANT_FP32 = "fp32"
 ACTOR_QUANT_INT8_PER_CHANNEL = "int8_per_channel"
@@ -91,6 +100,7 @@ ACTOR_DEEPSETS_META_STRUCT = struct.Struct("<2I")  # 8 bytes: history_set_hidden
 H3_META_STRUCT = struct.Struct("<4I5f")        # 36 bytes
 H3_INT_META_STRUCT = struct.Struct("<I")       # 4 bytes: interaction_hidden_dim
 A3_META_STRUCT = struct.Struct("<6I5f")        # 44 bytes: in_dim, term_dim, step_h, emb_d, phi_h, max_hist + 5 floats
+A3_TCN_META_STRUCT = struct.Struct("<2I")      # 8 bytes: tcn_kernel_size, tcn_dilation2 (when A3_FLAG_TCN_V2 set)
 
 MAX_ACTOR_BIN_BYTES = 2 * 1024 * 1024  # 2 MiB hard zero-trust ceiling
 MAX_H3_BIN_BYTES = 512 * 1024          # 512 KiB hard zero-trust ceiling
@@ -650,14 +660,21 @@ def encode_sequence_reward_bin(
     *,
     signing_seed: bytes | None = None,
 ) -> bytes:
-    """Serialize a validated `SequencePreferenceRewardArtifact` (`A3`) into compact little-endian `A3E1` binary."""
+    """Serialize a validated `SequencePreferenceRewardArtifact` (`v1 MLP` or `v2 Causal-TCN`) into `A3E1` binary."""
+    is_tcn = artifact.encoder_type == SEQ_REWARD_ENCODER_TCN
+    flags = A3_FLAG_TCN_V2 if is_tcn else 0
+    in_dim = int(artifact.in_dim)
+    term_dim = int(artifact.term_dim)
     h = int(artifact.step_hidden_dim)
     e = int(artifact.emb_dim)
     p_h = int(artifact.phi_hidden_dim)
-    sum_dim = 2 * h + SEQ_REWARD_TERM_DIM
+    sum_dim = 2 * h + term_dim
+    fc1_in = int(artifact.tcn_kernel_size) * in_dim if is_tcn else in_dim
+    fc2_in = int(artifact.tcn_kernel_size) * h if is_tcn else h
+
     meta = A3_META_STRUCT.pack(
-        int(SEQ_REWARD_IN_DIM),
-        int(SEQ_REWARD_TERM_DIM),
+        in_dim,
+        term_dim,
         h,
         e,
         p_h,
@@ -668,39 +685,50 @@ def encode_sequence_reward_bin(
         float(artifact.prior_strength),
         float(artifact.local_prior_decay),
     )
-    chunks = [
-        meta,
-        _pack_f32(np.asarray(artifact.step_fc1_weight, dtype=np.float32), (h, SEQ_REWARD_IN_DIM), "step_fc1_weight"),
-        _pack_f32(np.asarray(artifact.step_fc1_bias, dtype=np.float32), (h,), "step_fc1_bias"),
-        _pack_f32(np.asarray(artifact.step_ln1_weight, dtype=np.float32), (h,), "step_ln1_weight"),
-        _pack_f32(np.asarray(artifact.step_ln1_bias, dtype=np.float32), (h,), "step_ln1_bias"),
-        _pack_f32(np.asarray(artifact.step_fc2_weight, dtype=np.float32), (h, h), "step_fc2_weight"),
-        _pack_f32(np.asarray(artifact.step_fc2_bias, dtype=np.float32), (h,), "step_fc2_bias"),
-        _pack_f32(np.asarray(artifact.step_ln2_weight, dtype=np.float32), (h,), "step_ln2_weight"),
-        _pack_f32(np.asarray(artifact.step_ln2_bias, dtype=np.float32), (h,), "step_ln2_bias"),
-        _pack_f32(np.asarray(artifact.step_rew_weight, dtype=np.float32), (h,), "step_rew_weight"),
-        _pack_f32(np.asarray([float(artifact.step_rew_bias)], dtype=np.float32), (1,), "step_rew_bias"),
-        _pack_f32(np.asarray(artifact.term_fc1_weight, dtype=np.float32), (h, sum_dim), "term_fc1_weight"),
-        _pack_f32(np.asarray(artifact.term_fc1_bias, dtype=np.float32), (h,), "term_fc1_bias"),
-        _pack_f32(np.asarray(artifact.term_ln_weight, dtype=np.float32), (h,), "term_ln_weight"),
-        _pack_f32(np.asarray(artifact.term_ln_bias, dtype=np.float32), (h,), "term_ln_bias"),
-        _pack_f32(np.asarray(artifact.term_fc2_weight, dtype=np.float32), (h,), "term_fc2_weight"),
-        _pack_f32(np.asarray([float(artifact.term_fc2_bias)], dtype=np.float32), (1,), "term_fc2_bias"),
-        _pack_f32(np.asarray(artifact.base_fc_weight, dtype=np.float32), (e, sum_dim), "base_fc_weight"),
-        _pack_f32(np.asarray(artifact.base_fc_bias, dtype=np.float32), (e,), "base_fc_bias"),
-        _pack_f32(np.asarray(artifact.base_ln_weight, dtype=np.float32), (e,), "base_ln_weight"),
-        _pack_f32(np.asarray(artifact.base_ln_bias, dtype=np.float32), (e,), "base_ln_bias"),
-        _pack_f32(np.asarray(artifact.phi_fc1_weight, dtype=np.float32), (p_h, 2 * e), "phi_fc1_weight"),
-        _pack_f32(np.asarray(artifact.phi_fc1_bias, dtype=np.float32), (p_h,), "phi_fc1_bias"),
-        _pack_f32(np.asarray(artifact.phi_ln_weight, dtype=np.float32), (p_h,), "phi_ln_weight"),
-        _pack_f32(np.asarray(artifact.phi_ln_bias, dtype=np.float32), (p_h,), "phi_ln_bias"),
-        _pack_f32(np.asarray(artifact.phi_fc2_weight, dtype=np.float32), (e, p_h), "phi_fc2_weight"),
-        _pack_f32(np.asarray(artifact.phi_fc2_bias, dtype=np.float32), (e,), "phi_fc2_bias"),
-    ]
+    chunks: list[bytes] = [meta]
+    if is_tcn:
+        assert artifact.step_skip_weight is not None and artifact.step_skip_bias is not None
+        chunks.extend(
+            [
+                A3_TCN_META_STRUCT.pack(int(artifact.tcn_kernel_size), int(artifact.tcn_dilation2)),
+                _pack_f32(np.asarray(artifact.step_skip_weight, dtype=np.float32), (h, in_dim), "step_skip_weight"),
+                _pack_f32(np.asarray(artifact.step_skip_bias, dtype=np.float32), (h,), "step_skip_bias"),
+            ]
+        )
+    chunks.extend(
+        [
+            _pack_f32(np.asarray(artifact.step_fc1_weight, dtype=np.float32), (h, fc1_in), "step_fc1_weight"),
+            _pack_f32(np.asarray(artifact.step_fc1_bias, dtype=np.float32), (h,), "step_fc1_bias"),
+            _pack_f32(np.asarray(artifact.step_ln1_weight, dtype=np.float32), (h,), "step_ln1_weight"),
+            _pack_f32(np.asarray(artifact.step_ln1_bias, dtype=np.float32), (h,), "step_ln1_bias"),
+            _pack_f32(np.asarray(artifact.step_fc2_weight, dtype=np.float32), (h, fc2_in), "step_fc2_weight"),
+            _pack_f32(np.asarray(artifact.step_fc2_bias, dtype=np.float32), (h,), "step_fc2_bias"),
+            _pack_f32(np.asarray(artifact.step_ln2_weight, dtype=np.float32), (h,), "step_ln2_weight"),
+            _pack_f32(np.asarray(artifact.step_ln2_bias, dtype=np.float32), (h,), "step_ln2_bias"),
+            _pack_f32(np.asarray(artifact.step_rew_weight, dtype=np.float32), (h,), "step_rew_weight"),
+            _pack_f32(np.asarray([float(artifact.step_rew_bias)], dtype=np.float32), (1,), "step_rew_bias"),
+            _pack_f32(np.asarray(artifact.term_fc1_weight, dtype=np.float32), (h, sum_dim), "term_fc1_weight"),
+            _pack_f32(np.asarray(artifact.term_fc1_bias, dtype=np.float32), (h,), "term_fc1_bias"),
+            _pack_f32(np.asarray(artifact.term_ln_weight, dtype=np.float32), (h,), "term_ln_weight"),
+            _pack_f32(np.asarray(artifact.term_ln_bias, dtype=np.float32), (h,), "term_ln_bias"),
+            _pack_f32(np.asarray(artifact.term_fc2_weight, dtype=np.float32), (h,), "term_fc2_weight"),
+            _pack_f32(np.asarray([float(artifact.term_fc2_bias)], dtype=np.float32), (1,), "term_fc2_bias"),
+            _pack_f32(np.asarray(artifact.base_fc_weight, dtype=np.float32), (e, sum_dim), "base_fc_weight"),
+            _pack_f32(np.asarray(artifact.base_fc_bias, dtype=np.float32), (e,), "base_fc_bias"),
+            _pack_f32(np.asarray(artifact.base_ln_weight, dtype=np.float32), (e,), "base_ln_weight"),
+            _pack_f32(np.asarray(artifact.base_ln_bias, dtype=np.float32), (e,), "base_ln_bias"),
+            _pack_f32(np.asarray(artifact.phi_fc1_weight, dtype=np.float32), (p_h, 2 * e), "phi_fc1_weight"),
+            _pack_f32(np.asarray(artifact.phi_fc1_bias, dtype=np.float32), (p_h,), "phi_fc1_bias"),
+            _pack_f32(np.asarray(artifact.phi_ln_weight, dtype=np.float32), (p_h,), "phi_ln_weight"),
+            _pack_f32(np.asarray(artifact.phi_ln_bias, dtype=np.float32), (p_h,), "phi_ln_bias"),
+            _pack_f32(np.asarray(artifact.phi_fc2_weight, dtype=np.float32), (e, p_h), "phi_fc2_weight"),
+            _pack_f32(np.asarray(artifact.phi_fc2_bias, dtype=np.float32), (e,), "phi_fc2_bias"),
+        ]
+    )
     payload = b"".join(chunks)
     if HEADER_SIZE + len(payload) + ED25519_SIGNATURE_BYTES > MAX_A3_BIN_BYTES:
         raise ValueError("A3E1 binary exceeds ESP32 size budget")
-    return _wrap_envelope(magic=A3_BIN_MAGIC, flags=0, payload=payload, signing_seed=signing_seed)
+    return _wrap_envelope(magic=A3_BIN_MAGIC, flags=flags, payload=payload, signing_seed=signing_seed)
 
 
 def decode_sequence_reward_bin(
@@ -709,7 +737,7 @@ def decode_sequence_reward_bin(
     public_key: bytes | None = None,
     require_signature: bool = False,
 ) -> SequencePreferenceRewardArtifact:
-    """Parse and verify an `A3E1` binary artifact into a validated `SequencePreferenceRewardArtifact`."""
+    """Parse and verify an `A3E1` binary artifact (`v1 MLP` or `v2 Causal-TCN`) into a validated artifact."""
     flags, payload = _unwrap_envelope(
         raw,
         expected_magic=A3_BIN_MAGIC,
@@ -717,25 +745,45 @@ def decode_sequence_reward_bin(
         public_key=public_key,
         require_signature=require_signature,
     )
-    if flags & ~FLAG_SIGNED:
+    known_flags = FLAG_SIGNED | A3_FLAG_TCN_V2
+    if flags & ~known_flags:
         raise ValueError(f"unsupported A3E1 flags: 0x{flags:x}")
+    is_tcn = bool(flags & A3_FLAG_TCN_V2)
     if len(payload) < A3_META_STRUCT.size:
         raise ValueError("A3E1 payload shorter than metadata header")
     in_dim, term_dim, h, e, p_h, max_hist, log_ls, kw, temp, ps, lpd = A3_META_STRUCT.unpack_from(payload, 0)
-    if int(in_dim) != SEQ_REWARD_IN_DIM or int(term_dim) != SEQ_REWARD_TERM_DIM:
-        raise ValueError(f"A3E1 input/term dim mismatch: got ({in_dim}, {term_dim})")
+    expected_in = SEQ_REWARD_V2_IN_DIM if is_tcn else SEQ_REWARD_IN_DIM
+    expected_term = SEQ_REWARD_V2_TERM_DIM if is_tcn else SEQ_REWARD_TERM_DIM
+    if int(in_dim) != expected_in or int(term_dim) != expected_term:
+        raise ValueError(f"A3E1 input/term dim mismatch: expected ({expected_in}, {expected_term}), got ({in_dim}, {term_dim})")
     if not (4 <= int(h) <= 256) or not (4 <= int(e) <= 128) or not (4 <= int(p_h) <= 256):
         raise ValueError(f"A3E1 hidden/emb dimensions out of bounds: ({h}, {e}, {p_h})")
     if not (1 <= int(max_hist) <= 100):
         raise ValueError(f"A3E1 max_history_pairs out of bounds: {max_hist}")
 
-    sum_dim = 2 * int(h) + SEQ_REWARD_TERM_DIM
+    sum_dim = 2 * int(h) + int(term_dim)
     offset = A3_META_STRUCT.size
-    step_fc1_w, offset = _unpack_f32(payload, offset, (int(h), SEQ_REWARD_IN_DIM), "step_fc1_weight")
+    step_skip_w = None
+    step_skip_b = None
+    k_sz = 1
+    dil2 = 1
+    if is_tcn:
+        if offset + A3_TCN_META_STRUCT.size > len(payload):
+            raise ValueError("A3E1 v2 payload truncated before TCN header")
+        k_sz, dil2 = A3_TCN_META_STRUCT.unpack_from(payload, offset)
+        offset += A3_TCN_META_STRUCT.size
+        if int(k_sz) != SEQ_REWARD_TCN_KERNEL_SIZE or int(dil2) != SEQ_REWARD_TCN_DILATION2:
+            raise ValueError(f"A3E1 v2 unsupported TCN kernel/dilation: ({k_sz}, {dil2})")
+        step_skip_w, offset = _unpack_f32(payload, offset, (int(h), int(in_dim)), "step_skip_weight")
+        step_skip_b, offset = _unpack_f32(payload, offset, (int(h),), "step_skip_bias")
+
+    fc1_in = int(k_sz) * int(in_dim) if is_tcn else int(in_dim)
+    fc2_in = int(k_sz) * int(h) if is_tcn else int(h)
+    step_fc1_w, offset = _unpack_f32(payload, offset, (int(h), fc1_in), "step_fc1_weight")
     step_fc1_b, offset = _unpack_f32(payload, offset, (int(h),), "step_fc1_bias")
     step_ln1_w, offset = _unpack_f32(payload, offset, (int(h),), "step_ln1_weight")
     step_ln1_b, offset = _unpack_f32(payload, offset, (int(h),), "step_ln1_bias")
-    step_fc2_w, offset = _unpack_f32(payload, offset, (int(h), int(h)), "step_fc2_weight")
+    step_fc2_w, offset = _unpack_f32(payload, offset, (int(h), fc2_in), "step_fc2_weight")
     step_fc2_b, offset = _unpack_f32(payload, offset, (int(h),), "step_fc2_bias")
     step_ln2_w, offset = _unpack_f32(payload, offset, (int(h),), "step_ln2_weight")
     step_ln2_b, offset = _unpack_f32(payload, offset, (int(h),), "step_ln2_bias")
@@ -793,6 +841,14 @@ def decode_sequence_reward_bin(
         prior_strength=float(ps),
         local_prior_decay=float(lpd),
         max_history_pairs=int(max_hist),
+        format=SEQ_REWARD_V2_FORMAT if is_tcn else SEQ_REWARD_FORMAT,
+        encoder_type=SEQ_REWARD_ENCODER_TCN if is_tcn else SEQ_REWARD_ENCODER_MLP,
+        in_dim=int(in_dim),
+        term_dim=int(term_dim),
+        step_skip_weight=(tuple(tuple(float(x) for x in row) for row in step_skip_w) if step_skip_w is not None else None),
+        step_skip_bias=(tuple(float(v) for v in step_skip_b) if step_skip_b is not None else None),
+        tcn_kernel_size=int(k_sz),
+        tcn_dilation2=int(dil2),
     )
 
 

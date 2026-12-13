@@ -39,14 +39,19 @@ from espresso_rl.domain.preference_reward import (
 )
 from espresso_rl.domain.profile import PUMP_TARGET_MODE_PRESSURE
 from espresso_rl.domain.sequence_preference_reward import (
+    SEQ_REWARD_ENCODER_TCN,
     SEQ_REWARD_IN_DIM,
     SEQ_REWARD_TERM_DIM,
+    SEQ_REWARD_V2_FORMAT,
+    SEQ_REWARD_V2_IN_DIM,
+    SEQ_REWARD_V2_TERM_DIM,
     SequenceHistoricalPreferenceObservation,
     SequencePreferenceHistory,
     SequencePreferenceRewardArtifact,
     SequencePreferenceRewardEnsembleArtifact,
     build_sequence_reward_trajectory,
     build_sequence_reward_trajectory_from_episode,
+    extract_sequence_reward_observation,
 )
 from espresso_rl.optimizers.hydraulic_world_model_trainer import VectorizedHydraulicGRUEnsemble
 from espresso_rl.optimizers.model_auditor import (
@@ -61,6 +66,7 @@ from espresso_rl.optimizers.neubay_actor_critic import (
 )
 from espresso_rl.optimizers.preference_reward_trainer import NeuralKernelPreferenceGP
 from espresso_rl.optimizers.sequence_preference_reward_trainer import (
+    CausalTcnRbRLModel,
     GpuSequenceRewardEnsembleScorer,
     PurePerStepRbRLMLP,
     SequencePreferenceRewardConfig,
@@ -704,6 +710,208 @@ class TestSequencePreferenceReward(unittest.TestCase):
             self.assertIsNotNone(audit.warm_ablation)
             self.assertTrue(len(audit.sequential_bags) >= 2)
             self.assertLessEqual(audit.cpu_parity.max_abs_diff_vs_pytorch, 1e-4)
+
+    def test_v2_causal_tcn_13d_term11d_extraction_parity_telescopic_training_and_actor_integration(self) -> None:
+        import torch
+
+        # 1. Verify v2 trajectory extraction: SOUP at 1.9 bar must have small soak_frac (W < 0.5), NOT 1.0!
+        soup_ep = _make_episode("soup_v2", peak_p=1.9, tail_p=1.5, ratio=3.0, time_s=24.0)
+        obs_v1 = build_sequence_reward_trajectory_from_episode(soup_ep, feature_version=1)
+        obs_v2 = build_sequence_reward_trajectory_from_episode(soup_ep, feature_version=2)
+        self.assertEqual(obs_v1.in_dim, SEQ_REWARD_IN_DIM)
+        self.assertEqual(obs_v1.term_dim, SEQ_REWARD_TERM_DIM)
+        self.assertEqual(obs_v2.in_dim, SEQ_REWARD_V2_IN_DIM)
+        self.assertEqual(obs_v2.term_dim, SEQ_REWARD_V2_TERM_DIM)
+        self.assertEqual(obs_v2.feature_version, 2)
+        self.assertAlmostEqual(float(obs_v1.term[5]), 1.0, places=3)  # legacy P<3.0 conflation
+        self.assertLess(float(obs_v2.term[5]), 0.35)                 # true W<0.5 soak fraction
+        self.assertGreater(float(obs_v2.term[8]), 0.1)               # mean_q_bev/4
+        self.assertGreater(float(obs_v2.term[10]), 0.1)              # mean_q_pump/6
+
+        # Resampling helper supports v2 pump_flow_ml_s and rejects missing/non-finite pump_flow_ml_s.
+        el = np.arange(soup_ep.step_count, dtype=np.float64) * 0.25
+        obs_v2_ex = extract_sequence_reward_observation(
+            elapsed_s=el,
+            pressure_bar=soup_ep.sequence.pressure_bar,
+            beverage_flow_gs=soup_ep.sequence.beverage_flow_g_s,
+            weight_g=soup_ep.sequence.weight_g,
+            dose_g=18.0,
+            pump_flow_ml_s=soup_ep.sequence.pump_flow_ml_s,
+            feature_version=2,
+        )
+        self.assertEqual(obs_v2_ex.feature_version, 2)
+        with self.assertRaises(ValueError):
+            build_sequence_reward_trajectory(
+                pressure_bar=soup_ep.sequence.pressure_bar,
+                beverage_flow_gs=soup_ep.sequence.beverage_flow_g_s,
+                weight_g=soup_ep.sequence.weight_g,
+                temperature_c=soup_ep.sequence.temperature_c,
+                valve_open=soup_ep.sequence.valve_open,
+                dose_g=18.0,
+                feature_version=2,
+                pump_flow_ml_s=None,
+            )
+        bad_qp = soup_ep.sequence.pump_flow_ml_s.copy()
+        bad_qp[2] = float("nan")
+        with self.assertRaises(ValueError):
+            build_sequence_reward_trajectory(
+                pressure_bar=soup_ep.sequence.pressure_bar,
+                beverage_flow_gs=soup_ep.sequence.beverage_flow_g_s,
+                weight_g=soup_ep.sequence.weight_g,
+                temperature_c=soup_ep.sequence.temperature_c,
+                valve_open=soup_ep.sequence.valve_open,
+                dose_g=18.0,
+                feature_version=2,
+                pump_flow_ml_s=bad_qp,
+            )
+
+        # 2. Pure-NumPy vs PyTorch exact parity + telescopic identity + v1/v2 mismatch rejection.
+        torch.manual_seed(42)
+        tcn_pt = CausalTcnRbRLModel(step_hidden_dim=12, emb_dim=10, phi_hidden_dim=16, dropout=0.0)
+        tcn_pt.eval()
+        tcn_art = tcn_pt.to_artifact(temperature=1.55)
+        self.assertEqual(tcn_art.format, SEQ_REWARD_V2_FORMAT)
+        self.assertEqual(tcn_art.encoder_type, SEQ_REWARD_ENCODER_TCN)
+        self.assertEqual(tcn_art.feature_version, 2)
+        rt_art = SequencePreferenceRewardArtifact.from_dict(tcn_art.to_dict())
+        self.assertEqual(rt_art.encoder_type, SEQ_REWARD_ENCODER_TCN)
+
+        # Cross-version observation must be rejected zero-trust!
+        with self.assertRaises(ValueError):
+            tcn_art.score(obs_v1)
+
+        tcn_reloaded = sequence_reward_model_from_artifact(rt_art, device="cpu")
+        classic_ep = _make_episode("c9_v2", peak_p=8.5, tail_p=6.5, ratio=2.0, time_s=28.0)
+        obs_c9_v2 = build_sequence_reward_trajectory_from_episode(classic_ep, feature_version=2)
+        hist_v2 = SequencePreferenceHistory(
+            comparisons=(SequenceHistoricalPreferenceObservation(obs_v2, obs_c9_v2, confidence=1.2),),
+            prior_shot_observations=(obs_v2, obs_c9_v2),
+        )
+        steps_np, tot_np = rt_art.score_steps(obs_v2, hist_v2)
+        self.assertAlmostEqual(float(np.sum(steps_np)), tot_np, places=6)
+        with torch.no_grad():
+            sq = torch.from_numpy(obs_v2.seq[None, ...])
+            mw = torch.from_numpy(obs_v2.mass[None, ...])
+            ln = torch.tensor([obs_v2.step_count], dtype=torch.int64)
+            tm = torch.from_numpy(obs_v2.term[None, ...])
+            rc, rt_t, eq, _ = tcn_reloaded.encode_trajectories(sq, mw, ln, tm)
+            pt_cold = float(((rc + rt_t) / rt_art.temperature).item())
+        self.assertAlmostEqual(rt_art.score(obs_v2, None), pt_cold, places=5)
+
+        # 3. End-to-end K_R=2 v2 TCN training + store round-trip + audit + closed-loop actor rollout!
+        episodes: list[HydraulicTrainingEpisode] = []
+        shots: list[RatedPreferenceShot] = []
+        pairs: list[BeanPreferencePair] = []
+        for u in range(4):
+            uid = f"u_tcn_{u}"
+            e_good = _make_episode(f"{uid}_g", peak_p=8.5, tail_p=5.5, ratio=2.0, time_s=26.0)
+            e_soup = _make_episode(f"{uid}_s", peak_p=2.0, tail_p=1.6, ratio=3.0, time_s=22.0)
+            e_bad = _make_episode(f"{uid}_b", peak_p=9.5, tail_p=9.5, ratio=1.2, time_s=40.0, channel_spike=1.8)
+            for idx_e, ep in enumerate((e_good, e_soup, e_bad)):
+                episodes.append(ep)
+                shots.append(_rated_shot_from_ep(ep, uid, "bean_tcn", 1_700_000_000 + u * 1000 + idx_e * 100))
+            pairs.append(BeanPreferencePair(f"{uid}_p1", uid, "bean_tcn", e_good.episode_id, e_bad.episode_id, 1, 2.0, 1_700_000_000 + u * 1000 + 250, 1.0))
+            pairs.append(BeanPreferencePair(f"{uid}_p2", uid, "bean_tcn", e_soup.episode_id, e_bad.episode_id, 1, 1.8, 1_700_000_000 + u * 1000 + 350, 1.0))
+
+        cfg_v2 = SequencePreferenceRewardConfig(
+            encoder_type=SEQ_REWARD_ENCODER_TCN,
+            step_hidden_dim=12,
+            emb_dim=10,
+            phi_hidden_dim=16,
+            dropout=0.1,
+            epochs=2,
+            batch_size=8,
+            cv_folds=2,
+            pump_flow_gain_aug_range=0.15,
+            device="cpu",
+            seed=19,
+        )
+        ens_v2, metrics_v2 = SequencePreferenceRewardTrainer(cfg_v2).train_and_evaluate(
+            episodes=episodes,
+            rated_shots=shots,
+            preference_pairs=pairs,
+        )
+        self.assertEqual(ens_v2.encoder_type, SEQ_REWARD_ENCODER_TCN)
+        self.assertEqual(ens_v2.feature_version, 2)
+        self.assertEqual(ens_v2.in_dim, SEQ_REWARD_V2_IN_DIM)
+        self.assertEqual(ens_v2.term_dim, SEQ_REWARD_V2_TERM_DIM)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = FileSequencePreferenceRewardStore(Path(tmp) / "tcn_v2.json")
+            st.save_ensemble(ens_v2, metrics_v2)
+            reloaded_ens = st.load_ensemble()
+            self.assertIsNotNone(reloaded_ens)
+            assert reloaded_ens is not None
+            self.assertEqual(reloaded_ens.encoder_type, SEQ_REWARD_ENCODER_TCN)
+
+        audit_v2 = audit_sequence_preference_reward(
+            ens_v2,
+            oof_metrics=metrics_v2,
+            episodes=episodes,
+            rated_shots=shots,
+            preference_pairs=pairs,
+            device="cpu",
+        )
+        self.assertLessEqual(audit_v2.cpu_parity.max_abs_diff_vs_pytorch, 1e-4)
+        self.assertLessEqual(audit_v2.taste_sanity.telescopic_max_error, 1e-5)
+        self.assertIsNotNone(audit_v2.taste_sanity.clean_soup_lcb)
+        self.assertIsNotNone(audit_v2.taste_sanity.coarse_gusher_lcb)
+        self.assertIsNotNone(audit_v2.taste_sanity.pump_flow_up15_mae)
+        self.assertIsNotNone(audit_v2.taste_sanity.pump_flow_dn15_mae)
+        md_v2 = format_sequence_reward_audit_markdown(audit_v2)
+        self.assertIn("Clean Flow-Mode SOUP", md_v2)
+        self.assertIn("Q_pump", md_v2)
+
+        # Verify closed-loop rollout with v2 TCN reward scorer extracts 13D observations including simulated Q_pump.
+        wm = VectorizedHydraulicGRUEnsemble(ensemble_size=2, hidden_dim=12, num_layers=1)
+        h3_art = NeuralKernelPreferenceGP(REWARD_FEATURE_DIM, hidden_dim=12, emb_dim=8).to_artifact(
+            feature_median=np.zeros(REWARD_FEATURE_DIM, dtype=np.float32),
+            feature_scale=np.ones(REWARD_FEATURE_DIM, dtype=np.float32),
+            temperature=1.5,
+            max_history_pairs=10,
+            training_shot_count=len(shots),
+            training_pair_count=len(pairs),
+            training_user_count=4,
+        )
+        ctxs = build_policy_shot_contexts(
+            episodes=episodes,
+            rated_shots=shots,
+            preference_pairs=pairs,
+            reward_artifact=h3_art,
+            actor_owns_yield=True,
+            dual_limit=True,
+            history_encoding_mode=HISTORY_ENCODING_DEEPSETS,
+            sequence_reward_ensemble=ens_v2,
+            use_sequence_history_encoder=True,
+            device="cpu",
+            seed=19,
+        )
+        self.assertEqual(ctxs[0].seq_obs.feature_version, 2)
+        scorer_v2 = GpuSequenceRewardEnsembleScorer(ens_v2, device="cpu")
+        sim_v2 = NeubayClosedLoopSimulator(
+            wm, h3_art, PolicySafetyConfig.for_actor_owned_yield(),
+            sequence_reward_scorer=scorer_v2,
+            use_sequence_history_encoder=True,
+            device="cpu",
+        )
+        from espresso_rl.domain.neubay_policy import policy_obs_dim
+        from espresso_rl.optimizers.neubay_actor_critic import RecurrentTanhGaussianActor
+        actor_v2 = RecurrentTanhGaussianActor(
+            policy_obs_dim(10, dual_limit=True, history_encoding_mode=HISTORY_ENCODING_DEEPSETS, history_set_out_dim=8),
+            rnn_hidden_dim=12,
+            mlp_hidden_dim=12,
+            skip_bean_context=True,
+            dual_limit=True,
+            h3_emb_dim=10,
+            history_encoding_mode=HISTORY_ENCODING_DEEPSETS,
+            history_set_hidden_dim=12,
+            history_set_out_dim=8,
+        )
+        rb = sim_v2.rollout_batch(actor_v2, ctxs[:2], deterministic=True, rng=np.random.default_rng(19), return_features=True)
+        self.assertIsNotNone(rb.extracted_seq_obs)
+        assert rb.extracted_seq_obs is not None
+        self.assertEqual(rb.extracted_seq_obs[0].feature_version, 2)
+        self.assertEqual(rb.extracted_seq_obs[0].in_dim, SEQ_REWARD_V2_IN_DIM)
 
     def test_hexagonal_boundary_core_does_not_import_adapters(self) -> None:
         src_root = Path(__file__).resolve().parents[1] / "src" / "espresso_rl"

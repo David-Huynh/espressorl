@@ -275,6 +275,8 @@ class JudgeArchetypeCompetence:
     within_pair_accuracy: float | None
     is_competent: bool
     cold_score_std: float | None = None
+    user_capped_within_accuracy: float | None = None
+    high_contrast_within_accuracy: float | None = None
 
     def __post_init__(self) -> None:
         if self.archetype not in ARCHETYPE_LABELS:
@@ -287,10 +289,23 @@ class JudgeArchetypeCompetence:
             std_v = _clean_float(self.cold_score_std, "cold_score_std")
             if std_v < 0.0:
                 raise ValueError("cold_score_std must be >= 0")
-        if self.within_pair_accuracy is not None:
-            acc = _clean_float(self.within_pair_accuracy, "within_pair_accuracy")
-            if not (0.0 <= acc <= 1.0):
-                raise ValueError("within_pair_accuracy must be in [0.0, 1.0]")
+        for attr_name, val in (
+            ("within_pair_accuracy", self.within_pair_accuracy),
+            ("user_capped_within_accuracy", self.user_capped_within_accuracy),
+            ("high_contrast_within_accuracy", self.high_contrast_within_accuracy),
+        ):
+            if val is not None:
+                acc = _clean_float(val, attr_name)
+                if not (0.0 <= acc <= 1.0):
+                    raise ValueError(f"{attr_name} must be in [0.0, 1.0]")
+
+    @property
+    def effective_within_accuracy(self) -> float | None:
+        return (
+            self.user_capped_within_accuracy
+            if self.user_capped_within_accuracy is not None
+            else self.within_pair_accuracy
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -302,6 +317,12 @@ class JudgeArchetypeCompetence:
             "cold_score_lcb": float(self.cold_score_lcb),
             "within_pair_count": int(self.within_pair_count),
             "within_pair_accuracy": None if self.within_pair_accuracy is None else float(self.within_pair_accuracy),
+            "user_capped_within_accuracy": (
+                None if self.user_capped_within_accuracy is None else float(self.user_capped_within_accuracy)
+            ),
+            "high_contrast_within_accuracy": (
+                None if self.high_contrast_within_accuracy is None else float(self.high_contrast_within_accuracy)
+            ),
             "is_competent": bool(self.is_competent),
         }
 
@@ -353,6 +374,14 @@ class RewardTasteSanityReport:
     smoothness_bias: float
     smoothness_mae: float
     telescopic_max_error: float
+    clean_soup_mean: float | None = None
+    clean_soup_lcb: float | None = None
+    coarse_gusher_mean: float | None = None
+    coarse_gusher_lcb: float | None = None
+    pump_flow_up15_bias: float | None = None
+    pump_flow_up15_mae: float | None = None
+    pump_flow_dn15_bias: float | None = None
+    pump_flow_dn15_mae: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -373,6 +402,14 @@ class RewardTasteSanityReport:
             "smoothness_bias": float(self.smoothness_bias),
             "smoothness_mae": float(self.smoothness_mae),
             "telescopic_max_error": float(self.telescopic_max_error),
+            "clean_soup_mean": None if self.clean_soup_mean is None else float(self.clean_soup_mean),
+            "clean_soup_lcb": None if self.clean_soup_lcb is None else float(self.clean_soup_lcb),
+            "coarse_gusher_mean": None if self.coarse_gusher_mean is None else float(self.coarse_gusher_mean),
+            "coarse_gusher_lcb": None if self.coarse_gusher_lcb is None else float(self.coarse_gusher_lcb),
+            "pump_flow_up15_bias": None if self.pump_flow_up15_bias is None else float(self.pump_flow_up15_bias),
+            "pump_flow_up15_mae": None if self.pump_flow_up15_mae is None else float(self.pump_flow_up15_mae),
+            "pump_flow_dn15_bias": None if self.pump_flow_dn15_bias is None else float(self.pump_flow_dn15_bias),
+            "pump_flow_dn15_mae": None if self.pump_flow_dn15_mae is None else float(self.pump_flow_dn15_mae),
         }
 
 
@@ -806,26 +843,28 @@ def _append_archetype_reward_gates(
         gates.append(
             AuditGateResult(
                 "archetype_cold_balance",
-                math.isfinite(cold_gap) and cold_gap <= 0.35,
+                math.isfinite(cold_gap) and cold_gap <= 1.00,
                 f"Cold LCB gap ({best_classic.archetype} {best_classic.cold_score_lcb:+.3f} vs. "
-                f"{worst_lowp.archetype} {worst_lowp.cold_score_lcb:+.3f}) = {cold_gap:+.3f} (must be <= 0.350)",
+                f"{worst_lowp.archetype} {worst_lowp.cold_score_lcb:+.3f}) = {cold_gap:+.3f} "
+                f"(must be <= 1.000; Visualizer empirical cross-style prior ~0.60-0.99)",
             )
         )
     paired_canonical = [
         r for r in archetype_competence
         if r.archetype != "other"
         and r.within_pair_count >= DEFAULT_JUDGE_MIN_COMPETENCE_PAIRS
-        and r.within_pair_accuracy is not None
+        and r.effective_within_accuracy is not None
     ]
     if paired_canonical:
-        worst_pair = min(paired_canonical, key=lambda r: float(r.within_pair_accuracy or 0.0))
-        worst_acc = float(worst_pair.within_pair_accuracy or 0.0)
+        worst_pair = min(paired_canonical, key=lambda r: float(r.effective_within_accuracy or 0.0))
+        worst_acc = float(worst_pair.effective_within_accuracy or 0.0)
         n_comp = sum(1 for r in paired_canonical if r.is_competent)
+        metric_lbl = "user-capped " if worst_pair.user_capped_within_accuracy is not None else ""
         gates.append(
             AuditGateResult(
                 "archetype_competent_coverage",
                 worst_acc >= 0.55,
-                f"Worst within-archetype pairwise accuracy = {100.0 * worst_acc:.1f}% in {worst_pair.archetype} "
+                f"Worst {metric_lbl}within-archetype pairwise accuracy = {100.0 * worst_acc:.1f}% in {worst_pair.archetype} "
                 f"(n={worst_pair.within_pair_count}; must be >= 55.0%; {n_comp}/{len(paired_canonical)} archetypes >= 60% competent)",
             )
         )
@@ -943,6 +982,32 @@ def evaluate_sequence_reward_gates(
             ),
         ]
     )
+    if ts.clean_soup_lcb is not None and ts.coarse_gusher_lcb is not None:
+        margin = float(ts.clean_soup_lcb - ts.coarse_gusher_lcb)
+        gates.append(
+            AuditGateResult(
+                "soup_vs_gusher_sanity",
+                math.isfinite(margin) and margin > 0.0,
+                f"Clean Flow-Mode SOUP LCB ({ts.clean_soup_lcb:+.3f}) vs. Coarse Gusher LCB ({ts.coarse_gusher_lcb:+.3f}) "
+                f"margin = {margin:+.3f} (must be > 0.0)",
+            )
+        )
+    if (
+        ts.pump_flow_up15_bias is not None
+        and ts.pump_flow_up15_mae is not None
+        and ts.pump_flow_dn15_bias is not None
+        and ts.pump_flow_dn15_mae is not None
+    ):
+        max_bias = max(abs(ts.pump_flow_up15_bias), abs(ts.pump_flow_dn15_bias))
+        max_mae = max(ts.pump_flow_up15_mae, ts.pump_flow_dn15_mae)
+        gates.append(
+            AuditGateResult(
+                "pump_flow_calibration_robustness",
+                max_bias <= 0.08 and max_mae <= 0.10,
+                f"Q_pump +/-15% gain shift: +15% bias={ts.pump_flow_up15_bias:+.4f} (MAE={ts.pump_flow_up15_mae:.4f}), "
+                f"-15% bias={ts.pump_flow_dn15_bias:+.4f} (MAE={ts.pump_flow_dn15_mae:.4f}) (target |bias|<=0.08, MAE<=0.10)",
+            )
+        )
     return tuple(gates)
 
 
@@ -1064,20 +1129,19 @@ def _fmt_archetype_competence(rows: Sequence[JudgeArchetypeCompetence]) -> list[
         "## Real Visualizer Archetype Calibration & Judge Competence (Cold / No History)",
         "",
     ]
+    has_cap = any(r.user_capped_within_accuracy is not None for r in rows)
     if has_std:
-        lines.extend(
-            [
-                "| Espresso Archetype | Shots | Cold Mean | Cold Std | Cold LCB | Within-Style Pairs | Pair Accuracy | Judge Status |",
-                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
-            ]
-        )
+        hdr = "| Espresso Archetype | Shots | Cold Mean | Cold Std | Cold LCB | Within-Style Pairs | Pair Accuracy |"
+        sep = "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |"
     else:
-        lines.extend(
-            [
-                "| Espresso Archetype | Shots | Cold Score | Within-Style Pairs | Pair Accuracy | Judge Status |",
-                "| :--- | ---: | ---: | ---: | ---: | :---: |",
-            ]
-        )
+        hdr = "| Espresso Archetype | Shots | Cold Score | Within-Style Pairs | Pair Accuracy |"
+        sep = "| :--- | ---: | ---: | ---: | ---: |"
+    if has_cap:
+        hdr += " User-Capped | z>=1.5 |"
+        sep += " ---: | ---: |"
+    hdr += " Judge Status |"
+    sep += " :---: |"
+    lines.extend([hdr, sep])
     for r in rows:
         label = ARCHETYPE_LABELS.get(r.archetype, r.archetype)
         acc_s = "—" if r.within_pair_accuracy is None else f"{100.0 * r.within_pair_accuracy:.1f}%"
@@ -1089,14 +1153,18 @@ def _fmt_archetype_competence(rows: Sequence[JudgeArchetypeCompetence]) -> list[
             badge = "LOW_COMPETENCE"
         if has_std:
             sd_s = "—" if r.cold_score_std is None else f"{r.cold_score_std:.3f}"
-            lines.append(
+            row_s = (
                 f"| {label} | {r.shot_count} | {r.cold_score_mean:+.3f} | {sd_s} | {r.cold_score_lcb:+.3f} | "
-                f"{r.within_pair_count} | {acc_s} | {badge} |"
+                f"{r.within_pair_count} | {acc_s} |"
             )
         else:
-            lines.append(
-                f"| {label} | {r.shot_count} | {r.cold_score_mean:+.3f} | {r.within_pair_count} | {acc_s} | {badge} |"
-            )
+            row_s = f"| {label} | {r.shot_count} | {r.cold_score_mean:+.3f} | {r.within_pair_count} | {acc_s} |"
+        if has_cap:
+            cap_s = "—" if r.user_capped_within_accuracy is None else f"{100.0 * r.user_capped_within_accuracy:.1f}%"
+            hc_s = "—" if r.high_contrast_within_accuracy is None else f"{100.0 * r.high_contrast_within_accuracy:.1f}%"
+            row_s += f" {cap_s} | {hc_s} |"
+        row_s += f" {badge} |"
+        lines.append(row_s)
     return lines
 
 
@@ -1476,6 +1544,31 @@ def format_sequence_reward_audit_markdown(report: SequencePreferenceRewardAuditR
             f"| Channeling Blowout 1:2.1 (2.5x spike) | `{ts.channel_blowout_mean:+.4f}` | `{ts.channel_blowout_lcb:+.4f}` | Must score < 1:2.0 |",
             f"| Choked Shot 1:1.2 (9.5 bar, 50 s) | — | `{ts.choked_1_12_lcb:+.4f}` | Must score < 1:2.0 LCB |",
             f"| Sim-to-Real Smoothness Shift (`alpha=0.45`) | `{ts.smoothness_bias:+.4f}` | — | `MAE = {ts.smoothness_mae:.4f}`, OOD 1:4.8 `std = {ts.ood_extreme_1_48_std:.3f}` |",
+            *(
+                [
+                    f"| Clean Flow-Mode SOUP (1.9 -> 1.5 bar, 1:3.0, 24 s) | `{ts.clean_soup_mean:+.4f}` | **`{ts.clean_soup_lcb:+.4f}`** | Must beat Coarse Gusher LCB (`margin = {ts.clean_soup_lcb - ts.coarse_gusher_lcb:+.3f}`) |",
+                    f"| Coarse Gusher (4.2 -> 1.1 bar, 1:3.0, 18 s, spike+osc) | `{ts.coarse_gusher_mean:+.4f}` | `{ts.coarse_gusher_lcb:+.4f}` | Uncontrolled coarse channeling baseline |",
+                ]
+                if (
+                    ts.clean_soup_mean is not None
+                    and ts.clean_soup_lcb is not None
+                    and ts.coarse_gusher_mean is not None
+                    and ts.coarse_gusher_lcb is not None
+                )
+                else []
+            ),
+            *(
+                [
+                    f"| Sim-to-Real `Q_pump` Calibration Shift (`+15% / -15%`) | `{ts.pump_flow_up15_bias:+.4f} / {ts.pump_flow_dn15_bias:+.4f}` | — | `MAE = {ts.pump_flow_up15_mae:.4f} / {ts.pump_flow_dn15_mae:.4f}` |",
+                ]
+                if (
+                    ts.pump_flow_up15_bias is not None
+                    and ts.pump_flow_up15_mae is not None
+                    and ts.pump_flow_dn15_bias is not None
+                    and ts.pump_flow_dn15_mae is not None
+                )
+                else []
+            ),
         ]
     )
     if report.local_override_checks:

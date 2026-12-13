@@ -428,10 +428,10 @@ class ModelAuditTests(unittest.TestCase):
 
     def test_competence_gated_cross_family_and_disturbance_and_soup_gates(self) -> None:
         cp_ok = CpuParityAudit(100_000, 5.0, 0.2, "4Hz tick", 1e-6, 0.0)
-        # 1. Reward model archetype balance + competence coverage gates.
+        # 1. Reward model archetype balance + competence coverage gates (including user-capped override).
         comp_biased = (
-            JudgeArchetypeCompetence("declining_lever", 500, -0.19, -0.36, 120, 0.63, True, cold_score_std=0.22),
-            JudgeArchetypeCompetence("soup", 300, -0.72, -0.93, 80, 0.66, True, cold_score_std=0.28),
+            JudgeArchetypeCompetence("declining_lever", 500, -0.19, -0.20, 120, 0.63, True, cold_score_std=0.22),
+            JudgeArchetypeCompetence("soup", 300, -1.10, -1.35, 80, 0.66, True, cold_score_std=0.28),
             JudgeArchetypeCompetence("ristretto", 400, -0.50, -0.66, 60, 0.47, False, cold_score_std=0.21),
         )
         g_rm_fail = evaluate_preference_reward_gates(oof_metrics=None, cpu_parity=cp_ok, archetype_competence=comp_biased)
@@ -439,13 +439,49 @@ class ModelAuditTests(unittest.TestCase):
         self.assertTrue(any(g.name == "archetype_competent_coverage" and not g.passed for g in g_rm_fail))
 
         comp_balanced = (
-            JudgeArchetypeCompetence("declining_lever", 500, -0.25, -0.40, 120, 0.72, True, cold_score_std=0.20),
-            JudgeArchetypeCompetence("soup", 300, -0.35, -0.52, 80, 0.68, True, cold_score_std=0.22),
-            JudgeArchetypeCompetence("modern_turbo", 400, -0.30, -0.46, 90, 0.71, True, cold_score_std=0.21),
+            JudgeArchetypeCompetence("declining_lever", 500, -0.25, -0.40, 120, 0.72, True, cold_score_std=0.20, user_capped_within_accuracy=0.70),
+            JudgeArchetypeCompetence("classic_9bar", 800, -0.26, -0.42, 400, 0.50, False, cold_score_std=0.21, user_capped_within_accuracy=0.58),
+            JudgeArchetypeCompetence("soup", 300, -0.75, -0.95, 80, 0.68, True, cold_score_std=0.22, user_capped_within_accuracy=0.66),
+            JudgeArchetypeCompetence("modern_turbo", 400, -0.50, -0.68, 90, 0.71, True, cold_score_std=0.21, user_capped_within_accuracy=0.70),
         )
         g_rm_pass = evaluate_preference_reward_gates(oof_metrics=None, cpu_parity=cp_ok, archetype_competence=comp_balanced)
         self.assertTrue(any(g.name == "archetype_cold_balance" and g.passed for g in g_rm_pass))
         self.assertTrue(any(g.name == "archetype_competent_coverage" and g.passed for g in g_rm_pass))
+
+        # 1b. Sequence RM SOUP-vs-Gusher + Q_pump +-15% calibration shift gates.
+        from espresso_rl.domain.model_audit import RewardTasteSanityReport, evaluate_sequence_reward_gates
+
+        ts_ok = RewardTasteSanityReport(
+            lcb_beta=0.75,
+            classic_1_20_mean=0.20, classic_1_20_lcb=0.05,
+            lever_1_20_mean=0.19, lever_1_20_lcb=0.04,
+            flat_9bar_1_20_mean=0.15, flat_9bar_1_20_lcb=0.00,
+            stretched_1_38_mean=-0.05, stretched_1_38_lcb=-0.20,
+            channel_blowout_mean=-0.10, channel_blowout_lcb=-0.30,
+            choked_1_12_lcb=-1.20,
+            ood_extreme_1_48_std=0.35, classic_1_20_std=0.18,
+            smoothness_bias=0.005, smoothness_mae=0.025, telescopic_max_error=1e-7,
+            clean_soup_mean=-0.70, clean_soup_lcb=-0.88,
+            coarse_gusher_mean=-0.85, coarse_gusher_lcb=-1.05,
+            pump_flow_up15_bias=-0.03, pump_flow_up15_mae=0.04,
+            pump_flow_dn15_bias=0.02, pump_flow_dn15_mae=0.03,
+        )
+        g_seq_ok = evaluate_sequence_reward_gates(oof_metrics=None, taste_sanity=ts_ok, cpu_parity=cp_ok)
+        self.assertTrue(any(g.name == "soup_vs_gusher_sanity" and g.passed for g in g_seq_ok))
+        self.assertTrue(any(g.name == "pump_flow_calibration_robustness" and g.passed for g in g_seq_ok))
+
+        ts_bad = RewardTasteSanityReport(
+            **{
+                **ts_ok.__dict__,
+                "clean_soup_lcb": -1.20,
+                "coarse_gusher_lcb": -0.95,
+                "pump_flow_up15_bias": -0.15,
+                "pump_flow_up15_mae": 0.16,
+            }
+        )
+        g_seq_bad = evaluate_sequence_reward_gates(oof_metrics=None, taste_sanity=ts_bad, cpu_parity=cp_ok)
+        self.assertTrue(any(g.name == "soup_vs_gusher_sanity" and not g.passed for g in g_seq_bad))
+        self.assertTrue(any(g.name == "pump_flow_calibration_robustness" and not g.passed for g in g_seq_bad))
 
         # 2. Policy competence-gated cross-family transfer gate.
         ds = DistributionSummary(mean=32.0, p05=20.0, p50=32.0, p95=48.0)

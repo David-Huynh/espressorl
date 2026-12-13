@@ -34,15 +34,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=Path("data/models/sequence_reward_rbrl_k5.json"),
         help="Output path for the pickle-free Sequence RbRL ensemble JSON artifact.",
     )
+    parser.add_argument(
+        "--encoder-type",
+        type=str,
+        choices=("mlp", "tcn"),
+        default="tcn",
+        help="Sequence step encoder architecture: 'tcn' (v2 Causal-TCN-13D + term_11d) or 'mlp' (legacy v1 10D + term_8d).",
+    )
     parser.add_argument("--step-hidden-dim", type=int, default=32)
     parser.add_argument("--emb-dim", type=int, default=32)
     parser.add_argument("--phi-hidden-dim", type=int, default=64)
-    parser.add_argument("--dropout", type=float, default=0.15)
+    parser.add_argument("--dropout", type=float, default=0.18)
     parser.add_argument("--max-history-pairs", type=int, default=10)
-    parser.add_argument("--epochs", type=int, default=35)
-    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--lr", type=float, default=3e-3)
-    parser.add_argument("--weight-decay", type=float, default=3e-2)
+    parser.add_argument("--weight-decay", type=float, default=5e-2)
+    parser.add_argument("--pump-flow-gain-aug", type=float, default=0.15)
     parser.add_argument("--cv-folds", type=int, default=5)
     parser.add_argument("--user-cap-pairs", type=float, default=25.0)
     parser.add_argument("--lcb-beta", type=float, default=0.75)
@@ -58,6 +66,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     store = FileSequencePreferenceRewardStore(args.out)
 
     cfg = SequencePreferenceRewardConfig(
+        encoder_type=args.encoder_type,
         step_hidden_dim=args.step_hidden_dim,
         emb_dim=args.emb_dim,
         phi_hidden_dim=args.phi_hidden_dim,
@@ -70,6 +79,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cv_folds=args.cv_folds,
         user_cap_pairs=args.user_cap_pairs,
         default_lcb_beta=args.lcb_beta,
+        pump_flow_gain_aug_range=args.pump_flow_gain_aug,
         device=args.device,
         seed=args.seed,
     )

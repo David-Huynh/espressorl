@@ -153,7 +153,11 @@ def build_policy_shot_contexts(
         for idx_s, s_id in enumerate(all_seq_sids):
             seq_sid_to_idx[s_id] = idx_s
             roast_f = float(shot_by_id[s_id].features.values[-1]) if s_id in shot_by_id else 0.0
-            o = build_sequence_reward_trajectory_from_episode(ep_by_id[s_id], roast_level_code=roast_f)
+            o = build_sequence_reward_trajectory_from_episode(
+                ep_by_id[s_id],
+                roast_level_code=roast_f,
+                feature_version=sequence_reward_ensemble.feature_version,
+            )
             seq_obs_by_sid[s_id] = o
             obs_list.append(o)
         seq_emb_table = seq_scorer.encode_observations_base_embs(obs_list)

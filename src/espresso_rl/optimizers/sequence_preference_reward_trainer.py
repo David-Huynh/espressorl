@@ -40,12 +40,21 @@ from espresso_rl.domain.preference_reward import (
     RatedPreferenceShot,
 )
 from espresso_rl.domain.sequence_preference_reward import (
+    SEQ_REWARD_ENCODER_MLP,
+    SEQ_REWARD_ENCODER_TCN,
+    SEQ_REWARD_FORMAT,
     SEQ_REWARD_IN_DIM,
     SEQ_REWARD_MAX_LEN,
     SEQ_REWARD_NUIS_DIM,
     SEQ_REWARD_STEP_BOUND,
+    SEQ_REWARD_SUPPORTED_ENCODERS,
+    SEQ_REWARD_TCN_DILATION2,
+    SEQ_REWARD_TCN_KERNEL_SIZE,
     SEQ_REWARD_TERM_BOUND,
     SEQ_REWARD_TERM_DIM,
+    SEQ_REWARD_V2_FORMAT,
+    SEQ_REWARD_V2_IN_DIM,
+    SEQ_REWARD_V2_TERM_DIM,
     SequencePreferenceHistory,
     SequencePreferenceRewardArtifact,
     SequencePreferenceRewardEnsembleArtifact,
@@ -58,8 +67,9 @@ from espresso_rl.optimizers.hydraulic_world_model_trainer import resolve_torch_d
 
 @dataclass(frozen=True)
 class SequencePreferenceRewardConfig:
-    """Hyperparameters for the Sequence RbRL Per-Step Preference Reward Ensemble."""
+    """Hyperparameters for the Sequence RbRL Preference Reward Ensemble (`mlp` v1 or `tcn` v2)."""
 
+    encoder_type: str = SEQ_REWARD_ENCODER_MLP
     step_hidden_dim: int = 32
     emb_dim: int = 32
     phi_hidden_dim: int = 64
@@ -75,12 +85,15 @@ class SequencePreferenceRewardConfig:
     step_zero_mean_weight: float = 1e-3
     default_lcb_beta: float = 0.75
     use_smoothing_aug: bool = True
+    pump_flow_gain_aug_range: float = 0.15
     use_nuisance_head: bool = True
     use_hist_grind_weight: bool = True
     device: str = "auto"
     seed: int = 17
 
     def __post_init__(self) -> None:
+        if self.encoder_type not in SEQ_REWARD_SUPPORTED_ENCODERS:
+            raise ValueError(f"encoder_type must be in {SEQ_REWARD_SUPPORTED_ENCODERS}, got {self.encoder_type!r}")
         if not (4 <= self.step_hidden_dim <= 256):
             raise ValueError("step_hidden_dim must be in [4, 256]")
         if not (4 <= self.emb_dim <= 128):
@@ -101,10 +114,16 @@ class SequencePreferenceRewardConfig:
             raise ValueError("user_cap_pairs must be > 0")
         if not (0.0 <= self.default_lcb_beta <= 5.0):
             raise ValueError("default_lcb_beta must be in [0.0, 5.0]")
+        if not (0.0 <= self.pump_flow_gain_aug_range <= 0.5):
+            raise ValueError("pump_flow_gain_aug_range must be in [0.0, 0.5]")
+
+    @property
+    def feature_version(self) -> int:
+        return 2 if self.encoder_type == SEQ_REWARD_ENCODER_TCN else 1
 
 
 class PurePerStepRbRLMLP(nn.Module):
-    """Exact PyTorch counterpart to `SequencePreferenceRewardArtifact` (+ training-only grind nuisance)."""
+    """Exact PyTorch counterpart to `SequencePreferenceRewardArtifact` (`v1 MLP-10D` or `v2 Causal-TCN-13D`)."""
 
     def __init__(
         self,
@@ -114,8 +133,17 @@ class PurePerStepRbRLMLP(nn.Module):
         phi_hidden_dim: int = 64,
         dropout: float = 0.15,
         max_history_pairs: int = 10,
+        encoder_type: str = SEQ_REWARD_ENCODER_MLP,
     ) -> None:
         super().__init__()
+        if encoder_type not in SEQ_REWARD_SUPPORTED_ENCODERS:
+            raise ValueError(f"unsupported encoder_type: {encoder_type!r}")
+        self.encoder_type = str(encoder_type)
+        self.is_tcn = self.encoder_type == SEQ_REWARD_ENCODER_TCN
+        self.in_dim = SEQ_REWARD_V2_IN_DIM if self.is_tcn else SEQ_REWARD_IN_DIM
+        self.term_dim = SEQ_REWARD_V2_TERM_DIM if self.is_tcn else SEQ_REWARD_TERM_DIM
+        self.tcn_kernel_size = SEQ_REWARD_TCN_KERNEL_SIZE if self.is_tcn else 1
+        self.tcn_dilation2 = SEQ_REWARD_TCN_DILATION2 if self.is_tcn else 1
         self.step_hidden_dim = int(step_hidden_dim)
         self.emb_dim = int(emb_dim)
         self.phi_hidden_dim = int(phi_hidden_dim)
@@ -125,12 +153,20 @@ class PurePerStepRbRLMLP(nn.Module):
         h = self.step_hidden_dim
         e = self.emb_dim
         p_h = self.phi_hidden_dim
-        sum_dim = 2 * h + SEQ_REWARD_TERM_DIM
+        sum_dim = 2 * h + self.term_dim
 
-        self.step_fc1 = nn.Linear(SEQ_REWARD_IN_DIM, h)
-        self.step_ln1 = nn.LayerNorm(h)
-        self.step_fc2 = nn.Linear(h, h)
-        self.step_ln2 = nn.LayerNorm(h)
+        if self.is_tcn:
+            self.step_skip: nn.Linear | None = nn.Linear(self.in_dim, h)
+            self.step_fc1 = nn.Linear(self.tcn_kernel_size * self.in_dim, h)
+            self.step_ln1 = nn.LayerNorm(h)
+            self.step_fc2 = nn.Linear(self.tcn_kernel_size * h, h)
+            self.step_ln2 = nn.LayerNorm(h)
+        else:
+            self.step_skip = None
+            self.step_fc1 = nn.Linear(self.in_dim, h)
+            self.step_ln1 = nn.LayerNorm(h)
+            self.step_fc2 = nn.Linear(h, h)
+            self.step_ln2 = nn.LayerNorm(h)
         self.step_rew = nn.Linear(h, 1)
 
         self.term_fc1 = nn.Linear(sum_dim, h)
@@ -159,15 +195,29 @@ class PurePerStepRbRLMLP(nn.Module):
 
     def encode_trajectories(
         self,
-        seq: torch.Tensor,      # (B, T, 10)
+        seq: torch.Tensor,      # (B, T, in_dim)
         mass: torch.Tensor,     # (B, T)
         lengths: torch.Tensor,  # (B,)
-        term: torch.Tensor,     # (B, 8)
+        term: torch.Tensor,     # (B, term_dim)
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Encode padded 2 Hz batch -> `(r_curve [B], r_term [B], base_emb [B, E], r_step [B, T])`."""
         _b, t_len, _ = seq.shape
-        h1 = self.drop(F.silu(self.step_ln1(self.step_fc1(seq))))
-        h2 = self.drop(F.silu(self.step_ln2(self.step_fc2(h1))))  # (B, T, H)
+        if self.is_tcn:
+            assert self.step_skip is not None
+            k_sz = self.tcn_kernel_size
+            dil2 = self.tcn_dilation2
+            pad1 = seq[:, :1, :].expand(-1, k_sz - 1, -1)
+            x1 = torch.cat([pad1, seq], dim=1)
+            w1 = torch.cat([x1[:, i : i + t_len, :] for i in range(k_sz)], dim=-1)
+            h1 = self.drop(F.silu(self.step_ln1(self.step_fc1(w1) + self.step_skip(seq))))
+
+            pad2 = h1[:, :1, :].expand(-1, (k_sz - 1) * dil2, -1)
+            x2 = torch.cat([pad2, h1], dim=1)
+            w2 = torch.cat([x2[:, i * dil2 : i * dil2 + t_len, :] for i in range(k_sz)], dim=-1)
+            h2 = self.drop(F.silu(self.step_ln2(self.step_fc2(w2) + h1)))  # (B, T, H)
+        else:
+            h1 = self.drop(F.silu(self.step_ln1(self.step_fc1(seq))))
+            h2 = self.drop(F.silu(self.step_ln2(self.step_fc2(h1))))  # (B, T, H)
 
         t_idx = torch.arange(t_len, device=seq.device).unsqueeze(0)
         valid = (t_idx < lengths.unsqueeze(1)).to(seq.dtype)
@@ -285,7 +335,45 @@ class PurePerStepRbRLMLP(nn.Module):
                 prior_strength=ps,
                 local_prior_decay=decay,
                 max_history_pairs=self.max_history_pairs,
+                format=SEQ_REWARD_V2_FORMAT if self.is_tcn else SEQ_REWARD_FORMAT,
+                encoder_type=self.encoder_type,
+                in_dim=self.in_dim,
+                term_dim=self.term_dim,
+                step_skip_weight=(
+                    tuple(tuple(float(v) for v in row) for row in self.step_skip.weight.cpu().tolist())
+                    if self.step_skip is not None
+                    else None
+                ),
+                step_skip_bias=(
+                    tuple(float(v) for v in self.step_skip.bias.cpu().tolist())
+                    if self.step_skip is not None
+                    else None
+                ),
+                tcn_kernel_size=self.tcn_kernel_size,
+                tcn_dilation2=self.tcn_dilation2,
             )
+
+
+class CausalTcnRbRLModel(PurePerStepRbRLMLP):
+    """Convenience constructor for the v2 Pure-GEMM 2-Layer Dilated Causal TCN (`13D + term_11d`)."""
+
+    def __init__(
+        self,
+        *,
+        step_hidden_dim: int = 32,
+        emb_dim: int = 32,
+        phi_hidden_dim: int = 64,
+        dropout: float = 0.18,
+        max_history_pairs: int = 10,
+    ) -> None:
+        super().__init__(
+            step_hidden_dim=step_hidden_dim,
+            emb_dim=emb_dim,
+            phi_hidden_dim=phi_hidden_dim,
+            dropout=dropout,
+            max_history_pairs=max_history_pairs,
+            encoder_type=SEQ_REWARD_ENCODER_TCN,
+        )
 
 
 def _inv_softplus(val: float) -> float:
@@ -303,7 +391,7 @@ def sequence_reward_model_from_artifact(
     *,
     device: torch.device | str = "cpu",
 ) -> PurePerStepRbRLMLP:
-    """Load a `SequencePreferenceRewardArtifact` back into a PyTorch `PurePerStepRbRLMLP` (eval mode)."""
+    """Load a `SequencePreferenceRewardArtifact` (`v1 MLP` or `v2 TCN`) back into PyTorch (eval mode)."""
     dev = resolve_torch_device(str(device)) if isinstance(device, str) else device
     m = PurePerStepRbRLMLP(
         step_hidden_dim=artifact.step_hidden_dim,
@@ -311,8 +399,13 @@ def sequence_reward_model_from_artifact(
         phi_hidden_dim=artifact.phi_hidden_dim,
         dropout=0.0,
         max_history_pairs=artifact.max_history_pairs,
+        encoder_type=artifact.encoder_type,
     ).to(dev)
     with torch.no_grad():
+        if m.step_skip is not None:
+            assert artifact.step_skip_weight is not None and artifact.step_skip_bias is not None
+            m.step_skip.weight.copy_(torch.tensor(artifact.step_skip_weight, dtype=torch.float32, device=dev))
+            m.step_skip.bias.copy_(torch.tensor(artifact.step_skip_bias, dtype=torch.float32, device=dev))
         m.step_fc1.weight.copy_(torch.tensor(artifact.step_fc1_weight, dtype=torch.float32, device=dev))
         m.step_fc1.bias.copy_(torch.tensor(artifact.step_fc1_bias, dtype=torch.float32, device=dev))
         m.step_ln1.weight.copy_(torch.tensor(artifact.step_ln1_weight, dtype=torch.float32, device=dev))
@@ -385,9 +478,16 @@ def build_strict_causal_sequence_dataset(
     preference_pairs: Sequence[BeanPreferencePair],
     max_history_pairs: int = 10,
     user_cap_pairs: float = 25.0,
+    feature_version: int = 1,
     seed: int = 17,
 ) -> StrictCausalSequenceDataset:
     """Join canonical hydraulic episodes + rated shots + strict causal same-bean comparisons."""
+    fv = int(feature_version)
+    if fv not in (1, 2):
+        raise ValueError(f"feature_version must be 1 or 2, got {feature_version!r}")
+    in_dim = SEQ_REWARD_V2_IN_DIM if fv == 2 else SEQ_REWARD_IN_DIM
+    term_dim = SEQ_REWARD_V2_TERM_DIM if fv == 2 else SEQ_REWARD_TERM_DIM
+
     ep_by_id: dict[str, HydraulicTrainingEpisode] = {}
     for ep in episodes:
         if ep.step_count < 8:
@@ -410,10 +510,10 @@ def build_strict_causal_sequence_dataset(
 
     sid_to_idx = {sid: i for i, sid in enumerate(ordered_ids)}
     n_shots = len(ordered_ids)
-    seq_all = np.zeros((n_shots, SEQ_REWARD_MAX_LEN, SEQ_REWARD_IN_DIM), dtype=np.float32)
+    seq_all = np.zeros((n_shots, SEQ_REWARD_MAX_LEN, in_dim), dtype=np.float32)
     mass_all = np.zeros((n_shots, SEQ_REWARD_MAX_LEN), dtype=np.float32)
     len_all = np.zeros(n_shots, dtype=np.int64)
-    term_all = np.zeros((n_shots, SEQ_REWARD_TERM_DIM), dtype=np.float32)
+    term_all = np.zeros((n_shots, term_dim), dtype=np.float32)
     nuis_all = np.zeros((n_shots, SEQ_REWARD_NUIS_DIM), dtype=np.float32)
     raw_22 = np.zeros((n_shots, 22), dtype=np.float32)
 
@@ -422,7 +522,9 @@ def build_strict_causal_sequence_dataset(
         ep = ep_by_id[sid]
         f22 = rs.features.as_array()
         raw_22[i] = f22
-        obs = build_sequence_reward_trajectory_from_episode(ep, roast_level_code=float(f22[21]))
+        obs = build_sequence_reward_trajectory_from_episode(
+            ep, roast_level_code=float(f22[21]), feature_version=fv
+        )
         n2 = obs.step_count
         seq_all[i, :n2] = obs.seq
         mass_all[i, :n2] = obs.mass
@@ -565,18 +667,37 @@ def build_strict_causal_sequence_dataset(
     )
 
 
-def _apply_causal_smoothing_aug(seq: torch.Tensor, rng_torch: torch.Generator) -> torch.Tensor:
-    """Apply causal 3-tap bandwidth smoothing (50%) or mild sensor jitter (50%) for sim-to-real invariance."""
+def _apply_causal_smoothing_aug(
+    seq: torch.Tensor,
+    rng_torch: torch.Generator,
+    *,
+    term: torch.Tensor | None = None,
+    pump_flow_gain_aug_range: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Apply causal 3-tap bandwidth smoothing (50%) or mild sensor jitter (50%), plus consistent Q_pump gain aug."""
     b = seq.shape[0]
     do_sm = (torch.rand((b, 1, 1), generator=rng_torch, device=seq.device) < 0.50).to(seq.dtype)
     x = seq.clone()
-    ch = (0, 1, 3, 4, 5, 6)
+    has_qp = seq.shape[-1] >= SEQ_REWARD_V2_IN_DIM
+    ch = (0, 1, 3, 4, 5, 6, 10, 11, 12) if has_qp else (0, 1, 3, 4, 5, 6)
     sub = x[:, :, ch]
     pad = F.pad(sub.transpose(1, 2), (2, 0), mode="replicate")
     sm = (0.2 * pad[:, :, :-2] + 0.3 * pad[:, :, 1:-1] + 0.5 * pad[:, :, 2:]).transpose(1, 2)
     noise = torch.randn(sub.shape, generator=rng_torch, device=seq.device, dtype=seq.dtype) * 0.015
     x[:, :, ch] = do_sm * sm + (1.0 - do_sm) * (sub + noise)
-    return x
+    t_out = term
+    if has_qp and pump_flow_gain_aug_range > 0.0:
+        r = float(pump_flow_gain_aug_range)
+        gain = (1.0 - r) + (2.0 * r) * torch.rand((b, 1), generator=rng_torch, device=seq.device, dtype=seq.dtype)
+        qp_new = torch.clamp(x[:, :, 10] * gain, 0.0, 10.0 / 6.0)
+        x[:, :, 10] = qp_new
+        x[:, :, 11] = torch.clamp(x[:, :, 11] * gain, -2.0, 2.0)
+        qb_est = x[:, :, 1] * 4.0
+        x[:, :, 12] = torch.clamp((qp_new * 6.0 - qb_est) / 4.0, -0.5, 2.5)
+        if term is not None and term.shape[-1] >= SEQ_REWARD_V2_TERM_DIM:
+            t_out = term.clone()
+            t_out[:, 10] = torch.clamp(t_out[:, 10] * gain.squeeze(-1), 0.0, 10.0 / 6.0)
+    return x, t_out
 
 
 def _calibrate_temperature(logits: np.ndarray, y: np.ndarray) -> tuple[float, float]:
@@ -687,6 +808,7 @@ class SequencePreferenceRewardTrainer:
             phi_hidden_dim=cfg.phi_hidden_dim,
             dropout=cfg.dropout,
             max_history_pairs=cfg.max_history_pairs,
+            encoder_type=cfg.encoder_type,
         ).to(device)
         opt = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -716,11 +838,19 @@ class SequencePreferenceRewardTrainer:
                 uniq_s, inv = torch.unique(all_ids, return_inverse=True)
                 ml = int(len_g[uniq_s].max().item())
                 seq_u = seq_g[uniq_s, :ml]
+                term_u = term_g[uniq_s]
                 if cfg.use_smoothing_aug:
-                    seq_u = _apply_causal_smoothing_aug(seq_u, g_torch)
+                    seq_u, term_u_aug = _apply_causal_smoothing_aug(
+                        seq_u,
+                        g_torch,
+                        term=term_u,
+                        pump_flow_gain_aug_range=cfg.pump_flow_gain_aug_range if cfg.feature_version == 2 else 0.0,
+                    )
+                    assert term_u_aug is not None
+                    term_u = term_u_aug
 
                 rc_u, rt_u, e_u, r_step_u = model.encode_trajectories(
-                    seq_u, mass_g[uniq_s, :ml], len_g[uniq_s], term_g[uniq_s]
+                    seq_u, mass_g[uniq_s, :ml], len_g[uniq_s], term_u
                 )
                 g_u = rc_u + rt_u
 
@@ -814,6 +944,7 @@ class SequencePreferenceRewardTrainer:
             preference_pairs=preference_pairs,
             max_history_pairs=cfg.max_history_pairs,
             user_cap_pairs=cfg.user_cap_pairs,
+            feature_version=cfg.feature_version,
             seed=cfg.seed,
         )
 
@@ -964,6 +1095,9 @@ class GpuSequenceRewardEnsembleScorer:
         self.device = resolve_torch_device(str(device)) if isinstance(device, str) else device
         self.k_ens = ensemble.ensemble_size
         self.emb_dim = ensemble.emb_dim
+        self.in_dim = ensemble.in_dim
+        self.term_dim = ensemble.term_dim
+        self.feature_version = ensemble.feature_version
         self.max_hist = ensemble.max_history_pairs
         self.rep_index = ensemble.representative_index
         self.rep_artifact = ensemble.representative_member
@@ -1002,10 +1136,10 @@ class GpuSequenceRewardEnsembleScorer:
             chunk = obs_list[s : s + chunk_size]
             b = len(chunk)
             ml = max(o.step_count for o in chunk)
-            seq_a = np.zeros((b, ml, SEQ_REWARD_IN_DIM), dtype=np.float32)
+            seq_a = np.zeros((b, ml, self.in_dim), dtype=np.float32)
             mass_a = np.zeros((b, ml), dtype=np.float32)
             len_a = np.zeros(b, dtype=np.int64)
-            term_a = np.zeros((b, SEQ_REWARD_TERM_DIM), dtype=np.float32)
+            term_a = np.zeros((b, self.term_dim), dtype=np.float32)
             for i, o in enumerate(chunk):
                 L = o.step_count
                 seq_a[i, :L] = o.seq
@@ -1205,10 +1339,10 @@ class GpuSequenceRewardEnsembleScorer:
         beta = self.ensemble.default_lcb_beta if lcb_beta is None else float(lcb_beta)
 
         ml = max(o.step_count for o in obs_list)
-        seq_a = np.zeros((b, ml, SEQ_REWARD_IN_DIM), dtype=np.float32)
+        seq_a = np.zeros((b, ml, self.in_dim), dtype=np.float32)
         mass_a = np.zeros((b, ml), dtype=np.float32)
         len_a = np.zeros(b, dtype=np.int64)
-        term_a = np.zeros((b, SEQ_REWARD_TERM_DIM), dtype=np.float32)
+        term_a = np.zeros((b, self.term_dim), dtype=np.float32)
         for i, o in enumerate(obs_list):
             L = o.step_count
             seq_a[i, :L] = o.seq
