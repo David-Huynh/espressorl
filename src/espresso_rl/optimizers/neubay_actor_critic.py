@@ -134,6 +134,9 @@ class NeubayTrainingConfig:
     bag_rollout_every: int = 1
     max_bag_buffer_bags: int = 512
     use_sequence_history_encoder: bool = False
+    use_centered_par: bool = False
+    zero_center_entropy_baseline: bool = False
+    equipped_soup_real_prob: float = 0.0
     safety: PolicySafetyConfig = field(default_factory=PolicySafetyConfig)
     device: str = "auto"
     seed: int = 17
@@ -200,6 +203,8 @@ class NeubayTrainingConfig:
             raise ValueError("bag_synth_style_prob must be in [0.0, 1.0]")
         if int(self.bag_rollout_batch_size) < 1 or int(self.bag_rollout_every) < 1 or int(self.max_bag_buffer_bags) < 1:
             raise ValueError("bag_rollout_batch_size, bag_rollout_every, and max_bag_buffer_bags must be >= 1")
+        if not math.isfinite(float(self.equipped_soup_real_prob)) or not (0.0 <= float(self.equipped_soup_real_prob) <= 0.5):
+            raise ValueError("equipped_soup_real_prob must be finite and in [0.0, 0.5]")
         dev = (self.device or "").strip().lower()
         if dev not in {"cpu", "cuda", "auto"} and not dev.startswith("cuda:"):
             raise ValueError(f"unsupported device: {self.device!r}")
@@ -1219,15 +1224,17 @@ class NeubayClosedLoopSimulator:
                 g_bev = F.softplus(raw_wm[:, 3]) * g_scale
             q_fill = F.softplus(raw_wm[:, 7]) * hs_gate
             q_flow_ctrl = torch.clamp(cur_qp + alpha_ctrl * (cmd_q_wm - cur_qp) + raw_wm[:, 8] * 1.5, 0.0, 15.0)
+            sat_gate = 1.0 - hs_gate
             if wm.dual_limit_physics:
                 has_q_cap = (cmd_q_wm > 0.1).to(raw_wm.dtype)
                 has_p_cap = (cmd_p_wm > 0.1).to(raw_wm.dtype)
-                flow_headroom = torch.sigmoid(3.0 * (cmd_q_wm - cur_qp - 0.3))
-                dp_tgt = cmd_p_wm - cur_p
-                eff_dp_tgt = torch.clamp(dp_tgt, max=0.0) + torch.clamp(dp_tgt, min=0.0) * (
-                    1.0 - has_q_cap + has_q_cap * flow_headroom
-                )
-                p_free = torch.clamp(cur_p + (alpha_ctrl * mode_p_wm) * eff_dp_tgt + raw_wm[:, 0] * 2.0, 0.0, 15.0)
+                # Saturated Darcy flow-cap equilibrium pressure P_eq where g_pump * phi(P_eq) == Q_cap
+                y_cap = torch.clamp((cmd_q_wm + 0.25) / torch.clamp(g_pump, min=0.05), min=0.0, max=6.0)
+                p_eq_cap = torch.clamp(0.5 * (y_cap * y_cap + y_cap * torch.sqrt(y_cap * y_cap + 4.0)), 0.0, 15.0)
+                p_cap_eff = (1.0 - has_q_cap * sat_gate) * cmd_p_wm + (
+                    has_q_cap * sat_gate
+                ) * torch.minimum(cmd_p_wm, p_eq_cap)
+                p_free = torch.clamp(cur_p + (alpha_ctrl * mode_p_wm) * (p_cap_eff - cur_p) + raw_wm[:, 0] * 2.0, 0.0, 15.0)
                 next_p = torch.clamp(
                     p_free - (mode_f_wm * has_p_cap) * F.softplus((p_free - cmd_p_wm) * 2.0) * 0.5,
                     0.0,
@@ -1248,14 +1255,23 @@ class NeubayClosedLoopSimulator:
                 q_darcy_pump = torch.clamp(q_darcy_pump, 0.0, 15.0)
             next_qp = (1.0 - mode_f_wm) * q_darcy_pump + mode_f_wm * q_flow_ctrl
             if wm.dual_limit_physics:
-                sat_gate = 1.0 - hs_gate
                 non_p_mode = 1.0 - mode_p_wm
                 c_pass = torch.sigmoid(raw_wm[:, 9] - 1.5)
-                next_qb = g_bev * p_drive + non_p_mode * (c_pass * sat_gate * next_qp)
+                raw_qb = torch.clamp(g_bev * p_drive + non_p_mode * (c_pass * sat_gate * next_qp), 0.0, 15.0)
+                # Incompressible mass continuity: scale Darcy beverage flow when Pressure-Mode flow cap throttles
+                # pump flow, and cap saturated Q_bev <= 1.10 * Q_pump + transient decompression vent.
+                q_darcy_only = torch.clamp(torch.clamp(g_pump * p_drive, 0.0, 15.0), min=0.05)
+                q_p_for_puck = torch.clamp(next_qp - q_fill * 0.5, min=0.0)
+                cap_scale = torch.clamp(q_p_for_puck / q_darcy_only, 0.0, 1.0)
+                pm_cap_gate = mode_p_wm * has_q_cap * sat_gate
+                pm_scale = (1.0 - pm_cap_gate) + pm_cap_gate * cap_scale
+                dp_neg = torch.clamp(cur_p - next_p, min=0.0)
+                sat_max_qb = next_qp * 1.10 + 0.15 * dp_neg + 0.05
+                next_qb = torch.minimum(raw_qb * pm_scale, sat_max_qb)
             else:
                 next_qb = g_bev * p_drive
-            if use_causal_puck:
-                next_qb = torch.clamp(next_qb, 0.0, 15.0)
+                if use_causal_puck:
+                    next_qb = torch.clamp(next_qb, 0.0, 15.0)
             next_w = cur_w + next_qb * dt_s
             next_wp = cur_wp + next_qp * dt_s
 
@@ -2422,6 +2438,100 @@ def sample_bracketed_training_context(
     )
 
 
+def centered_par_reward(margin: float) -> float:
+    """Zero-centered Preference-Anchored Reward: 2 * sigmoid(margin) - 1 = tanh(margin / 2) in (-1, +1)."""
+    m = float(margin)
+    if not math.isfinite(m):
+        raise ValueError(f"PAR margin must be finite, got {margin!r}")
+    return float(math.tanh(0.5 * m))
+
+
+def compute_observable_par_references(train_contexts: Sequence[PolicyShotContext]) -> dict[str, float]:
+    """Compute leak-free, 100% bean-context-observable PAR reference scores from training contexts only."""
+    if not train_contexts:
+        raise ValueError("train_contexts must be non-empty")
+    all_vals = [float(c.human_h3_reward) for c in train_contexts]
+    cold_vals = [float(c.human_h3_reward) for c in train_contexts if c.bean_context.history_pair_count == 0]
+    warm_vals = [float(c.human_h3_reward) for c in train_contexts if c.bean_context.history_pair_count > 0]
+    base_cold = float(np.mean(cold_vals)) if cold_vals else float(np.mean(all_vals))
+    base_warm = float(np.mean(warm_vals)) if warm_vals else base_cold
+
+    cold_soup: list[float] = []
+    warm_soup: list[float] = []
+    cold_turbo: list[float] = []
+    cold_classic: list[float] = []
+    cold_rist: list[float] = []
+    cold_long: list[float] = []
+    for c in train_contexts:
+        seq = c.episode.sequence
+        pk = float(np.max(seq.pressure_bar))
+        dose = max(float(c.episode.dose_in_g or 18.0), 1.0)
+        y_end = float(c.episode.terminal_yield_g or np.max(seq.weight_g))
+        ratio = y_end / dose
+        r = float(c.human_h3_reward)
+        is_warm = c.bean_context.history_pair_count > 0
+        if pk <= 3.5:
+            (warm_soup if is_warm else cold_soup).append(r)
+        elif not is_warm:
+            if 4.0 <= pk <= 6.5 and ratio >= 2.2:
+                cold_turbo.append(r)
+            elif pk >= 7.5 and 1.7 <= ratio <= 2.4:
+                cold_classic.append(r)
+            if ratio <= 1.65:
+                cold_rist.append(r)
+            elif ratio >= 3.0:
+                cold_long.append(r)
+
+    soup_cold_ref = float(np.mean(cold_soup)) if cold_soup else base_cold
+    soup_warm_ref = float(np.mean(warm_soup)) if warm_soup else (soup_cold_ref + max(0.0, base_warm - base_cold))
+    return {
+        "open_adaptive": base_cold,
+        "warm_open": base_warm,
+        "soup_low_pressure": soup_cold_ref,
+        "warm_soup": soup_warm_ref,
+        "modern_turbo": float(np.mean(cold_turbo)) if cold_turbo else base_cold,
+        "classic_9bar": float(np.mean(cold_classic)) if cold_classic else base_cold,
+        "ristretto": float(np.mean(cold_rist)) if cold_rist else base_cold,
+        "long_allonge": float(np.mean(cold_long)) if cold_long else base_cold,
+    }
+
+
+def resolve_observable_par_ref(ctx: PolicyShotContext, ref_table: dict[str, float]) -> float:
+    """Resolve the deterministic, observable PAR reference score from `(style_prior, has_hist)`."""
+    sp = ctx.style_prior
+    is_warm = ctx.bean_context.history_pair_count > 0
+    if sp is not None and sp.style_id != "open_adaptive":
+        if sp.style_id == "soup_low_pressure":
+            return float(ref_table["warm_soup"] if is_warm else ref_table["soup_low_pressure"])
+        if sp.style_id in ref_table:
+            return float(ref_table[sp.style_id])
+        if sp.max_pressure_bar <= 3.8:
+            return float(ref_table["warm_soup"] if is_warm else ref_table["soup_low_pressure"])
+        if sp.max_pressure_bar <= 6.8:
+            return float(ref_table["modern_turbo"])
+        if sp.default_brew_ratio <= 1.65:
+            return float(ref_table["ristretto"])
+        if sp.default_brew_ratio >= 3.0:
+            return float(ref_table["long_allonge"])
+        return float(ref_table["classic_9bar"])
+    return float(ref_table["warm_open"] if is_warm else ref_table["open_adaptive"])
+
+
+def apply_terminal_centered_par(
+    episode: ReplayEpisode,
+    *,
+    terminal_score: float,
+    r_ref: float,
+) -> ReplayEpisode:
+    """Replace an episode's reward trajectory with pure terminal centered PAR in (-1, +1)."""
+    t_len = int(episode.obs.shape[0])
+    rew = np.zeros(t_len, dtype=np.float32)
+    if t_len > 0:
+        rew[-1] = float(centered_par_reward(float(terminal_score) - float(r_ref)))
+    episode.rew = rew
+    return episode
+
+
 class NeubayActorCriticTrainer:
     """Recurrent REDQ NEUBAY Actor-Critic trainer across all K=100 world models + frozen H3 reward."""
 
@@ -2526,16 +2636,93 @@ class NeubayActorCriticTrainer:
             use_sequence_history_encoder=cfg.use_sequence_history_encoder,
         )
 
+        par_refs = compute_observable_par_references(train_contexts) if cfg.use_centered_par else None
+        ent_shift = target_entropy if cfg.zero_center_entropy_baseline else 0.0
+
         # Populate real logged episode replay buffer (ratio kappa in NEUBAY).
-        real_buffer: list[ReplayEpisode] = [
-            build_real_replay_episode(
+        real_contexts: list[PolicyShotContext] = list(train_contexts)
+        real_buffer: list[ReplayEpisode] = []
+        for c in train_contexts:
+            ep = build_real_replay_episode(
                 c,
                 cfg.safety,
                 dual_limit=cfg.dual_limit,
                 reward_artifact=reward_artifact,
             )
-            for c in train_contexts
-        ]
+            if par_refs is not None:
+                apply_terminal_centered_par(ep, terminal_score=c.human_h3_reward, r_ref=resolve_observable_par_ref(c, par_refs))
+            real_buffer.append(ep)
+
+        # Optional Balanced Equipped-SOUP real replay tagging (gives Dual-Limit actors clean real Flow-Mode SOUP coverage).
+        soup_real_idxs_list: list[int] = []
+        if cfg.dual_limit and float(cfg.equipped_soup_real_prob) > 0.0:
+            sp_soup = BrewStylePrior.soup()
+            for c in train_contexts:
+                seq = c.episode.sequence
+                pk_p = float(np.max(seq.pressure_bar))
+                fm_frac = float(np.mean(seq.pump_target_mode == PUMP_TARGET_MODE_FLOW))
+                dose_g = float(c.episode.dose_in_g or 18.0)
+                y_end = float(c.episode.terminal_yield_g or np.max(seq.weight_g))
+                if pk_p <= 3.5 and (y_end / max(dose_g, 1.0)) >= 2.2 and fm_frac >= 0.40:
+                    y_h = sp_soup.suggested_yield_g(
+                        dose_g,
+                        min_yield_g=cfg.safety.min_yield_stop_g,
+                        max_yield_g=cfg.safety.max_yield_stop_g,
+                    )
+                    if cfg.use_sequence_history_encoder and seq_scorer is not None:
+                        b_ctx_s, hf_s, hlc_s, hm_s = seq_scorer.build_actor_history_inputs(
+                            c.seq_history_cache,
+                            dose_in_g=dose_g,
+                            target_yield_hint_g=y_h,
+                            roast_level_code=c.roast_level_code,
+                            style_prior=sp_soup,
+                            history_encoding_mode=cfg.history_encoding_mode,
+                        )
+                    else:
+                        b_ctx_s = build_bean_taste_context(
+                            reward_artifact,
+                            c.history,
+                            dose_in_g=dose_g,
+                            target_yield_hint_g=y_h,
+                            roast_level_code=c.roast_level_code,
+                            style_prior=sp_soup,
+                            history_encoding_mode=cfg.history_encoding_mode,
+                        )
+                        hf_s, hlc_s, hm_s = c.hist_pair_feats, c.hist_pair_log_conf, c.hist_pair_mask
+                    c_soup = PolicyShotContext(
+                        episode_id=c.episode_id,
+                        user_id=c.user_id,
+                        episode=c.episode,
+                        history=c.history,
+                        roast_level_code=c.roast_level_code,
+                        target_yield_hint_g=y_h,
+                        bean_context=b_ctx_s,
+                        human_h3_reward=c.human_h3_reward,
+                        style_prior=sp_soup,
+                        hist_pair_feats=hf_s,
+                        hist_pair_log_conf=hlc_s,
+                        hist_pair_mask=hm_s,
+                        seq_history_cache=c.seq_history_cache,
+                        real_dense_rewards=c.real_dense_rewards,
+                        seq_obs=c.seq_obs,
+                    )
+                    ep_s = build_real_replay_episode(
+                        c_soup,
+                        cfg.safety,
+                        dual_limit=cfg.dual_limit,
+                        reward_artifact=reward_artifact,
+                    )
+                    if par_refs is not None:
+                        apply_terminal_centered_par(
+                            ep_s,
+                            terminal_score=c.human_h3_reward,
+                            r_ref=resolve_observable_par_ref(c_soup, par_refs),
+                        )
+                    soup_real_idxs_list.append(len(real_buffer))
+                    real_contexts.append(c_soup)
+                    real_buffer.append(ep_s)
+        soup_real_indices = np.asarray(soup_real_idxs_list, dtype=np.int64)
+
         use_multi_shot_bags = int(cfg.bag_horizon) > 1 and float(cfg.bag_rollout_ratio) > 0.0
         style_pools = (
             build_training_style_pools(train_contexts)
@@ -2552,7 +2739,7 @@ class NeubayActorCriticTrainer:
         def _ensure_real_next_state(idx: int) -> ReplayEpisode:
             ep = real_buffer[idx]
             if ep.next_shot_obs0 is None:
-                c = train_contexts[idx]
+                c = real_contexts[idx]
                 if cfg.use_sequence_history_encoder and seq_scorer is not None:
                     fv_real = seq_scorer.feature_version
                     real_obs = c.seq_obs if (c.seq_obs is not None and c.seq_obs.feature_version == fv_real) else build_sequence_reward_trajectory_from_episode(c.episode, roast_level_code=c.roast_level_code, feature_version=fv_real)
@@ -2677,7 +2864,7 @@ class NeubayActorCriticTrainer:
             pi_a0, pi_lp0, _ = actor.sample_sequence(obs0_t, hf0_t, hlc0_t, hm0_t)
             q0_all, _ = target_critic.forward_sequence(obs0_t, pi_a0, hf0_t, hlc0_t, hm0_t)
             q0_min = q0_all.index_select(0, sub_idx).min(dim=0).values[:, 0]
-            return q0_min - alpha_val * pi_lp0[:, 0]
+            return q0_min - alpha_val * (pi_lp0[:, 0] + ent_shift)
         warm_train_indices = np.asarray(
             [i for i, c in enumerate(train_contexts) if c.bean_context.history_pair_count > 0],
             dtype=np.int64,
@@ -2723,6 +2910,67 @@ class NeubayActorCriticTrainer:
             rng.shuffle(out)
             return out
 
+        def _sample_real_batch_indices(n: int) -> np.ndarray:
+            if len(soup_real_indices) > 0 and float(cfg.equipped_soup_real_prob) > 0.0:
+                n_eq = min(max(1, int(round(n * float(cfg.equipped_soup_real_prob)))), n)
+                rem = n - n_eq
+                parts_r: list[np.ndarray] = [soup_real_indices[rng.integers(0, len(soup_real_indices), size=n_eq)]]
+                if rem > 0:
+                    parts_r.append(_sample_train_indices(rem))
+                out_r = np.concatenate(parts_r, axis=0)
+                rng.shuffle(out_r)
+                return out_r
+            return _sample_train_indices(n)
+
+        def _equip_style_prior(c: PolicyShotContext, sp: BrewStylePrior, *, override_y: bool) -> PolicyShotContext:
+            dose_g = float(c.episode.dose_in_g or 18.0)
+            y_hint = (
+                sp.suggested_yield_g(
+                    dose_g,
+                    min_yield_g=cfg.safety.min_yield_stop_g,
+                    max_yield_g=cfg.safety.max_yield_stop_g,
+                )
+                if override_y
+                else float(c.target_yield_hint_g)
+            )
+            if cfg.use_sequence_history_encoder and seq_scorer is not None:
+                b_ctx, hf_s, hlc_s, hm_s = seq_scorer.build_actor_history_inputs(
+                    c.seq_history_cache,
+                    dose_in_g=dose_g,
+                    target_yield_hint_g=y_hint,
+                    roast_level_code=c.roast_level_code,
+                    style_prior=sp,
+                    history_encoding_mode=cfg.history_encoding_mode,
+                )
+            else:
+                b_ctx = build_bean_taste_context(
+                    reward_artifact,
+                    c.history,
+                    dose_in_g=dose_g,
+                    target_yield_hint_g=y_hint,
+                    roast_level_code=c.roast_level_code,
+                    style_prior=sp,
+                    history_encoding_mode=cfg.history_encoding_mode,
+                )
+                hf_s, hlc_s, hm_s = c.hist_pair_feats, c.hist_pair_log_conf, c.hist_pair_mask
+            return PolicyShotContext(
+                episode_id=c.episode_id,
+                user_id=c.user_id,
+                episode=c.episode,
+                history=c.history,
+                roast_level_code=c.roast_level_code,
+                target_yield_hint_g=y_hint,
+                bean_context=b_ctx,
+                human_h3_reward=c.human_h3_reward,
+                style_prior=sp,
+                hist_pair_feats=hf_s,
+                hist_pair_log_conf=hlc_s,
+                hist_pair_mask=hm_s,
+                seq_history_cache=c.seq_history_cache,
+                real_dense_rewards=c.real_dense_rewards,
+                seq_obs=c.seq_obs,
+            )
+
         def _sample_contexts(n: int) -> list[PolicyShotContext]:
             idxs = _sample_train_indices(n)
             sampled = [train_contexts[int(i)] for i in idxs]
@@ -2736,6 +2984,7 @@ class NeubayActorCriticTrainer:
             cold_p = float(cfg.style_randomization_prob) if cfg.dual_limit else 0.0
             warm_p = 0.4 * cold_p
             brack_p = float(cfg.bracketed_history_prob)
+            balance_soup = cfg.dual_limit and float(cfg.equipped_soup_real_prob) > 0.0
             for c in sampled:
                 if style_pools is not None and brack_p > 0.0 and rng.random() < brack_p:
                     synth = sample_bracketed_training_context(
@@ -2749,71 +2998,46 @@ class NeubayActorCriticTrainer:
                         use_sequence_history_encoder=cfg.use_sequence_history_encoder,
                     )
                     if synth is not None:
+                        if balance_soup and synth.episode_id.startswith("bracket_soup_") and rng.random() < 0.40:
+                            synth = _equip_style_prior(synth, BrewStylePrior.soup(), override_y=True)
                         out_ctxs.append(synth)
                         continue
                 if not cfg.dual_limit or cold_p <= 0.0:
                     out_ctxs.append(c)
                     continue
-                sp, override_y = sample_training_style_prior(
-                    c,
-                    rng,
-                    cold_randomization_prob=cold_p,
-                    warm_randomization_prob=warm_p,
-                    continuous_corridor_prob=0.50,
-                )
+                if balance_soup and float(np.max(c.episode.sequence.pressure_bar)) <= 3.5 and rng.random() < 0.45:
+                    sp, override_y = BrewStylePrior.soup(), True
+                else:
+                    sp, override_y = sample_training_style_prior(
+                        c,
+                        rng,
+                        cold_randomization_prob=cold_p,
+                        warm_randomization_prob=warm_p,
+                        continuous_corridor_prob=0.50,
+                    )
                 if sp is not None:
-                    dose_g = float(c.episode.dose_in_g or 18.0)
-                    y_hint = (
-                        sp.suggested_yield_g(
-                            dose_g,
-                            min_yield_g=cfg.safety.min_yield_stop_g,
-                            max_yield_g=cfg.safety.max_yield_stop_g,
-                        )
-                        if override_y
-                        else float(c.target_yield_hint_g)
-                    )
-                    if cfg.use_sequence_history_encoder and seq_scorer is not None:
-                        b_ctx, hf_s, hlc_s, hm_s = seq_scorer.build_actor_history_inputs(
-                            c.seq_history_cache,
-                            dose_in_g=dose_g,
-                            target_yield_hint_g=y_hint,
-                            roast_level_code=c.roast_level_code,
-                            style_prior=sp,
-                            history_encoding_mode=cfg.history_encoding_mode,
-                        )
-                    else:
-                        b_ctx = build_bean_taste_context(
-                            reward_artifact,
-                            c.history,
-                            dose_in_g=dose_g,
-                            target_yield_hint_g=y_hint,
-                            roast_level_code=c.roast_level_code,
-                            style_prior=sp,
-                            history_encoding_mode=cfg.history_encoding_mode,
-                        )
-                        hf_s, hlc_s, hm_s = c.hist_pair_feats, c.hist_pair_log_conf, c.hist_pair_mask
-                    out_ctxs.append(
-                        PolicyShotContext(
-                            episode_id=c.episode_id,
-                            user_id=c.user_id,
-                            episode=c.episode,
-                            history=c.history,
-                            roast_level_code=c.roast_level_code,
-                            target_yield_hint_g=y_hint,
-                            bean_context=b_ctx,
-                            human_h3_reward=c.human_h3_reward,
-                            style_prior=sp,
-                            hist_pair_feats=hf_s,
-                            hist_pair_log_conf=hlc_s,
-                            hist_pair_mask=hm_s,
-                            seq_history_cache=c.seq_history_cache,
-                            real_dense_rewards=c.real_dense_rewards,
-                            seq_obs=c.seq_obs,
-                        )
-                    )
+                    out_ctxs.append(_equip_style_prior(c, sp, override_y=override_y))
                 else:
                     out_ctxs.append(c)
             return out_ctxs
+
+        def _shape_rollout_batch(rb: SimulatedRolloutBatch, ctxs: Sequence[PolicyShotContext]) -> list[ReplayEpisode]:
+            if par_refs is not None:
+                for ep, c, r_term in zip(rb.episodes, ctxs, rb.h3_rewards):
+                    apply_terminal_centered_par(
+                        ep,
+                        terminal_score=float(r_term),
+                        r_ref=resolve_observable_par_ref(c, par_refs),
+                    )
+            return rb.episodes
+
+        def _shape_bag_batch(bags_in: list[BagRolloutEpisode], seeds: Sequence[PolicyShotContext]) -> list[BagRolloutEpisode]:
+            if par_refs is not None:
+                for bg, seed_c in zip(bags_in, seeds):
+                    for s_i, (ep, r_term) in enumerate(zip(bg.shots, bg.shot_rewards)):
+                        r_ref_s = float(par_refs["warm_open"] if s_i > 0 else resolve_observable_par_ref(seed_c, par_refs))
+                        apply_terminal_centered_par(ep, terminal_score=float(r_term), r_ref=r_ref_s)
+            return bags_in
 
         # Precompute fixed unseen-user evaluation subset & human baseline audit once.
         eval_sub = list(eval_contexts)
@@ -2826,9 +3050,10 @@ class NeubayActorCriticTrainer:
         if use_multi_shot_bags:
             n_warm_bags = max(2, cfg.warmup_rollout_batches // 2)
             for _ in range(n_warm_bags):
+                b_seeds = _sample_bag_seeds(cfg.bag_rollout_batch_size)
                 fresh_bags = simulator.rollout_bag_batch(
                     actor,
-                    _sample_bag_seeds(cfg.bag_rollout_batch_size),
+                    b_seeds,
                     bag_horizon=cfg.bag_horizon,
                     rng=rng,
                     deterministic=False,
@@ -2837,7 +3062,7 @@ class NeubayActorCriticTrainer:
                     ou_rho_yield=cfg.ou_rho_yield,
                     ou_rho_mode=cfg.ou_rho_mode,
                 )
-                bag_buffer.extend(fresh_bags)
+                bag_buffer.extend(_shape_bag_batch(fresh_bags, b_seeds))
             if len(bag_buffer) > cfg.max_bag_buffer_bags:
                 bag_buffer = bag_buffer[-cfg.max_bag_buffer_bags :]
             n_warm_single = max(1, cfg.warmup_rollout_batches // 2) if cfg.bag_rollout_ratio < 1.0 else 0
@@ -2856,14 +3081,16 @@ class NeubayActorCriticTrainer:
                     ou_rho_mode=cfg.ou_rho_mode,
                     return_features=True,
                 )
+                _shape_rollout_batch(rb, s_ctxs)
                 model_buffer.extend(_attach_single_rollout_next_states(rb, s_ctxs))
             if len(model_buffer) > cfg.max_model_buffer_episodes:
                 model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
         else:
             for _ in range(cfg.warmup_rollout_batches):
+                w_ctxs = _sample_contexts(cfg.rollout_batch_size)
                 rb = simulator.rollout_batch(
                     actor,
-                    _sample_contexts(cfg.rollout_batch_size),
+                    w_ctxs,
                     rng=rng,
                     deterministic=False,
                     seed_prefix_prob=cfg.seed_prefix_prob,
@@ -2873,7 +3100,7 @@ class NeubayActorCriticTrainer:
                     ou_rho_yield=cfg.ou_rho_yield,
                     ou_rho_mode=cfg.ou_rho_mode,
                 )
-                model_buffer.extend(rb.episodes)
+                model_buffer.extend(_shape_rollout_batch(rb, w_ctxs))
             if len(model_buffer) > cfg.max_model_buffer_episodes:
                 model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
 
@@ -2887,16 +3114,20 @@ class NeubayActorCriticTrainer:
             if use_multi_shot_bags:
                 should_roll_bags = (it == 1) or ((it - 1) % int(cfg.bag_rollout_every) == 0)
                 if should_roll_bags:
-                    fresh_bags_iter = simulator.rollout_bag_batch(
-                        actor,
-                        _sample_bag_seeds(cfg.bag_rollout_batch_size),
-                        bag_horizon=cfg.bag_horizon,
-                        rng=rng,
-                        deterministic=False,
-                        ou_rho_pressure=cfg.ou_rho_pressure,
-                        ou_rho_flow=cfg.ou_rho_flow,
-                        ou_rho_yield=cfg.ou_rho_yield,
-                        ou_rho_mode=cfg.ou_rho_mode,
+                    b_seeds = _sample_bag_seeds(cfg.bag_rollout_batch_size)
+                    fresh_bags_iter = _shape_bag_batch(
+                        simulator.rollout_bag_batch(
+                            actor,
+                            b_seeds,
+                            bag_horizon=cfg.bag_horizon,
+                            rng=rng,
+                            deterministic=False,
+                            ou_rho_pressure=cfg.ou_rho_pressure,
+                            ou_rho_flow=cfg.ou_rho_flow,
+                            ou_rho_yield=cfg.ou_rho_yield,
+                            ou_rho_mode=cfg.ou_rho_mode,
+                        ),
+                        b_seeds,
                     )
                     last_fresh_bags = fresh_bags_iter
                     bag_buffer.extend(fresh_bags_iter)
@@ -2920,13 +3151,15 @@ class NeubayActorCriticTrainer:
                             return_features=True,
                         )
                         last_roll_batch = roll_batch
+                        _shape_rollout_batch(roll_batch, s_ctxs)
                         model_buffer.extend(_attach_single_rollout_next_states(roll_batch, s_ctxs))
                         if len(model_buffer) > cfg.max_model_buffer_episodes:
                             model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
             else:
+                r_ctxs = _sample_contexts(cfg.rollout_batch_size)
                 roll_batch = simulator.rollout_batch(
                     actor,
-                    _sample_contexts(cfg.rollout_batch_size),
+                    r_ctxs,
                     rng=rng,
                     deterministic=False,
                     seed_prefix_prob=cfg.seed_prefix_prob,
@@ -2936,7 +3169,7 @@ class NeubayActorCriticTrainer:
                     ou_rho_yield=cfg.ou_rho_yield,
                     ou_rho_mode=cfg.ou_rho_mode,
                 )
-                model_buffer.extend(roll_batch.episodes)
+                model_buffer.extend(_shape_rollout_batch(roll_batch, r_ctxs))
                 if len(model_buffer) > cfg.max_model_buffer_episodes:
                     model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
 
@@ -2968,7 +3201,7 @@ class NeubayActorCriticTrainer:
                     for bg in sampled_bags:
                         batch_eps.extend(bg.shots)
                     if n_real > 0 and real_buffer:
-                        r_idxs = _sample_train_indices(n_real)
+                        r_idxs = _sample_real_batch_indices(n_real)
                         other_eps.extend(_ensure_real_next_state(int(i)) for i in r_idxs)
                     if n_single > 0 and model_buffer:
                         m_idxs = rng.integers(0, len(model_buffer), size=n_single)
@@ -2979,7 +3212,7 @@ class NeubayActorCriticTrainer:
                     n_real = min(max(0, n_real), cfg.train_batch_size)
                     n_model = cfg.train_batch_size - n_real
                     if n_real > 0 and real_buffer:
-                        r_idxs = _sample_train_indices(n_real)
+                        r_idxs = _sample_real_batch_indices(n_real)
                         batch_eps.extend(real_buffer[int(i)] for i in r_idxs)
                     if n_model > 0 and model_buffer:
                         m_idxs = rng.integers(0, len(model_buffer), size=n_model)
@@ -2999,7 +3232,7 @@ class NeubayActorCriticTrainer:
                     q_targ_all, _ = target_critic.forward_sequence(obs_b, pi_act.detach(), hf_b, hlc_b, hm_b)  # (E_Q, B, T)
                     sub_idx = torch.randperm(cfg.critic_ensemble_size, device=device)[: cfg.redq_subset_size]
                     q_sub_min = q_targ_all.index_select(0, sub_idx).min(dim=0).values  # (B, T)
-                    v_all = q_sub_min - alpha_val * pi_lp.detach()  # (B, T)
+                    v_all = q_sub_min - alpha_val * (pi_lp.detach() + ent_shift)  # (B, T)
                     v_next = torch.zeros_like(v_all)
                     v_next[:, :-1] = v_all[:, 1:]
 
@@ -3044,7 +3277,7 @@ class NeubayActorCriticTrainer:
                                 terminal_bootstrap=term_boot_m,
                             )
                             td_targets[idx_m] = td_m
-                            g_bag_next = td_m[:, 0] - alpha_val * pi_lp.detach()[idx_m, 0]
+                            g_bag_next = td_m[:, 0] - alpha_val * (pi_lp.detach()[idx_m, 0] + ent_shift)
 
                         if other_eps:
                             term_boot_o = (float(cfg.bag_gamma) * v_other_next).unsqueeze(1).expand_as(rew_b[n_bag_eps:])

@@ -97,6 +97,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Encode the Actor's bean taste history using A3's representative trajectory encoder instead of H3-v2.",
     )
     parser.add_argument(
+        "--centered-par",
+        action="store_true",
+        help="Use zero-centered terminal Preference-Anchored Reward tanh((R - R_ref)/2) with observable bean-context R_ref.",
+    )
+    parser.add_argument(
+        "--zero-center-entropy",
+        action="store_true",
+        help="Zero-center the SAC target entropy baseline (-alpha * (log_pi + target_entropy)) to eliminate variable-horizon duration bias.",
+    )
+    parser.add_argument(
+        "--equipped-soup-real-prob",
+        type=float,
+        default=0.0,
+        help="Fraction of real replay batches drawn from Equipped-SOUP tagged Flow-Mode SOUP shots [0.0, 0.5] (also balances synthetic SOUP conditioning).",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=Path("data/models/neubay_actor_v1.json"),
@@ -216,6 +232,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         bag_rollout_every=args.bag_rollout_every,
         max_bag_buffer_bags=args.max_bag_buffer_bags,
         use_sequence_history_encoder=args.use_sequence_history_encoder,
+        use_centered_par=args.centered_par,
+        zero_center_entropy_baseline=args.zero_center_entropy,
+        equipped_soup_real_prob=args.equipped_soup_real_prob,
         safety=safety_cfg,
         device=args.device,
         seed=args.seed,
@@ -286,7 +305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             device=args.device,
             seed=args.seed,
         )
-        _tr_c, eval_c = split_contexts_by_user(ctxs, eval_user_fraction=args.eval_user_fraction, seed=args.seed)
+        tr_c, eval_c = split_contexts_by_user(ctxs, eval_user_fraction=args.eval_user_fraction, seed=args.seed)
         audit_rep = audit_neubay_policy(
             pol_art,
             wm_m,
@@ -297,6 +316,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             episodes=eps_all,
             sequence_reward_ensemble=seq_ens,
             sequence_lcb_beta=args.sequence_lcb_beta,
+            reference_contexts=tr_c,
             eval_episodes=args.eval_episodes,
             artifact_bytes=args.out.stat().st_size if args.out.is_file() else 0,
             load_ms=ld_ms,

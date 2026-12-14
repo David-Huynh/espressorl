@@ -879,6 +879,117 @@ class NeubayActorCriticTests(unittest.TestCase):
             self.assertEqual(rep.artifact.action_dim, 4)
             self.assertEqual(rep.metrics.actor_audit.safety_violations, 0)
 
+    def test_centered_par_zero_centered_entropy_and_balanced_soup_mix(self) -> None:
+        from espresso_rl.optimizers.neubay_actor_critic import (
+            NeubayActorCriticTrainer,
+            apply_terminal_centered_par,
+            build_real_replay_episode,
+            centered_par_reward,
+            compute_observable_par_references,
+            resolve_observable_par_ref,
+        )
+
+        # 1. Pure centered PAR bounds & invalid-input rejections.
+        self.assertAlmostEqual(centered_par_reward(0.0), 0.0, places=9)
+        self.assertGreater(centered_par_reward(2.0), 0.7)
+        self.assertLess(centered_par_reward(100.0), 1.000001)
+        self.assertGreater(centered_par_reward(-100.0), -1.000001)
+        self.assertAlmostEqual(centered_par_reward(-1.5), -centered_par_reward(1.5), places=9)
+        for bad_m in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                centered_par_reward(bad_m)
+        with self.assertRaises(ValueError):
+            compute_observable_par_references([])
+        for bad_p in (-0.1, 0.6, float("nan")):
+            with self.assertRaises(ValueError):
+                NeubayTrainingConfig(equipped_soup_real_prob=bad_p)
+
+        # 2. Observable PAR references distinguish Cold/Warm Open & SOUP cleanly without leakage.
+        reward_art = _make_dummy_reward_artifact(emb_dim=8)
+        ep_c9 = parse_gaggimate_export_payload(
+            _make_gaggimate_v8_export(shot_id="par_c9", with_scale=True, puck_conductance=0.55, steady_pressure_bar=9.0),
+            trust_weight=1.0,
+        )
+        ep_sp = parse_gaggimate_export_payload(
+            _make_gaggimate_v8_export(shot_id="par_sp", with_scale=True, puck_conductance=1.80, steady_pressure_bar=2.5),
+            trust_weight=1.0,
+        )
+        b_cold = build_bean_taste_context(reward_art, BeanPreferenceHistory.empty(), dose_in_g=18.0, target_yield_hint_g=36.0, style_prior=BrewStylePrior.open_adaptive())
+        dummy_f = extract_reward_features_22d(
+            elapsed_s=np.arange(ep_c9.step_count, dtype=np.float64) * ep_c9.dt_s,
+            pressure_bar=ep_c9.sequence.pressure_bar,
+            pressure_target_bar=ep_c9.sequence.pressure_target_bar,
+            beverage_flow_gs=ep_c9.sequence.beverage_flow_g_s,
+            weight_g=ep_c9.sequence.weight_g,
+            temperature_c=ep_c9.sequence.temperature_c,
+            valve_open=ep_c9.sequence.valve_open,
+            dose_g=18.0,
+            beverage_out_g=ep_c9.terminal_yield_g,
+            shot_time_s=float((ep_c9.step_count - 1) * ep_c9.dt_s),
+            roast_level_code=3.0,
+        )
+        h_warm = BeanPreferenceHistory(
+            comparisons=(HistoricalPreferenceObservation(dummy_f, dummy_f, confidence=1.0),),
+            prior_shot_features=(dummy_f,),
+        )
+        b_warm = build_bean_taste_context(reward_art, h_warm, dose_in_g=18.0, target_yield_hint_g=36.0, style_prior=BrewStylePrior.open_adaptive())
+        b_soup_cold = build_bean_taste_context(reward_art, BeanPreferenceHistory.empty(), dose_in_g=18.0, target_yield_hint_g=54.0, style_prior=BrewStylePrior.soup())
+        b_soup_warm = build_bean_taste_context(reward_art, h_warm, dose_in_g=18.0, target_yield_hint_g=54.0, style_prior=BrewStylePrior.soup())
+
+        c_cold = PolicyShotContext("c_cold", "u1", ep_c9, BeanPreferenceHistory.empty(), 0.0, 36.0, b_cold, -0.40, BrewStylePrior.open_adaptive())
+        c_warm = PolicyShotContext("c_warm", "u1", ep_c9, h_warm, 0.0, 36.0, b_warm, -0.10, BrewStylePrior.open_adaptive())
+        c_sp_c = PolicyShotContext("c_sp_c", "u2", ep_sp, BeanPreferenceHistory.empty(), 0.0, 54.0, b_soup_cold, -1.10, BrewStylePrior.soup())
+        c_sp_w = PolicyShotContext("c_sp_w", "u2", ep_sp, h_warm, 0.0, 54.0, b_soup_warm, -0.70, BrewStylePrior.soup())
+
+        refs = compute_observable_par_references([c_cold, c_warm, c_sp_c, c_sp_w])
+        self.assertAlmostEqual(resolve_observable_par_ref(c_cold, refs), -0.75, places=6)
+        self.assertAlmostEqual(resolve_observable_par_ref(c_warm, refs), -0.40, places=6)
+        self.assertAlmostEqual(resolve_observable_par_ref(c_sp_c, refs), -1.10, places=6)
+        self.assertAlmostEqual(resolve_observable_par_ref(c_sp_w, refs), -0.70, places=6)
+        sp_rand_long = BrewStylePrior("rand_cold", 1.0, 8.5, 0.5, 6.0, default_brew_ratio=3.4)
+        c_rand_long = PolicyShotContext("c_rl", "u3", ep_c9, BeanPreferenceHistory.empty(), 0.0, 61.0, b_cold, -0.5, sp_rand_long)
+        self.assertTrue(bool(np.isfinite(resolve_observable_par_ref(c_rand_long, refs))))
+
+        # 3. End-to-end trainer run on CPU with gamma=1.0, Centered PAR, Zero-Centered Entropy, and Balanced SOUP mix.
+        wm = VectorizedHydraulicGRUEnsemble(ensemble_size=4, hidden_dim=16, num_layers=1, dual_limit_physics=True)
+        cfg = NeubayTrainingConfig(
+            rnn_hidden_dim=16,
+            mlp_hidden_dim=16,
+            critic_ensemble_size=4,
+            redq_subset_size=2,
+            gamma=1.0,
+            reward_scale=20.0,
+            rollout_batch_size=4,
+            train_batch_size=4,
+            total_iterations=2,
+            updates_per_iteration=2,
+            warmup_rollout_batches=1,
+            eval_episode_count=4,
+            skip_bean_context=True,
+            dual_limit=True,
+            use_centered_par=True,
+            zero_center_entropy_baseline=True,
+            equipped_soup_real_prob=0.10,
+            soup_sample_prob=0.25,
+            style_randomization_prob=0.5,
+            safety=PolicySafetyConfig(min_pressure_bar=0.5, max_shot_steps=40, min_shot_steps=12),
+            device="cpu",
+            seed=19,
+        )
+        trainer = NeubayActorCriticTrainer(cfg)
+        art, metrics = trainer.train_and_evaluate(
+            world_model=wm,
+            reward_artifact=reward_art,
+            train_contexts=[c_cold, c_warm, c_sp_c, c_sp_w],
+            eval_contexts=[c_cold, c_warm, c_sp_c, c_sp_w],
+        )
+        self.assertEqual(metrics.actor_audit.safety_violations, 0)
+        self.assertTrue(art.dual_limit)
+        ep_dummy = build_real_replay_episode(c_cold, cfg.safety, dual_limit=True, reward_artifact=reward_art)
+        apply_terminal_centered_par(ep_dummy, terminal_score=0.25, r_ref=-0.75)
+        self.assertTrue(np.all(ep_dummy.rew[:-1] == 0.0))
+        self.assertAlmostEqual(float(ep_dummy.rew[-1]), centered_par_reward(1.0), places=6)
+
 
 if __name__ == "__main__":
     unittest.main()

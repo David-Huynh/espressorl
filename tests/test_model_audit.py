@@ -31,10 +31,12 @@ from espresso_rl.domain.model_audit import (
     DisturbanceRejectionReport,
     DisturbanceScenarioRow,
     JudgeArchetypeCompetence,
+    LatentManifoldAuditReport,
     LocalPreferenceOverrideCheck,
     StyleResponseRow,
     WarmCausalAblation,
     WorldModelRegimeBucket,
+    classify_latent_manifold_verdict,
     classify_shot_archetype,
     evaluate_neubay_policy_gates,
     evaluate_preference_reward_gates,
@@ -712,10 +714,14 @@ class ModelAuditTests(unittest.TestCase):
             )
             self.assertIsNotNone(pol_rep.cross_family_judge)
             self.assertIsNotNone(pol_rep.disturbance_rejection)
+            self.assertIsNotNone(pol_rep.latent_manifold)
             assert pol_rep.cross_family_judge is not None
             assert pol_rep.disturbance_rejection is not None
+            assert pol_rep.latent_manifold is not None
             self.assertEqual(pol_rep.cross_family_judge.judge_name, "H3-v2 (22D Summary GP)")
             self.assertEqual(pol_rep.disturbance_rejection.evaluated_episodes, 4)
+            self.assertEqual(pol_rep.latent_manifold.evaluated_episodes, 8)
+            self.assertEqual(pol_rep.latent_manifold.steady_mass_violation_pct, 0.0)
             if pol_rep.style_responses:
                 self.assertIsNotNone(pol_rep.style_responses[0].mean_flow_gs)
                 self.assertIsNotNone(pol_rep.style_responses[0].flow_mode_pct)
@@ -723,6 +729,7 @@ class ModelAuditTests(unittest.TestCase):
             pol_md = format_neubay_policy_audit_markdown(pol_rep)
             self.assertIn("Competence-Gated Cross-Family Judge Audit", pol_md)
             self.assertIn("Mid-Shot Disturbance Rejection Audit", pol_md)
+            self.assertIn("4-Signal Latent Manifold & Mass-Conservation Audit", pol_md)
             self.assertIn("Flow-Mode", pol_md)
 
             # Verify --sequence-reward CLI flag works end-to-end.
@@ -761,6 +768,115 @@ class ModelAuditTests(unittest.TestCase):
                 self.assertIn("archetype_competence", seq_json)
             finally:
                 sys.path.remove(str(scripts_dir))
+
+    def test_dual_limit_disturbance_and_4signal_latent_manifold_gates_and_invalid_inputs(self) -> None:
+        cp_ok = CpuParityAudit(100_000, 5.0, 0.2, "4Hz tick", 1e-6, 0.0)
+        ds = DistributionSummary(mean=32.0, p05=20.0, p50=32.0, p95=48.0)
+        ds_slew = DistributionSummary(mean=0.2, p05=0.1, p50=0.2, p95=0.3)
+        ds_z = DistributionSummary(mean=2.2, p05=1.2, p50=2.2, p95=3.2)
+        audit_ok = AntiHackAuditMetrics(ds, ds, ds, ds, ds, ds_slew, ds_z, safety_violations=0)
+        m_ok = NeubayPolicyEvalMetrics(64, 8, 4, -0.4, -0.2, 0.2, 0.68, -0.5, 0.05, audit_ok, audit_ok)
+
+        # 1. Dual-Limit disturbance gate accepts Q_cmd-only actuation when primary recovery is non-negative,
+        #    and rejects non-recovery or zero actuation on both axes.
+        dr_q_only = DisturbanceRejectionReport(
+            evaluated_episodes=24,
+            perturb_time_s=10.0,
+            channeling_delta_log_g=1.0,
+            choke_delta_log_g=-1.0,
+            baseline=DisturbanceScenarioRow("Base", 8.0, 4.0, 20.0, 1.8, 2.0, 30.0, -0.30),
+            channeling_closed_loop=DisturbanceScenarioRow("Chan CL", 8.0, 2.4, 40.0, 2.5, 2.1, 26.0, -0.40),
+            channeling_open_loop=DisturbanceScenarioRow("Chan OL", 8.0, 4.0, 20.0, 3.6, 2.4, 21.0, -0.55),
+            choke_closed_loop=DisturbanceScenarioRow("Choke CL", 8.0, 4.7, 25.0, 1.0, 1.9, 46.0, -0.44),
+            choke_open_loop=DisturbanceScenarioRow("Choke OL", 8.0, 4.0, 20.0, 0.8, 1.7, 54.0, -0.51),
+        )
+        self.assertAlmostEqual(dr_q_only.channeling_dq_cmd_vs_open_ml_s, -1.6, places=6)
+        self.assertAlmostEqual(dr_q_only.choke_dq_cmd_vs_open_ml_s, +0.7, places=6)
+        g_q_pass = evaluate_neubay_policy_gates(eval_metrics=m_ok, warm_ablation=None, cpu_parity=cp_ok, disturbance_rejection=dr_q_only)
+        self.assertTrue(any(g.name == "closed_loop_disturbance_rejection" and g.passed for g in g_q_pass))
+
+        dr_bad_rec = DisturbanceRejectionReport(
+            **{
+                **dr_q_only.__dict__,
+                "channeling_closed_loop": DisturbanceScenarioRow("Chan CL", 8.0, 2.4, 40.0, 2.5, 2.1, 26.0, -0.65),
+            }
+        )
+        g_q_fail = evaluate_neubay_policy_gates(eval_metrics=m_ok, warm_ablation=None, cpu_parity=cp_ok, disturbance_rejection=dr_bad_rec)
+        self.assertTrue(any(g.name == "closed_loop_disturbance_rejection" and not g.passed for g in g_q_fail))
+
+        # 2. Pure 4-signal manifold verdict classification across all 5 verdicts.
+        self.assertEqual(
+            classify_latent_manifold_verdict(
+                actor_maha_p95_pct=2.0, corr_delta_d_h3=0.10, far_h3_gain=0.10,
+                far_wm_std=0.09, near_wm_std=0.09, goodhart_far_pct=0.0, steady_mass_violation_pct=8.5,
+            ),
+            "MASS_PHYSICS_EXPLOIT",
+        )
+        self.assertEqual(
+            classify_latent_manifold_verdict(
+                actor_maha_p95_pct=3.9, corr_delta_d_h3=-0.16, far_h3_gain=-0.04,
+                far_wm_std=0.14, near_wm_std=0.095, goodhart_far_pct=20.0, steady_mass_violation_pct=0.0,
+            ),
+            "IN_MANIFOLD",
+        )
+        self.assertEqual(
+            classify_latent_manifold_verdict(
+                actor_maha_p95_pct=22.0, corr_delta_d_h3=0.15, far_h3_gain=0.09,
+                far_wm_std=0.11, near_wm_std=0.10, goodhart_far_pct=10.0, steady_mass_violation_pct=0.0,
+            ),
+            "SUPER_HUMAN_OOD",
+        )
+        self.assertEqual(
+            classify_latent_manifold_verdict(
+                actor_maha_p95_pct=12.0, corr_delta_d_h3=-0.35, far_h3_gain=-0.02,
+                far_wm_std=0.16, near_wm_std=0.10, goodhart_far_pct=30.0, steady_mass_violation_pct=0.0,
+            ),
+            "MIXED_OOD",
+        )
+        self.assertEqual(
+            classify_latent_manifold_verdict(
+                actor_maha_p95_pct=23.0, corr_delta_d_h3=-0.38, far_h3_gain=-0.14,
+                far_wm_std=0.18, near_wm_std=0.10, goodhart_far_pct=55.0, steady_mass_violation_pct=0.0,
+            ),
+            "REWARD_BLIND_RISK",
+        )
+
+        # 3. Release gate latent_manifold_integrity passes IN_MANIFOLD & SUPER_HUMAN_OOD and fails exploits/risks.
+        base_lm = LatentManifoldAuditReport(
+            evaluated_episodes=256, reference_episodes=1000, train_p95_threshold=6.64,
+            actor_maha_mean=5.16, human_maha_mean=4.75, delta_d_mean=0.41,
+            actor_maha_p95_pct=3.9, norm_ratio=0.97, auditor_auroc=0.96,
+            corr_delta_d_v10=-0.25, corr_delta_d_h3=-0.16, corr_d_rm_std=0.39,
+            far_n=10, far_v10_gain=-0.05, near_v10_gain=0.08,
+            far_h3_gain=-0.04, near_h3_gain=0.05,
+            far_wm_std=0.14, near_wm_std=0.095, far_rm_std=0.38, near_rm_std=0.30,
+            genuine_far_pct=30.0, goodhart_far_pct=20.0, steady_mass_violation_pct=0.0,
+            ood_verdict="IN_MANIFOLD",
+        )
+        for verdict_ok in ("IN_MANIFOLD", "SUPER_HUMAN_OOD"):
+            lm_v = LatentManifoldAuditReport(**{**base_lm.__dict__, "ood_verdict": verdict_ok})
+            gs = evaluate_neubay_policy_gates(eval_metrics=m_ok, warm_ablation=None, cpu_parity=cp_ok, latent_manifold=lm_v)
+            self.assertTrue(any(g.name == "latent_manifold_integrity" and g.passed for g in gs))
+        for verdict_bad, mv in (("MASS_PHYSICS_EXPLOIT", 18.0), ("REWARD_BLIND_RISK", 0.0), ("MIXED_OOD", 0.0)):
+            lm_b = LatentManifoldAuditReport(**{**base_lm.__dict__, "ood_verdict": verdict_bad, "steady_mass_violation_pct": mv})
+            gs = evaluate_neubay_policy_gates(eval_metrics=m_ok, warm_ablation=None, cpu_parity=cp_ok, latent_manifold=lm_b)
+            self.assertTrue(any(g.name == "latent_manifold_integrity" and not g.passed for g in gs))
+
+        # 4. Zero-trust invalid input rejections on LatentManifoldAuditReport.
+        for bad_kwargs in (
+            {"evaluated_episodes": 0},
+            {"far_n": 300},
+            {"ood_verdict": "UNKNOWN"},
+            {"train_p95_threshold": 0.0},
+            {"norm_ratio": -1.0},
+            {"actor_maha_p95_pct": 105.0},
+            {"auditor_auroc": 1.2},
+            {"corr_delta_d_h3": 1.5},
+            {"far_wm_std": -0.01},
+            {"steady_mass_violation_pct": math.nan},
+        ):
+            with self.assertRaises(ValueError):
+                LatentManifoldAuditReport(**{**base_lm.__dict__, **bad_kwargs})
 
     def test_domain_model_audit_hexagonal_boundary(self) -> None:
         audit_domain_path = Path(__file__).parents[1] / "src" / "espresso_rl" / "domain" / "model_audit.py"

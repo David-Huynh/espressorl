@@ -22,6 +22,7 @@ from espresso_rl.domain.model_audit import (
     DisturbanceRejectionReport,
     DisturbanceScenarioRow,
     JudgeArchetypeCompetence,
+    LatentManifoldAuditReport,
     LocalPreferenceOverrideCheck,
     NeubayPolicyAuditReport,
     PreferenceRewardAuditReport,
@@ -33,6 +34,7 @@ from espresso_rl.domain.model_audit import (
     WorldModelAuditReport,
     WorldModelHorizonBucket,
     WorldModelRegimeBucket,
+    classify_latent_manifold_verdict,
     classify_reward_features_archetype,
     evaluate_neubay_policy_gates,
     evaluate_preference_reward_gates,
@@ -1227,6 +1229,305 @@ def _audit_disturbance_rejection(
     )
 
 
+def _binary_auroc_rank(y_true: np.ndarray, scores: np.ndarray) -> float:
+    """Exact Mann-Whitney U rank AUROC with tie averaging (zero external dependencies)."""
+    y = np.asarray(y_true, dtype=np.int64)
+    s = np.asarray(scores, dtype=np.float64)
+    n_pos = int(np.sum(y == 1))
+    n_neg = int(np.sum(y == 0))
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+    order = np.argsort(s, kind="mergesort")
+    ranks = np.empty_like(order, dtype=np.float64)
+    s_ord = s[order]
+    i = 0
+    n = len(s_ord)
+    while i < n:
+        j = i + 1
+        while j < n and s_ord[j] == s_ord[i]:
+            j += 1
+        ranks[order[i:j]] = 0.5 * (i + j - 1) + 1.0
+        i = j
+    return float((float(np.sum(ranks[y == 1])) - 0.5 * n_pos * (n_pos + 1)) / float(n_pos * n_neg))
+
+
+def _safe_pearson_corr(a: np.ndarray, b: np.ndarray) -> float:
+    if len(a) < 3 or float(np.std(a)) < 1e-9 or float(np.std(b)) < 1e-9:
+        return 0.0
+    return float(np.clip(np.corrcoef(a, b)[0, 1], -1.0, 1.0))
+
+
+@torch.no_grad()
+def _audit_latent_manifold(
+    *,
+    actor: torch.nn.Module,
+    sim: NeubayClosedLoopSimulator,
+    eval_sub: Sequence[PolicyShotContext],
+    reference_contexts: Sequence[PolicyShotContext],
+    reward_artifact: PreferenceRewardArtifact,
+    seq_scorer: GpuSequenceRewardEnsembleScorer,
+    rated_shots: Sequence[RatedPreferenceShot] | None = None,
+    sequence_lcb_beta: float | None = None,
+    seed: int = 17,
+) -> LatentManifoldAuditReport | None:
+    """4-signal L2-normalized archetype-conditional base_emb OOD & mass-conservation audit."""
+    if len(eval_sub) < 4 or not reference_contexts:
+        return None
+
+    fv = seq_scorer.feature_version
+    lcb_beta = seq_scorer.ensemble.default_lcb_beta if sequence_lcb_beta is None else float(sequence_lcb_beta)
+    rs_by_id = {s.shot_id: s for s in rated_shots if not s.excluded} if rated_shots is not None else {}
+
+    def _ctx_seq_obs(c: PolicyShotContext) -> SequenceShotObservation:
+        if c.seq_obs is not None and c.seq_obs.feature_version == fv:
+            return c.seq_obs
+        return build_sequence_reward_trajectory_from_episode(
+            c.episode,
+            roast_level_code=c.roast_level_code,
+            feature_version=fv,
+        )
+
+    def _ctx_features(c: PolicyShotContext) -> RewardShotFeatures:
+        rs = rs_by_id.get(c.episode_id)
+        if rs is not None:
+            return rs.features
+        ep = c.episode
+        seq = ep.sequence
+        n_pts = ep.step_count
+        return extract_reward_features_22d(
+            elapsed_s=np.arange(n_pts, dtype=np.float64) * float(ep.dt_s),
+            pressure_bar=seq.pressure_bar,
+            pressure_target_bar=seq.pressure_target_bar,
+            beverage_flow_gs=seq.beverage_flow_g_s,
+            weight_g=seq.weight_g,
+            temperature_c=seq.temperature_c,
+            valve_open=seq.valve_open,
+            dose_g=float(ep.dose_in_g or 18.0),
+            beverage_out_g=float(ep.terminal_yield_g or np.max(seq.weight_g)),
+            shot_time_s=float((n_pts - 1) * float(ep.dt_s)),
+            roast_level_code=c.roast_level_code,
+        )
+
+    # 1. Fit L2-normalized archetype-conditional Mahalanobis reference on real shots.
+    ref_list = list(reference_contexts)
+    ref_obs = [_ctx_seq_obs(c) for c in ref_list]
+    ref_archs = np.asarray([classify_reward_features_archetype(_ctx_features(c)) for c in ref_list])
+    ref_chunks = [
+        seq_scorer.encode_observations_base_embs(ref_obs[s : s + 512])
+        for s in range(0, len(ref_obs), 512)
+    ]
+    ref_embs = np.concatenate(ref_chunks, axis=1).astype(np.float64)  # (K_R, N_ref, E)
+    k_r, n_ref, e_dim = ref_embs.shape
+    ref_u = ref_embs / np.maximum(np.linalg.norm(ref_embs, axis=-1, keepdims=True), 1e-6)
+
+    unique_archs = sorted(a for a in set(ref_archs.tolist()) if int(np.sum(ref_archs == a)) >= 20)
+    if unique_archs:
+        class_masks_list = [ref_archs == a for a in unique_archs]
+    else:
+        class_masks_list = [np.ones(n_ref, dtype=bool)]
+    n_c = len(class_masks_list)
+    mus = np.zeros((k_r, n_c, e_dim), dtype=np.float64)
+    inv_covs = np.zeros((k_r, n_c, e_dim, e_dim), dtype=np.float64)
+    eye_e = 1e-4 * np.eye(e_dim, dtype=np.float64)
+    for k in range(k_r):
+        ek = ref_u[k]
+        xc_parts: list[np.ndarray] = []
+        c_mus: list[np.ndarray] = []
+        for m in class_masks_list:
+            mu_c = np.mean(ek[m], axis=0)
+            c_mus.append(mu_c)
+            xc_parts.append(ek[m] - mu_c[None, :])
+        xc_all = np.concatenate(xc_parts, axis=0)
+        cov_tied = (xc_all.T @ xc_all) / float(max(1, len(xc_all) - n_c)) + eye_e
+        for ci, (mu_c, m) in enumerate(zip(c_mus, class_masks_list)):
+            xc = ek[m] - mu_c[None, :]
+            cov_c = (xc.T @ xc) / float(max(1, int(np.sum(m)) - 1)) + eye_e
+            cov_shrunk = 0.5 * cov_c + 0.5 * cov_tied
+            mus[k, ci] = mu_c
+            inv_covs[k, ci] = np.linalg.inv(cov_shrunk)
+
+    def _maha_dists(embs_k_n_e: np.ndarray) -> np.ndarray:
+        embs_f = embs_k_n_e.astype(np.float64)
+        embs_u = embs_f / np.maximum(np.linalg.norm(embs_f, axis=-1, keepdims=True), 1e-6)
+        n_q = embs_u.shape[1]
+        d_acc = np.zeros(n_q, dtype=np.float64)
+        for k in range(k_r):
+            d_classes = np.empty((n_c, n_q), dtype=np.float64)
+            for ci in range(n_c):
+                diff = embs_u[k] - mus[k, ci][None, :]
+                quad = np.einsum("ni,ij,nj->n", diff, inv_covs[k, ci], diff)
+                d_classes[ci] = np.sqrt(np.maximum(quad, 0.0))
+            d_acc += np.min(d_classes, axis=0)
+        return d_acc / float(k_r)
+
+    train_d = _maha_dists(ref_embs)
+    train_p95 = max(1e-6, float(np.percentile(train_d, 95.0)))
+
+    # 2. Roll out actor deterministically on eval_sub + encode human & actor base_emb.
+    k_eval = np.random.default_rng(seed + 777).integers(0, sim.wm.ensemble_size, size=len(eval_sub)).tolist()
+    rb_ev = sim.rollout_batch(
+        actor,
+        eval_sub,
+        rng=np.random.default_rng(1),
+        deterministic=True,
+        fixed_member_indices=k_eval,
+        return_features=True,
+    )
+    act_seq_obs = (
+        rb_ev.extracted_seq_obs
+        if rb_ev.extracted_seq_obs is not None
+        else _rollout_sequence_observations(rb_ev, eval_sub, feature_version=fv)
+    )
+    hum_obs = [_ctx_seq_obs(c) for c in eval_sub]
+    hum_embs = seq_scorer.encode_observations_base_embs(hum_obs)
+    act_embs = seq_scorer.encode_observations_base_embs(act_seq_obs)
+    d_hum = _maha_dists(hum_embs)
+    d_act = _maha_dists(act_embs)
+    delta_d = d_act - d_hum
+
+    hum_v10 = np.asarray([c.human_h3_reward for c in eval_sub], dtype=np.float64)
+    act_v10 = rb_ev.h3_rewards.astype(np.float64)
+    v10_gain = act_v10 - hum_v10
+
+    hum_feats = [_ctx_features(c) for c in eval_sub]
+    act_feats = rb_ev.extracted_features if rb_ev.extracted_features is not None else _extract_batch_features(rb_ev, eval_sub)
+    hum_h3 = np.asarray([reward_artifact.score(f, c.history) for f, c in zip(hum_feats, eval_sub)], dtype=np.float64)
+    act_h3 = np.asarray([reward_artifact.score(f, c.history) for f, c in zip(act_feats, eval_sub)], dtype=np.float64)
+    h3_gain = act_h3 - hum_h3
+
+    _, _, _, act_rm_std, _ = seq_scorer.score_batch_steps_lcb(
+        act_seq_obs,
+        [c.seq_history_cache for c in eval_sub],
+        lcb_beta=lcb_beta,
+    )
+    act_rm_std = act_rm_std.astype(np.float64)
+
+    hum_norm = float(np.mean(np.linalg.norm(hum_embs.astype(np.float64), axis=-1)))
+    act_norm = float(np.mean(np.linalg.norm(act_embs.astype(np.float64), axis=-1)))
+    norm_ratio = max(1e-6, act_norm / max(hum_norm, 1e-6))
+
+    # 5-fold stratified Ridge linear probe AUROC separating real vs. actor L2-normalized base_emb.
+    hum_u = hum_embs / np.maximum(np.linalg.norm(hum_embs, axis=-1, keepdims=True), 1e-6)
+    act_u = act_embs / np.maximum(np.linalg.norm(act_embs, axis=-1, keepdims=True), 1e-6)
+    n_r, n_a = hum_u.shape[1], act_u.shape[1]
+    n_folds = min(5, n_r, n_a)
+    if n_folds < 2:
+        auroc = 0.5
+    else:
+        y_bin = np.concatenate([np.zeros(n_r, dtype=np.int64), np.ones(n_a, dtype=np.int64)])
+        rng_cv = np.random.default_rng(seed)
+        folds = np.concatenate([rng_cv.permutation(n_r) % n_folds, rng_cv.permutation(n_a) % n_folds])
+        aurocs: list[float] = []
+        for k in range(k_r):
+            x_all = np.concatenate([hum_u[k], act_u[k]], axis=0).astype(np.float64)
+            oof_scores = np.zeros(len(y_bin), dtype=np.float64)
+            for f_idx in range(n_folds):
+                val_m = folds == f_idx
+                tr_m = ~val_m
+                x_tr = x_all[tr_m]
+                y_tr = y_bin[tr_m].astype(np.float64) * 2.0 - 1.0
+                mu_f = x_tr.mean(axis=0, keepdims=True)
+                sd_f = x_tr.std(axis=0, keepdims=True) + 1e-5
+                xz_tr = (x_tr - mu_f) / sd_f
+                xz_va = (x_all[val_m] - mu_f) / sd_f
+                d_f = xz_tr.shape[1]
+                x_aug = np.concatenate([xz_tr, np.ones((len(xz_tr), 1), dtype=np.float64)], axis=1)
+                reg = 10.0 * np.eye(d_f + 1, dtype=np.float64)
+                reg[-1, -1] = 0.0
+                w_probe = np.linalg.solve(x_aug.T @ x_aug + reg, x_aug.T @ y_tr)
+                oof_scores[val_m] = xz_va @ w_probe[:-1] + w_probe[-1]
+            aurocs.append(_binary_auroc_rank(y_bin, oof_scores))
+        auroc = float(np.clip(np.mean(aurocs), 0.0, 1.0))
+
+    # 3. Signal 3: 5-WM cross-physics dispersion across independent K-ensemble shifts.
+    if sim.wm.ensemble_size <= 1:
+        wm_std = np.zeros(len(eval_sub), dtype=np.float64)
+    else:
+        shifts = (11, 29, 47, 67, 83) if sim.wm.ensemble_size >= 10 else tuple(range(1, min(6, sim.wm.ensemble_size)))
+        other_scores = []
+        for sh in shifts:
+            k_alt = [(k + sh) % sim.wm.ensemble_size for k in k_eval]
+            rb_alt = sim.rollout_batch(
+                actor,
+                eval_sub,
+                rng=np.random.default_rng(1),
+                deterministic=True,
+                fixed_member_indices=k_alt,
+            )
+            other_scores.append(rb_alt.h3_rewards.astype(np.float64))
+        wm_std = np.std(np.stack(other_scores, axis=0), axis=0) if len(other_scores) >= 2 else np.zeros(len(eval_sub), dtype=np.float64)
+
+    # 4. Signal 4: Saturated incompressible mass continuity (wp >= 20 ml: mean Q_bev <= 1.15 * mean Q_pump + 0.1).
+    mass_viol = 0
+    mass_checked = 0
+    for ep in rb_ev.episodes:
+        wp = ep.obs[:, 4].astype(np.float64) * 60.0
+        qp = ep.obs[:, 1].astype(np.float64) * 6.0
+        qb = ep.obs[:, 2].astype(np.float64) * 4.0
+        sat_m = (wp >= 20.0) & (qb >= 0.3)
+        if sat_m.any():
+            mass_checked += 1
+            if float(np.mean(qb[sat_m])) > 1.15 * float(np.mean(qp[sat_m])) + 0.1:
+                mass_viol += 1
+    mass_viol_pct = 100.0 * float(mass_viol) / float(max(1, mass_checked))
+
+    far_m = d_act > train_p95
+    near_m = ~far_m
+    far_n = int(np.sum(far_m))
+    p95_pct = 100.0 * float(np.mean(far_m))
+    corr_dd_v10 = _safe_pearson_corr(delta_d, v10_gain)
+    corr_dd_h3 = _safe_pearson_corr(delta_d, h3_gain)
+    corr_d_std = _safe_pearson_corr(d_act, act_rm_std)
+
+    far_v10_g = float(np.mean(v10_gain[far_m])) if far_n > 0 else 0.0
+    near_v10_g = float(np.mean(v10_gain[near_m])) if bool(np.any(near_m)) else 0.0
+    far_h3_g = float(np.mean(h3_gain[far_m])) if far_n > 0 else 0.0
+    near_h3_g = float(np.mean(h3_gain[near_m])) if bool(np.any(near_m)) else 0.0
+    far_wm_std = float(np.mean(wm_std[far_m])) if far_n > 0 else 0.0
+    near_wm_std = float(np.mean(wm_std[near_m])) if bool(np.any(near_m)) else 0.0
+    far_rm_std = float(np.mean(act_rm_std[far_m])) if far_n > 0 else 0.0
+    near_rm_std = float(np.mean(act_rm_std[near_m])) if bool(np.any(near_m)) else 0.0
+    genuine_far_pct = 100.0 * float(np.mean((v10_gain[far_m] > 0.0) & (h3_gain[far_m] > 0.0))) if far_n > 0 else 0.0
+    goodhart_far_pct = 100.0 * float(np.mean((v10_gain[far_m] > 0.1) & (h3_gain[far_m] < -0.1))) if far_n > 0 else 0.0
+
+    verdict = classify_latent_manifold_verdict(
+        actor_maha_p95_pct=p95_pct,
+        corr_delta_d_h3=corr_dd_h3,
+        far_h3_gain=far_h3_g,
+        far_wm_std=far_wm_std,
+        near_wm_std=near_wm_std,
+        goodhart_far_pct=goodhart_far_pct,
+        steady_mass_violation_pct=mass_viol_pct,
+    )
+    return LatentManifoldAuditReport(
+        evaluated_episodes=len(eval_sub),
+        reference_episodes=n_ref,
+        train_p95_threshold=train_p95,
+        actor_maha_mean=float(np.mean(d_act)),
+        human_maha_mean=float(np.mean(d_hum)),
+        delta_d_mean=float(np.mean(delta_d)),
+        actor_maha_p95_pct=p95_pct,
+        norm_ratio=norm_ratio,
+        auditor_auroc=auroc,
+        corr_delta_d_v10=corr_dd_v10,
+        corr_delta_d_h3=corr_dd_h3,
+        corr_d_rm_std=corr_d_std,
+        far_n=far_n,
+        far_v10_gain=far_v10_g,
+        near_v10_gain=near_v10_g,
+        far_h3_gain=far_h3_g,
+        near_h3_gain=near_h3_g,
+        far_wm_std=far_wm_std,
+        near_wm_std=near_wm_std,
+        far_rm_std=far_rm_std,
+        near_rm_std=near_rm_std,
+        genuine_far_pct=genuine_far_pct,
+        goodhart_far_pct=goodhart_far_pct,
+        steady_mass_violation_pct=mass_viol_pct,
+        ood_verdict=verdict,
+    )
+
+
 @torch.no_grad()
 def audit_preference_reward(
     reward_artifact: PreferenceRewardArtifact,
@@ -1606,7 +1907,9 @@ def audit_neubay_policy(
     sequence_reward_ensemble: SequencePreferenceRewardEnsembleArtifact | None = None,
     cross_family_sequence_reward: SequencePreferenceRewardEnsembleArtifact | None = None,
     sequence_lcb_beta: float | None = None,
+    reference_contexts: Sequence[PolicyShotContext] | None = None,
     run_disturbance_audit: bool = True,
+    run_latent_manifold_audit: bool = True,
     eval_episodes: int = 256,
     bag_count: int = 48,
     artifact_bytes: int = 0,
@@ -2175,6 +2478,21 @@ def audit_neubay_policy(
         if run_disturbance_audit
         else None
     )
+    latent_manifold = (
+        _audit_latent_manifold(
+            actor=actor,
+            sim=sim,
+            eval_sub=eval_sub,
+            reference_contexts=reference_contexts if reference_contexts is not None else eval_contexts,
+            reward_artifact=reward_artifact,
+            seq_scorer=seq_scorer,
+            rated_shots=rated_shots,
+            sequence_lcb_beta=sequence_lcb_beta,
+            seed=seed,
+        )
+        if (run_latent_manifold_audit and seq_scorer is not None)
+        else None
+    )
 
     cpu_parity = CpuParityAudit(
         artifact_bytes=artifact_bytes,
@@ -2190,6 +2508,7 @@ def audit_neubay_policy(
         cross_family_judge=cross_family_judge,
         disturbance_rejection=disturbance_rejection,
         coarse_soup_style_responses=coarse_soup_rows,
+        latent_manifold=latent_manifold,
     )
     return NeubayPolicyAuditReport(
         training_steps=actor_artifact.training_steps,
@@ -2203,6 +2522,7 @@ def audit_neubay_policy(
         sequential_bags=tuple(seq_rows),
         cross_family_judge=cross_family_judge,
         disturbance_rejection=disturbance_rejection,
+        latent_manifold=latent_manifold,
         cpu_parity=cpu_parity,
         gates=gates,
     )

@@ -1049,6 +1049,66 @@ class HydraulicWorldModelTrainingTests(unittest.TestCase):
         # On the exact same actor and same WM member, the coarse puck reaches target yield faster than the fine puck!
         self.assertLess(float(sim_out.shot_times_s[1]), float(sim_out.shot_times_s[0]))
 
+    def test_mass_conserving_pressure_mode_flow_cap_drops_pressure_and_couples_bev_flow(self) -> None:
+        import torch
+
+        wm = VectorizedHydraulicGRUEnsemble(
+            ensemble_size=2,
+            hidden_dim=16,
+            num_layers=1,
+            dual_limit_physics=True,
+            causal_puck_permeability=False,
+        ).eval()
+        with torch.no_grad():
+            wm.head_weight.zero_()
+            wm.head_bias.zero_()
+            wm.head_bias[:, 0] = 0.0    # neutral pressure residual
+            wm.head_bias[:, 1] = 2.0    # alpha_ctrl ~ 0.88
+            wm.head_bias[:, 2] = 1.5    # high Darcy g_pump (~1.7)
+            wm.head_bias[:, 3] = 1.4    # high Darcy g_bev (~1.6)
+            wm.head_bias[:, 7] = -6.0   # tiny q_fill
+            wm.head_bias[:, 9] = 0.0
+
+            # Saturated coarse puck in Pressure Mode with P_cmd = 9.0 bar and tight Q_cmd = 0.6 ml/s cap.
+            x_cap = torch.zeros((1, 20, 14), dtype=torch.float32)
+            x_cap[:, :, 0] = 0.90        # starts at 9.0 bar
+            x_cap[:, :, 1] = 0.90        # P_cmd = 9.0 bar
+            x_cap[:, :, 2] = 0.6 / 6.0   # prev Q_pump = 0.6 ml/s
+            x_cap[:, :, 3] = 0.6 / 6.0   # tight Q_cmd = 0.6 ml/s cap
+            x_cap[:, :, 4] = 1.2         # 72 ml pumped (saturated: sat_gate ~ 0.97)
+            x_cap[:, :, 6] = 1.0         # valve open
+            x_cap[:, :, 7] = 1.0         # pressure mode
+            roll_cap = wm.rollout_autoregressive(x_cap, dt_s=0.25, prefix_steps=1, mask_scale_inputs=True)
+
+            # 1. Pressure MUST relax downward well below 9.0 bar toward Darcy equilibrium P_eq!
+            p_end = float(roll_cap.pressure_bar[:, :, -1].mean().item())
+            qp_end = float(roll_cap.pump_flow_ml_s[:, :, -1].mean().item())
+            qb_end = float(roll_cap.beverage_flow_g_s[:, :, -1].mean().item())
+            self.assertLess(p_end, 4.0)
+            self.assertLess(qp_end, 1.0)
+            # 2. Incompressible mass continuity: saturated Q_bev NEVER violates Q_bev <= 1.15 * Q_pump + 0.1!
+            self.assertLessEqual(qb_end, 1.15 * qp_end + 0.1)
+
+            # 3. Exact < 1e-5 parity between forward(x_pf) and rollout_autoregressive(x_cap) under active Q_cap!
+            t_len = x_cap.shape[1]
+            x_pf = x_cap.unsqueeze(0).expand(2, 1, t_len, 14).clone()
+            x_pf[:, :, 1:, 0] = roll_cap.pressure_bar[:, :, :-1] / 10.0
+            x_pf[:, :, 1:, 2] = roll_cap.pump_flow_ml_s[:, :, :-1] / 6.0
+            wp_base = x_cap[:, 0, 4].view(1, 1, 1) * 60.0
+            wp_inc = torch.cumsum(roll_cap.pump_flow_ml_s[:, :, :-1] * 0.25, dim=2)
+            x_pf[:, :, 1:, 4] = torch.clamp((wp_base + wp_inc) / 60.0, 0.0, 8.5)
+            fp, fqp, fqb, *_ = wm.forward(x_pf, dt_s=0.25)
+            self.assertLess(float(torch.max(torch.abs(fp - roll_cap.pressure_bar)).item()), 1e-5)
+            self.assertLess(float(torch.max(torch.abs(fqp - roll_cap.pump_flow_ml_s)).item()), 1e-5)
+            self.assertLess(float(torch.max(torch.abs(fqb - roll_cap.beverage_flow_g_s)).item()), 1e-5)
+
+            # 4. Unconstrained Pressure Mode (Q_cmd = 8.0 ml/s) stays high-pressure & high-flow!
+            x_unc = x_cap.clone()
+            x_unc[:, :, 3] = 8.0 / 6.0
+            roll_unc = wm.rollout_autoregressive(x_unc, dt_s=0.25, prefix_steps=1, mask_scale_inputs=True)
+            self.assertGreater(float(roll_unc.pressure_bar[:, :, -1].mean().item()), 8.0)
+            self.assertGreater(float(roll_unc.beverage_flow_g_s[:, :, -1].mean().item()), qb_end + 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

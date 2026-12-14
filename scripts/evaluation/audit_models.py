@@ -117,6 +117,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--actor-owns-yield", action="store_true", help="Evaluate policy contexts using dose-anchored nominal yield.")
     parser.add_argument("--sequence-lcb-beta", type=float, default=None, help="Optional LCB beta override for A3 scoring.")
     parser.add_argument("--skip-disturbance", action="store_true", help="Skip mid-shot channeling/choke disturbance rejection audit.")
+    parser.add_argument("--skip-manifold", action="store_true", help="Skip 4-signal L2-Cond base_emb latent manifold & mass-conservation audit.")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--strict-gates", action="store_true", help="Exit with code 2 if any release gate fails.")
@@ -128,11 +129,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     rew_path = args.reward_model
     seq_rew_path = args.sequence_reward
     pol_path = args.policy
+    def _first_existing(paths: Sequence[Path]) -> Path:
+        for p in paths:
+            if p.is_file():
+                return p
+        return paths[0]
+
     if args.all:
-        wm_path = wm_path or (repo_root / "data/models/hydraulic_world_model_k100_v2.json")
+        wm_path = wm_path or _first_existing(
+            (
+                repo_root / "data/models/hydraulic_world_model_k100_v3.json",
+                repo_root / "data/models/hydraulic_world_model_k100_v2.json",
+            )
+        )
         rew_path = rew_path or (repo_root / "data/models/preference_reward_h3_v2.json")
-        seq_rew_path = seq_rew_path or (repo_root / "data/models/sequence_reward_rbrl_k5.json")
-        pol_path = pol_path or (repo_root / "data/models/neubay_actor_v9_single.json")
+        seq_rew_path = seq_rew_path or _first_existing(
+            (
+                repo_root / "data/models/sequence_reward_tcn_v10_k5.json",
+                repo_root / "data/models/sequence_reward_rbrl_k5.json",
+            )
+        )
+        pol_path = pol_path or _first_existing(
+            (
+                repo_root / "data/models/neubay_actor_v10.json",
+                repo_root / "data/models/neubay_actor_v9_single.json",
+            )
+        )
 
     if wm_path is None and rew_path is None and seq_rew_path is None and pol_path is None:
         parser.error("specify at least one of --world-model, --reward-model, --sequence-reward, --policy, or --all")
@@ -240,7 +262,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if pol_path is not None:
         # Policy audit requires world model and H3 reward model (default to standard production paths if not passed).
-        wm_for_pol_path = wm_path or (repo_root / "data/models/hydraulic_world_model_k100_v2.json")
+        wm_for_pol_path = wm_path or _first_existing(
+            (
+                repo_root / "data/models/hydraulic_world_model_k100_v3.json",
+                repo_root / "data/models/hydraulic_world_model_k100_v2.json",
+            )
+        )
         rew_for_pol_path = rew_path or (repo_root / "data/models/preference_reward_h3_v2.json")
         if loaded_wm is None:
             raw_wm = FileHydraulicWorldModelStore(wm_for_pol_path).load_checkpoint()
@@ -262,9 +289,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         use_seq_enc = pol_art.history_encoder_type == HISTORY_ENCODER_SEQUENCE_A3
         if loaded_seq_rew is None and use_seq_enc:
-            default_seq_path = repo_root / "data/models/sequence_reward_rbrl_k5.json"
-            if default_seq_path.is_file():
-                loaded_seq_rew = FileSequencePreferenceRewardStore(default_seq_path).load_ensemble()
+            for cand in (
+                repo_root / "data/models/sequence_reward_tcn_v10_k5.json",
+                repo_root / "data/models/sequence_reward_rbrl_k5.json",
+            ):
+                if cand.is_file():
+                    loaded_seq_rew = FileSequencePreferenceRewardStore(cand).load_ensemble()
+                    break
         primary_seq_ens = loaded_seq_rew if use_seq_enc else None
         cross_seq_ens = loaded_seq_rew if not use_seq_enc else None
 
@@ -284,7 +315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             device=args.device,
             seed=args.seed,
         )
-        _tr_c, eval_ctxs = split_contexts_by_user(contexts, eval_user_fraction=0.15, seed=args.seed)
+        tr_ctxs, eval_ctxs = split_contexts_by_user(contexts, eval_user_fraction=0.15, seed=args.seed)
         pol_report = audit_neubay_policy(
             pol_art,
             loaded_wm,
@@ -296,7 +327,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             sequence_reward_ensemble=primary_seq_ens,
             cross_family_sequence_reward=cross_seq_ens,
             sequence_lcb_beta=args.sequence_lcb_beta,
+            reference_contexts=tr_ctxs,
             run_disturbance_audit=not args.skip_disturbance,
+            run_latent_manifold_audit=not args.skip_manifold,
             eval_episodes=args.policy_eval_episodes,
             bag_count=args.policy_bags,
             artifact_bytes=pol_path.stat().st_size,

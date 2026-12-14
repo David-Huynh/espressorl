@@ -594,17 +594,19 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
             15.0,
         )
 
+        sat_gate = 1.0 - headspace_gate
         alpha_p = alpha_ctrl * mode_pressure_next * valve_next
         if self.dual_limit_physics:
             has_q_cap = (pump_flow_target_next > 0.1).to(raw.dtype)
             has_p_cap = (pressure_target_next > 0.1).to(raw.dtype)
-            # In Pressure Mode, gate off upward pressure pull when the pump is already hitting its flow cap.
-            flow_headroom = torch.sigmoid(3.0 * (pump_flow_target_next - prev_pump_flow - 0.3))
-            dp_tgt = pressure_target_next - prev_pressure
-            eff_dp_tgt = torch.clamp(dp_tgt, max=0.0) + torch.clamp(dp_tgt, min=0.0) * (
-                1.0 - has_q_cap + has_q_cap * flow_headroom
-            )
-            p_free = torch.clamp(prev_pressure + alpha_p * eff_dp_tgt + raw[..., 0] * 2.0, 0.0, 15.0)
+            # In Pressure Mode with an active flow cap, once saturated (sat_gate -> 1), pressure relaxes
+            # toward Darcy equilibrium P_eq where g_pump * phi(P_eq) == Q_cap (prevents Q_bev > Q_pump exploit).
+            y_cap = torch.clamp((pump_flow_target_next + 0.25) / torch.clamp(g_pump.detach(), min=0.05), min=0.0, max=6.0)
+            p_eq_cap = torch.clamp(0.5 * (y_cap * y_cap + y_cap * torch.sqrt(y_cap * y_cap + 4.0)), 0.0, 15.0)
+            p_cap_eff = (1.0 - has_q_cap * sat_gate) * pressure_target_next + (
+                has_q_cap * sat_gate
+            ) * torch.minimum(pressure_target_next, p_eq_cap)
+            p_free = torch.clamp(prev_pressure + alpha_p * (p_cap_eff - prev_pressure) + raw[..., 0] * 2.0, 0.0, 15.0)
             # In Flow Mode, enforce active pressure ceiling smoothly when a pressure limit (> 0.1 bar) is set.
             pred_pressure = torch.clamp(
                 p_free - (mode_flow_next * has_p_cap) * F.softplus((p_free - pressure_target_next) * 2.0) * 0.5,
@@ -638,20 +640,30 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
 
         if self.dual_limit_physics:
             # Mode-separated mass-continuity beverage flow:
-            # - Pressure Mode: purely monotonic Darcy `g_bev * p_drive` (guarantees dQ_bev/dP > 0 and
-            #   prevents phantom pre-infusion cup weight during dry headspace fill).
-            # - Flow & Zero-Pressure Modes: adds saturated pump-to-beverage continuity gated by
-            #   `(1 - headspace_gate)` so dry headspace fill stays zero while 0.05..3.5 bar SOUP flows cleanly.
-            sat_gate = 1.0 - headspace_gate
+            # - Pressure Mode: purely monotonic Darcy `g_bev * p_drive`, scaled down proportionally when an active
+            #   flow cap throttles `pred_pump_flow` below unconstrained Darcy flow, and capped by incompressible
+            #   mass continuity `Q_bev <= 1.10 * Q_pump + transient decompression`.
+            # - Flow & Zero-Pressure Modes: adds saturated pump-to-beverage continuity gated by `sat_gate`.
             non_p_mode = 1.0 - mode_pressure_next
             c_pass = torch.sigmoid(raw[..., 9] - 1.5)
-            pred_bev_flow = (
-                g_bev * p_drive + non_p_mode * (c_pass * sat_gate * pred_pump_flow.detach())
-            ) * valve_next
+            qp_det = pred_pump_flow.detach()
+            raw_bev_flow = torch.clamp(
+                (g_bev * p_drive + non_p_mode * (c_pass * sat_gate * qp_det)) * valve_next,
+                0.0,
+                15.0,
+            )
+            q_darcy_only = torch.clamp(torch.clamp(g_pump.detach() * p_drive, 0.0, 15.0), min=0.05)
+            q_p_for_puck = torch.clamp(qp_det - q_fill.detach() * 0.5, min=0.0)
+            cap_scale = torch.clamp(q_p_for_puck / q_darcy_only, 0.0, 1.0)
+            pm_cap_gate = mode_pressure_next * has_q_cap * sat_gate
+            pm_scale = (1.0 - pm_cap_gate) + pm_cap_gate * cap_scale
+            dp_neg = torch.clamp(prev_pressure - p_for_drive, min=0.0)
+            sat_max_qb = (qp_det * 1.10 + 0.15 * dp_neg + 0.05) * valve_next
+            pred_bev_flow = torch.minimum(raw_bev_flow * pm_scale, sat_max_qb)
         else:
             pred_bev_flow = g_bev * p_drive * valve_next
-        if self.causal_puck_permeability:
-            pred_bev_flow = torch.clamp(pred_bev_flow, 0.0, 15.0)
+            if self.causal_puck_permeability:
+                pred_bev_flow = torch.clamp(pred_bev_flow, 0.0, 15.0)
 
         std_pressure = torch.exp(torch.clamp(raw[..., 4], _LOG_STD_MIN, _LOG_STD_MAX))
         std_pump_flow = torch.exp(torch.clamp(raw[..., 5], _LOG_STD_MIN, _LOG_STD_MAX))
@@ -1006,17 +1018,18 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
                 15.0,
             )
 
+            sat_gate = 1.0 - hs_gate
             alpha_p = alpha_ctrl * mp_t * v_t
             qtgt_t = q_tgt_tail[i]
             if self.dual_limit_physics:
                 has_q_cap = (qtgt_t > 0.1).to(raw_t.dtype)
                 has_p_cap = (ptgt_t > 0.1).to(raw_t.dtype)
-                flow_headroom = torch.sigmoid(3.0 * (qtgt_t - cur_qp - 0.3))
-                dp_tgt = ptgt_t - cur_p
-                eff_dp_tgt = torch.clamp(dp_tgt, max=0.0) + torch.clamp(dp_tgt, min=0.0) * (
-                    1.0 - has_q_cap + has_q_cap * flow_headroom
+                y_cap = torch.clamp((qtgt_t + 0.25) / torch.clamp(g_pump, min=0.05), min=0.0, max=6.0)
+                p_eq_cap = torch.clamp(0.5 * (y_cap * y_cap + y_cap * torch.sqrt(y_cap * y_cap + 4.0)), 0.0, 15.0)
+                p_cap_eff = (1.0 - has_q_cap * sat_gate) * ptgt_t + (has_q_cap * sat_gate) * torch.minimum(
+                    ptgt_t, p_eq_cap
                 )
-                p_free = torch.clamp(cur_p + alpha_p * eff_dp_tgt + raw_t[..., 0] * 2.0, 0.0, 15.0)
+                p_free = torch.clamp(cur_p + alpha_p * (p_cap_eff - cur_p) + raw_t[..., 0] * 2.0, 0.0, 15.0)
                 p_t = torch.clamp(
                     p_free - (mf_t * has_p_cap) * F.softplus((p_free - ptgt_t) * 2.0) * 0.5,
                     0.0,
@@ -1038,14 +1051,21 @@ class VectorizedHydraulicGRUEnsemble(nn.Module):
                 q_darcy_pump = torch.clamp(q_darcy_pump, 0.0, 15.0)
             qp_t = ((1.0 - mf_t) * q_darcy_pump + mf_t * q_flow_ctrl) * v_t
             if self.dual_limit_physics:
-                sat_gate = 1.0 - hs_gate
                 non_p_mode = 1.0 - mp_t
                 c_pass = torch.sigmoid(raw_t[..., 9] - 1.5)
-                qb_t = (g_bev * p_drive + non_p_mode * (c_pass * sat_gate * qp_t)) * v_t
+                raw_qb = torch.clamp((g_bev * p_drive + non_p_mode * (c_pass * sat_gate * qp_t)) * v_t, 0.0, 15.0)
+                q_darcy_only = torch.clamp(torch.clamp(g_pump * p_drive, 0.0, 15.0), min=0.05)
+                q_p_for_puck = torch.clamp(qp_t - q_fill * 0.5, min=0.0)
+                cap_scale = torch.clamp(q_p_for_puck / q_darcy_only, 0.0, 1.0)
+                pm_cap_gate = mp_t * has_q_cap * sat_gate
+                pm_scale = (1.0 - pm_cap_gate) + pm_cap_gate * cap_scale
+                dp_neg = torch.clamp(cur_p - p_t, min=0.0)
+                sat_max_qb = (qp_t * 1.10 + 0.15 * dp_neg + 0.05) * v_t
+                qb_t = torch.minimum(raw_qb * pm_scale, sat_max_qb)
             else:
                 qb_t = g_bev * p_drive * v_t
-            if self.causal_puck_permeability:
-                qb_t = torch.clamp(qb_t, 0.0, 15.0)
+                if self.causal_puck_permeability:
+                    qb_t = torch.clamp(qb_t, 0.0, 15.0)
             cum_w = cum_w + qb_t * dt_f
 
             tail_p.append(p_t)

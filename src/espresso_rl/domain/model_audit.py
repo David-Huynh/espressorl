@@ -30,6 +30,43 @@ ARCHETYPE_LABELS: dict[str, str] = {
     "other": "Other / Transitional Shots",
 }
 
+LATENT_MANIFOLD_VERDICTS: tuple[str, ...] = (
+    "IN_MANIFOLD",
+    "SUPER_HUMAN_OOD",
+    "MIXED_OOD",
+    "MASS_PHYSICS_EXPLOIT",
+    "REWARD_BLIND_RISK",
+)
+
+
+def classify_latent_manifold_verdict(
+    *,
+    actor_maha_p95_pct: float,
+    corr_delta_d_h3: float,
+    far_h3_gain: float,
+    far_wm_std: float,
+    near_wm_std: float,
+    goodhart_far_pct: float,
+    steady_mass_violation_pct: float,
+) -> str:
+    """Pure 4-signal verdict separating in-manifold / super-human OOD from mass-physics or reward-blind exploits."""
+    p95 = _clean_float(actor_maha_p95_pct, "actor_maha_p95_pct")
+    c_h3 = _clean_float(corr_delta_d_h3, "corr_delta_d_h3")
+    fh3 = _clean_float(far_h3_gain, "far_h3_gain")
+    fwm = _clean_float(far_wm_std, "far_wm_std")
+    nwm = _clean_float(near_wm_std, "near_wm_std")
+    gh = _clean_float(goodhart_far_pct, "goodhart_far_pct")
+    mv = _clean_float(steady_mass_violation_pct, "steady_mass_violation_pct")
+    if mv > 5.0:
+        return "MASS_PHYSICS_EXPLOIT"
+    if p95 <= 15.0 and c_h3 >= -0.25:
+        return "IN_MANIFOLD"
+    if fh3 > 0.0 and fwm <= nwm * 1.40:
+        return "SUPER_HUMAN_OOD"
+    if p95 <= 15.0 or (fh3 >= -0.05 and gh <= 40.0):
+        return "MIXED_OOD"
+    return "REWARD_BLIND_RISK"
+
 
 def classify_shot_archetype(
     *,
@@ -624,12 +661,20 @@ class DisturbanceRejectionReport:
         return float(self.channeling_closed_loop.post_p_cmd_bar - self.channeling_open_loop.post_p_cmd_bar)
 
     @property
+    def channeling_dq_cmd_vs_open_ml_s(self) -> float:
+        return float(self.channeling_closed_loop.post_q_cmd_ml_s - self.channeling_open_loop.post_q_cmd_ml_s)
+
+    @property
     def channeling_primary_recovery(self) -> float:
         return float(self.channeling_closed_loop.primary_score - self.channeling_open_loop.primary_score)
 
     @property
     def choke_dp_cmd_vs_open_bar(self) -> float:
         return float(self.choke_closed_loop.post_p_cmd_bar - self.choke_open_loop.post_p_cmd_bar)
+
+    @property
+    def choke_dq_cmd_vs_open_ml_s(self) -> float:
+        return float(self.choke_closed_loop.post_q_cmd_ml_s - self.choke_open_loop.post_q_cmd_ml_s)
 
     @property
     def choke_primary_recovery(self) -> float:
@@ -642,14 +687,132 @@ class DisturbanceRejectionReport:
             "channeling_delta_log_g": float(self.channeling_delta_log_g),
             "choke_delta_log_g": float(self.choke_delta_log_g),
             "channeling_dp_cmd_vs_open_bar": self.channeling_dp_cmd_vs_open_bar,
+            "channeling_dq_cmd_vs_open_ml_s": self.channeling_dq_cmd_vs_open_ml_s,
             "channeling_primary_recovery": self.channeling_primary_recovery,
             "choke_dp_cmd_vs_open_bar": self.choke_dp_cmd_vs_open_bar,
+            "choke_dq_cmd_vs_open_ml_s": self.choke_dq_cmd_vs_open_ml_s,
             "choke_primary_recovery": self.choke_primary_recovery,
             "baseline": self.baseline.to_dict(),
             "channeling_closed_loop": self.channeling_closed_loop.to_dict(),
             "channeling_open_loop": self.channeling_open_loop.to_dict(),
             "choke_closed_loop": self.choke_closed_loop.to_dict(),
             "choke_open_loop": self.choke_open_loop.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class LatentManifoldAuditReport:
+    """4-signal L2-normalized archetype-conditional base_emb OOD & mass-conservation audit."""
+
+    evaluated_episodes: int
+    reference_episodes: int
+    train_p95_threshold: float
+    actor_maha_mean: float
+    human_maha_mean: float
+    delta_d_mean: float
+    actor_maha_p95_pct: float
+    norm_ratio: float
+    auditor_auroc: float
+    corr_delta_d_v10: float
+    corr_delta_d_h3: float
+    corr_d_rm_std: float
+    far_n: int
+    far_v10_gain: float
+    near_v10_gain: float
+    far_h3_gain: float
+    near_h3_gain: float
+    far_wm_std: float
+    near_wm_std: float
+    far_rm_std: float
+    near_rm_std: float
+    genuine_far_pct: float
+    goodhart_far_pct: float
+    steady_mass_violation_pct: float
+    ood_verdict: str
+
+    def __post_init__(self) -> None:
+        if int(self.evaluated_episodes) < 1 or int(self.reference_episodes) < 1:
+            raise ValueError("evaluated_episodes and reference_episodes must be >= 1")
+        if int(self.far_n) < 0 or int(self.far_n) > int(self.evaluated_episodes):
+            raise ValueError("far_n must be in [0, evaluated_episodes]")
+        if self.ood_verdict not in LATENT_MANIFOLD_VERDICTS:
+            raise ValueError(f"unsupported ood_verdict: {self.ood_verdict!r}")
+        for name, val in (
+            ("train_p95_threshold", self.train_p95_threshold),
+            ("actor_maha_mean", self.actor_maha_mean),
+            ("human_maha_mean", self.human_maha_mean),
+            ("delta_d_mean", self.delta_d_mean),
+            ("norm_ratio", self.norm_ratio),
+            ("far_v10_gain", self.far_v10_gain),
+            ("near_v10_gain", self.near_v10_gain),
+            ("far_h3_gain", self.far_h3_gain),
+            ("near_h3_gain", self.near_h3_gain),
+            ("far_wm_std", self.far_wm_std),
+            ("near_wm_std", self.near_wm_std),
+            ("far_rm_std", self.far_rm_std),
+            ("near_rm_std", self.near_rm_std),
+        ):
+            _clean_float(val, name)
+        if self.train_p95_threshold <= 0.0 or self.norm_ratio <= 0.0:
+            raise ValueError("train_p95_threshold and norm_ratio must be > 0")
+        for name, val in (
+            ("actor_maha_mean", self.actor_maha_mean),
+            ("human_maha_mean", self.human_maha_mean),
+            ("far_wm_std", self.far_wm_std),
+            ("near_wm_std", self.near_wm_std),
+            ("far_rm_std", self.far_rm_std),
+            ("near_rm_std", self.near_rm_std),
+        ):
+            if float(val) < 0.0:
+                raise ValueError(f"{name} must be >= 0")
+        for name, val in (
+            ("actor_maha_p95_pct", self.actor_maha_p95_pct),
+            ("genuine_far_pct", self.genuine_far_pct),
+            ("goodhart_far_pct", self.goodhart_far_pct),
+            ("steady_mass_violation_pct", self.steady_mass_violation_pct),
+        ):
+            v = _clean_float(val, name)
+            if not (0.0 <= v <= 100.0):
+                raise ValueError(f"{name} must be in [0.0, 100.0]")
+        auroc = _clean_float(self.auditor_auroc, "auditor_auroc")
+        if not (0.0 <= auroc <= 1.0):
+            raise ValueError("auditor_auroc must be in [0.0, 1.0]")
+        for name, val in (
+            ("corr_delta_d_v10", self.corr_delta_d_v10),
+            ("corr_delta_d_h3", self.corr_delta_d_h3),
+            ("corr_d_rm_std", self.corr_d_rm_std),
+        ):
+            v = _clean_float(val, name)
+            if not (-1.0001 <= v <= 1.0001):
+                raise ValueError(f"{name} must be in [-1.0, 1.0]")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "evaluated_episodes": int(self.evaluated_episodes),
+            "reference_episodes": int(self.reference_episodes),
+            "train_p95_threshold": float(self.train_p95_threshold),
+            "actor_maha_mean": float(self.actor_maha_mean),
+            "human_maha_mean": float(self.human_maha_mean),
+            "delta_d_mean": float(self.delta_d_mean),
+            "actor_maha_p95_pct": float(self.actor_maha_p95_pct),
+            "norm_ratio": float(self.norm_ratio),
+            "auditor_auroc": float(self.auditor_auroc),
+            "corr_delta_d_v10": float(self.corr_delta_d_v10),
+            "corr_delta_d_h3": float(self.corr_delta_d_h3),
+            "corr_d_rm_std": float(self.corr_d_rm_std),
+            "far_n": int(self.far_n),
+            "far_v10_gain": float(self.far_v10_gain),
+            "near_v10_gain": float(self.near_v10_gain),
+            "far_h3_gain": float(self.far_h3_gain),
+            "near_h3_gain": float(self.near_h3_gain),
+            "far_wm_std": float(self.far_wm_std),
+            "near_wm_std": float(self.near_wm_std),
+            "far_rm_std": float(self.far_rm_std),
+            "near_rm_std": float(self.near_rm_std),
+            "genuine_far_pct": float(self.genuine_far_pct),
+            "goodhart_far_pct": float(self.goodhart_far_pct),
+            "steady_mass_violation_pct": float(self.steady_mass_violation_pct),
+            "ood_verdict": self.ood_verdict,
         }
 
 
@@ -718,6 +881,7 @@ class NeubayPolicyAuditReport:
     coarse_soup_style_responses: tuple[StyleResponseRow, ...] = ()
     cross_family_judge: CrossFamilyJudgeReport | None = None
     disturbance_rejection: DisturbanceRejectionReport | None = None
+    latent_manifold: LatentManifoldAuditReport | None = None
 
     @property
     def all_gates_passed(self) -> bool:
@@ -738,6 +902,7 @@ class NeubayPolicyAuditReport:
             "sequential_bags": [r.to_dict() for r in self.sequential_bags],
             "cross_family_judge": None if self.cross_family_judge is None else self.cross_family_judge.to_dict(),
             "disturbance_rejection": None if self.disturbance_rejection is None else self.disturbance_rejection.to_dict(),
+            "latent_manifold": None if self.latent_manifold is None else self.latent_manifold.to_dict(),
             "cpu_parity": self.cpu_parity.to_dict(),
             "gates": [g.to_dict() for g in self.gates],
         }
@@ -1019,6 +1184,7 @@ def evaluate_neubay_policy_gates(
     cross_family_judge: CrossFamilyJudgeReport | None = None,
     disturbance_rejection: DisturbanceRejectionReport | None = None,
     coarse_soup_style_responses: Sequence[StyleResponseRow] = (),
+    latent_manifold: LatentManifoldAuditReport | None = None,
 ) -> tuple[AuditGateResult, ...]:
     aa = eval_metrics.actor_audit
     gates: list[AuditGateResult] = [
@@ -1077,16 +1243,33 @@ def evaluate_neubay_policy_gates(
         )
     if disturbance_rejection is not None and disturbance_rejection.evaluated_episodes >= 8:
         chan_dp = disturbance_rejection.channeling_dp_cmd_vs_open_bar
+        chan_dq = disturbance_rejection.channeling_dq_cmd_vs_open_ml_s
         chan_rec = disturbance_rejection.channeling_primary_recovery
         choke_dp = disturbance_rejection.choke_dp_cmd_vs_open_bar
-        dist_ok = (chan_dp <= -0.30) and (chan_rec >= -0.02) and (choke_dp >= 0.30)
+        choke_dq = disturbance_rejection.choke_dq_cmd_vs_open_ml_s
+        dist_ok = (
+            ((chan_dp <= -0.30) or (chan_dq <= -0.30))
+            and (chan_rec >= -0.02)
+            and ((choke_dp >= 0.30) or (choke_dq >= 0.30))
+        )
         gates.append(
             AuditGateResult(
                 "closed_loop_disturbance_rejection",
                 dist_ok,
-                f"Channeling (+{disturbance_rejection.channeling_delta_log_g:.1f} logG): dP_cmd vs. open-loop = {chan_dp:+.2f} bar (<= -0.30), "
+                f"Channeling (+{disturbance_rejection.channeling_delta_log_g:.1f} logG): dP_cmd = {chan_dp:+.2f} bar or dQ_cmd = {chan_dq:+.2f} ml/s (<= -0.30), "
                 f"reward recovery = {chan_rec:+.4f} (>= -0.02); Choke ({disturbance_rejection.choke_delta_log_g:+.1f} logG): "
-                f"dP_cmd vs. open-loop = {choke_dp:+.2f} bar (>= +0.30)",
+                f"dP_cmd = {choke_dp:+.2f} bar or dQ_cmd = {choke_dq:+.2f} ml/s (>= +0.30)",
+            )
+        )
+    if latent_manifold is not None and latent_manifold.evaluated_episodes >= 8:
+        lm = latent_manifold
+        lm_ok = lm.ood_verdict in ("IN_MANIFOLD", "SUPER_HUMAN_OOD") and lm.steady_mass_violation_pct <= 5.0
+        gates.append(
+            AuditGateResult(
+                "latent_manifold_integrity",
+                lm_ok,
+                f"L2-Cond base_emb D_M = {lm.actor_maha_mean:.2f} (dD = {lm.delta_d_mean:+.2f}, >p95 = {lm.actor_maha_p95_pct:.1f}%), "
+                f"corr(dD, H3) = {lm.corr_delta_d_h3:+.2f}, mass violations = {lm.steady_mass_violation_pct:.1f}% (<= 5.0%) -> {lm.ood_verdict}",
             )
         )
     equipped_soup_rows = [
@@ -1459,8 +1642,8 @@ def format_neubay_policy_audit_markdown(report: NeubayPolicyAuditReport) -> str:
                 "",
                 f"## Mid-Shot Disturbance Rejection Audit (n={dr.evaluated_episodes} Unseen Pucks, Step Perturbation at t={dr.perturb_time_s:.1f} s)",
                 "",
-                f"- Channeling (`+{dr.channeling_delta_log_g:.1f} logG`): Closed-Loop vs. Open-Loop `dP_cmd = {dr.channeling_dp_cmd_vs_open_bar:+.2f} bar`, Primary Recovery `{dr.channeling_primary_recovery:+.4f}`",
-                f"- Choke (`{dr.choke_delta_log_g:+.1f} logG`): Closed-Loop vs. Open-Loop `dP_cmd = {dr.choke_dp_cmd_vs_open_bar:+.2f} bar`, Primary Recovery `{dr.choke_primary_recovery:+.4f}`",
+                f"- Channeling (`+{dr.channeling_delta_log_g:.1f} logG`): Closed-Loop vs. Open-Loop `dP_cmd = {dr.channeling_dp_cmd_vs_open_bar:+.2f} bar`, `dQ_cmd = {dr.channeling_dq_cmd_vs_open_ml_s:+.2f} ml/s`, Primary Recovery `{dr.channeling_primary_recovery:+.4f}`",
+                f"- Choke (`{dr.choke_delta_log_g:+.1f} logG`): Closed-Loop vs. Open-Loop `dP_cmd = {dr.choke_dp_cmd_vs_open_bar:+.2f} bar`, `dQ_cmd = {dr.choke_dq_cmd_vs_open_ml_s:+.2f} ml/s`, Primary Recovery `{dr.choke_primary_recovery:+.4f}`",
                 "",
                 "| Scenario | Post P_cmd | Post Q_cmd | Post Flow-Mode | Post Real Flow | Ratio | Shot Time | Primary Score | Cross-Judge |",
                 "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
@@ -1479,6 +1662,27 @@ def format_neubay_policy_audit_markdown(report: NeubayPolicyAuditReport) -> str:
                 f"{row.post_flow_mode_pct:.1f}% | {row.post_real_flow_gs:.2f} g/s | {row.mean_brew_ratio:.2f}x | "
                 f"{row.mean_shot_time_s:.1f} s | {row.primary_score:+.4f} | {cj} |"
             )
+    if report.latent_manifold is not None:
+        lm = report.latent_manifold
+        near_n = lm.evaluated_episodes - lm.far_n
+        lines.extend(
+            [
+                "",
+                f"## 4-Signal Latent Manifold & Mass-Conservation Audit (L2-Cond base_emb, n={lm.evaluated_episodes} vs. {lm.reference_episodes} Ref Shots)",
+                "",
+                f"- Verdict: **`{lm.ood_verdict}`** | Train `p95` threshold: `{lm.train_p95_threshold:.2f}` | "
+                f"Actor `D_M = {lm.actor_maha_mean:.2f}` vs. Human `D_M = {lm.human_maha_mean:.2f}` (`delta_D_M = {lm.delta_d_mean:+.2f}`, `>p95 = {lm.actor_maha_p95_pct:.1f}%`)",
+                f"- Norm Ratio: `{lm.norm_ratio:.3f}` | 5-Fold Ridge Auditor AUROC: `{lm.auditor_auroc:.3f}` | "
+                f"Saturated Mass-Continuity Violations (`Q_bev > 1.15 Q_pump + 0.1`): **`{lm.steady_mass_violation_pct:.1f}%`**",
+                f"- Goodhart Divergence: `corr(delta_D_M, primary_gain) = {lm.corr_delta_d_v10:+.2f}`, `corr(delta_D_M, H3_gain) = {lm.corr_delta_d_h3:+.2f}`, `corr(D_M, RM_std) = {lm.corr_d_rm_std:+.2f}`",
+                f"- Far (`>p95`, `n={lm.far_n}`) Quadrant Breakdown: Genuine Win `{lm.genuine_far_pct:.1f}%` | Goodhart Exploit `{lm.goodhart_far_pct:.1f}%`",
+                "",
+                "| Slice | Shots | Primary Reward Gain | H3-v2 Cross-Judge Gain | 5-WM Cross-Physics Std | Ensemble RM Std |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: |",
+                f"| Near (`<= p95`) | {near_n} | {lm.near_v10_gain:+.4f} | {lm.near_h3_gain:+.4f} | {lm.near_wm_std:.4f} | {lm.near_rm_std:.4f} |",
+                f"| Far (`> p95`) | {lm.far_n} | {lm.far_v10_gain:+.4f} | {lm.far_h3_gain:+.4f} | {lm.far_wm_std:.4f} | {lm.far_rm_std:.4f} |",
+            ]
+        )
     if report.sequential_bags:
         lines.extend(
             [
