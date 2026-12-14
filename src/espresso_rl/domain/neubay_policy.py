@@ -8,6 +8,14 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from espresso_rl.domain.hydraulic_control import ControlCommand
+from espresso_rl.domain.optimization import (
+    CONTROL_MODE_ADAPTIVE,
+    CONTROL_MODE_FLOW_ONLY,
+    CONTROL_MODE_PRESSURE_ONLY,
+    VALID_CONTROL_MODE_OVERRIDES,
+    control_mode_override_name,
+    normalize_control_mode_override,
+)
 from espresso_rl.domain.preference_reward import (
     REWARD_FEATURE_DIM,
     BeanPreferenceHistory,
@@ -35,6 +43,33 @@ DUAL_POLICY_ACTION_DIM = 4     # dual-limit: [pressure_cap_norm, flow_cap_norm, 
 STYLE_MODE_ADAPTIVE = 0        # CV/CC auto-binding dual-limit (whichever ceiling hits first)
 STYLE_MODE_PRESSURE = PUMP_TARGET_MODE_PRESSURE
 STYLE_MODE_FLOW = PUMP_TARGET_MODE_FLOW
+
+
+def apply_control_mode_override(
+    style_prior: "BrewStylePrior",
+    control_mode: str | int | None,
+) -> "BrewStylePrior":
+    """Apply an explicit Adaptive / Pressure-Only / Flow-Only pump control override to a `BrewStylePrior`.
+
+    - Adaptive (`0` / `'adaptive'`): preserves the equipped profile's `style_prior` unchanged.
+    - Pressure-Only (`1` / `'pressure_only'`): pins `primary_pump_mode = STYLE_MODE_PRESSURE`
+      while preserving the profile's pressure/flow/ratio/temperature corridor.
+    - Flow-Only (`2` / `'flow_only'`): pins `primary_pump_mode = STYLE_MODE_FLOW`
+      while preserving the profile's pressure/flow/ratio/temperature corridor.
+    """
+    code = normalize_control_mode_override(control_mode)
+    if code == STYLE_MODE_ADAPTIVE or style_prior.primary_pump_mode == code:
+        return style_prior
+    return BrewStylePrior(
+        style_id=style_prior.style_id,
+        min_pressure_bar=style_prior.min_pressure_bar,
+        max_pressure_bar=style_prior.max_pressure_bar,
+        min_flow_ml_s=style_prior.min_flow_ml_s,
+        max_flow_ml_s=style_prior.max_flow_ml_s,
+        default_brew_ratio=style_prior.default_brew_ratio,
+        primary_pump_mode=code,
+        default_temperature_c=style_prior.default_temperature_c,
+    )
 
 HISTORY_ENCODING_LEGACY = "legacy_mean_diff"
 HISTORY_ENCODING_WINNER_SUMMARY = "winner_summary"
@@ -433,15 +468,22 @@ def resolve_initial_live_targets(
     out_q = float(np.clip(float(style_prior.max_flow_ml_s) * 0.6, q_lo, q_hi))
     out_mode = PUMP_TARGET_MODE_FLOW if style_prior.primary_pump_mode == STYLE_MODE_FLOW else PUMP_TARGET_MODE_PRESSURE
 
-    if is_adaptive_profile:
-        return out_p, out_q, out_mode
+    if not is_adaptive_profile:
+        if math.isfinite(base_pressure_target_bar) and base_pressure_target_bar > 0.0:
+            out_p = float(np.clip(float(base_pressure_target_bar), p_lo, p_hi))
+        if math.isfinite(base_flow_target_ml_s) and base_flow_target_ml_s > 0.0:
+            out_q = float(np.clip(float(base_flow_target_ml_s), q_lo, q_hi))
+        if int(base_pump_mode) in {PUMP_TARGET_MODE_PRESSURE, PUMP_TARGET_MODE_FLOW}:
+            out_mode = int(base_pump_mode)
 
-    if math.isfinite(base_pressure_target_bar) and base_pressure_target_bar > 0.0:
-        out_p = float(np.clip(float(base_pressure_target_bar), p_lo, p_hi))
-    if math.isfinite(base_flow_target_ml_s) and base_flow_target_ml_s > 0.0:
-        out_q = float(np.clip(float(base_flow_target_ml_s), q_lo, q_hi))
-    if int(base_pump_mode) in {PUMP_TARGET_MODE_PRESSURE, PUMP_TARGET_MODE_FLOW}:
-        out_mode = int(base_pump_mode)
+    # Single-mode override semantics: hold the inactive ceiling open at p_hi / q_hi (never zeroed)
+    # and enforce the locked pump mode from tick 0 so the actor stays strictly in-distribution.
+    if style_prior.primary_pump_mode == STYLE_MODE_PRESSURE:
+        out_mode = PUMP_TARGET_MODE_PRESSURE
+        out_q = q_hi
+    elif style_prior.primary_pump_mode == STYLE_MODE_FLOW:
+        out_mode = PUMP_TARGET_MODE_FLOW
+        out_p = p_hi
     return out_p, out_q, out_mode
 
 
@@ -692,12 +734,16 @@ class PolicySafetyConfig:
         y_lo, y_hi = self.yield_corridor(target_yield_hint_g)
         safe_y = float(np.clip(y_lo + 0.5 * (a_y + 1.0) * (y_hi - y_lo), self.min_yield_stop_g, self.max_yield_stop_g))
 
-        # Respect explicit single-mode starting profiles; in adaptive mode let the Actor's 4th action choose directly.
+        # Respect explicit single-mode starting profiles or user control-mode overrides:
+        # hold the inactive ceiling open at p_hi (Flow-Only) or q_hi (Pressure-Only) rather than
+        # zeroing or artificially pinching the pump; in Adaptive mode all 4 channels are active.
         pref_mode = style_prior.primary_pump_mode if style_prior is not None else STYLE_MODE_ADAPTIVE
         if pref_mode == STYLE_MODE_FLOW:
             pump_mode = PUMP_TARGET_MODE_FLOW
+            safe_p = p_hi
         elif pref_mode == STYLE_MODE_PRESSURE:
             pump_mode = PUMP_TARGET_MODE_PRESSURE
+            safe_q = q_hi
         else:
             pump_mode = PUMP_TARGET_MODE_FLOW if (a_m > 0.0) else PUMP_TARGET_MODE_PRESSURE
 

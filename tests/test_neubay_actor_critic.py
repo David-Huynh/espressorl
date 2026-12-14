@@ -990,6 +990,242 @@ class NeubayActorCriticTests(unittest.TestCase):
         self.assertTrue(np.all(ep_dummy.rew[:-1] == 0.0))
         self.assertAlmostEqual(float(ep_dummy.rew[-1]), centered_par_reward(1.0), places=6)
 
+    def test_three_mode_contextual_control_mode_override_ceiling_projection_and_training(self) -> None:
+        from espresso_rl.adapters.gaggimate_mqtt import GaggimateMQTTClient
+        from espresso_rl.config import Config
+        from espresso_rl.domain.events import OptimizerSettingsEvent
+        from espresso_rl.domain.live_telemetry import LiveShotStartedEvent
+        from espresso_rl.domain.neubay_policy import (
+            CONTROL_MODE_ADAPTIVE,
+            CONTROL_MODE_FLOW_ONLY,
+            CONTROL_MODE_PRESSURE_ONLY,
+            STYLE_MODE_ADAPTIVE,
+            STYLE_MODE_FLOW,
+            STYLE_MODE_PRESSURE,
+            apply_control_mode_override,
+            control_mode_override_name,
+            normalize_control_mode_override,
+            resolve_initial_live_targets,
+        )
+        from espresso_rl.optimizers.neubay_actor_critic import (
+            NeubayActorCriticTrainer,
+            NeubayClosedLoopSimulator,
+            NeubayTrainingConfig,
+            PolicyShotContext,
+            _project_dual_mode_actions,
+        )
+
+        # 1. Zero-trust normalization & invalid input rejections.
+        self.assertEqual(normalize_control_mode_override(None), STYLE_MODE_ADAPTIVE)
+        self.assertEqual(normalize_control_mode_override("adaptive"), STYLE_MODE_ADAPTIVE)
+        self.assertEqual(normalize_control_mode_override("PRESSURE_ONLY"), STYLE_MODE_PRESSURE)
+        self.assertEqual(normalize_control_mode_override("flow_only"), STYLE_MODE_FLOW)
+        self.assertEqual(normalize_control_mode_override(1), STYLE_MODE_PRESSURE)
+        self.assertEqual(control_mode_override_name(2), CONTROL_MODE_FLOW_ONLY)
+        for bad_mode in (True, False, -1, 3, "turbo", 1.5):
+            with self.assertRaises(ValueError):
+                normalize_control_mode_override(bad_mode)  # type: ignore[arg-type]
+        for bad_p in (-0.05, 0.85, float("nan")):
+            with self.assertRaises(ValueError):
+                NeubayTrainingConfig(control_mode_randomization_prob=bad_p)
+
+        # 2. Single-mode ceiling semantics: hold inactive ceiling at q_hi / p_hi (never zeroed!).
+        safety = PolicySafetyConfig(
+            min_pressure_bar=0.5,
+            max_pressure_bar=10.5,
+            max_pressure_slew_bar_s=3.0,
+            min_flow_ml_s=0.4,
+            max_flow_ml_s=8.0,
+            max_flow_slew_ml_s2=4.0,
+            max_yield_stop_g=85.0,
+        )
+        base = BrewStylePrior.open_adaptive()
+        sp_press = apply_control_mode_override(base, CONTROL_MODE_PRESSURE_ONLY)
+        sp_flow = apply_control_mode_override(base, CONTROL_MODE_FLOW_ONLY)
+        self.assertIs(apply_control_mode_override(base, CONTROL_MODE_ADAPTIVE), base)
+        self.assertEqual(sp_press.primary_pump_mode, STYLE_MODE_PRESSURE)
+        self.assertEqual(sp_flow.primary_pump_mode, STYLE_MODE_FLOW)
+        self.assertAlmostEqual(sp_press.max_pressure_bar, base.max_pressure_bar)
+        self.assertAlmostEqual(sp_flow.max_flow_ml_s, base.max_flow_ml_s)
+
+        # Tick-0 initial targets hold inactive ceiling open immediately (even on non-adaptive profile).
+        p0_p, q0_p, m0_p = resolve_initial_live_targets(
+            is_adaptive_profile=False,
+            style_prior=sp_press,
+            safety_config=safety,
+            base_pump_mode=PUMP_TARGET_MODE_FLOW,
+            base_pressure_target_bar=6.0,
+            base_flow_target_ml_s=2.0,
+        )
+        self.assertEqual(m0_p, PUMP_TARGET_MODE_PRESSURE)
+        self.assertAlmostEqual(p0_p, 6.0, places=5)
+        self.assertAlmostEqual(q0_p, 8.0, places=5)
+
+        p0_f, q0_f, m0_f = resolve_initial_live_targets(
+            is_adaptive_profile=False,
+            style_prior=sp_flow,
+            safety_config=safety,
+            base_pump_mode=PUMP_TARGET_MODE_PRESSURE,
+            base_pressure_target_bar=4.0,
+            base_flow_target_ml_s=2.5,
+        )
+        self.assertEqual(m0_f, PUMP_TARGET_MODE_FLOW)
+        self.assertAlmostEqual(p0_f, 10.5, places=5)
+        self.assertAlmostEqual(q0_f, 2.5, places=5)
+
+        # Action decoding holds inactive ceiling at q_hi (Pressure-Only) or p_hi (Flow-Only), never zeroing.
+        cmd_p = safety.decode_safe_dual_action(
+            [0.2, -1.0, 0.0, +0.95],
+            previous_pressure_bar=6.0,
+            previous_flow_ml_s=1.0,
+            target_yield_hint_g=36.0,
+            style_prior=sp_press,
+            dt_s=0.25,
+        )
+        self.assertEqual(cmd_p.pump_target_mode, PUMP_TARGET_MODE_PRESSURE)
+        self.assertAlmostEqual(cmd_p.flow_target_ml_s, 8.0, places=5)
+
+        cmd_f = safety.decode_safe_dual_action(
+            [-1.0, -0.2, 0.0, -0.95],
+            previous_pressure_bar=2.0,
+            previous_flow_ml_s=3.5,
+            target_yield_hint_g=36.0,
+            style_prior=sp_flow,
+            dt_s=0.25,
+        )
+        self.assertEqual(cmd_f.pump_target_mode, PUMP_TARGET_MODE_FLOW)
+        self.assertAlmostEqual(cmd_f.pressure_target_bar, 10.5, places=5)
+
+        # 3. Critic action projection pins inactive dims and routes gradients cleanly ONLY to active channels.
+        obs_proj = torch.zeros((3, 2, 24), dtype=torch.float32)
+        obs_proj[0, :, 12 + 7] = 0.0  # Pressure-Only
+        obs_proj[1, :, 12 + 7] = 1.0  # Flow-Only
+        obs_proj[2, :, 12 + 7] = 0.5  # Adaptive
+        raw_act = torch.zeros((3, 2, 4), dtype=torch.float32, requires_grad=True)
+        proj = _project_dual_mode_actions(obs_proj, raw_act, live_dim=12)
+        self.assertAlmostEqual(float(proj[0, 0, 1].item()), 1.0, places=6)
+        self.assertAlmostEqual(float(proj[0, 0, 3].item()), -0.8, places=6)
+        self.assertAlmostEqual(float(proj[1, 0, 0].item()), 1.0, places=6)
+        self.assertAlmostEqual(float(proj[1, 0, 3].item()), 0.8, places=6)
+        proj.sum().backward()
+        assert raw_act.grad is not None
+        np.testing.assert_allclose(raw_act.grad[0, 0].numpy(), [1.0, 0.0, 1.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(raw_act.grad[1, 0].numpy(), [0.0, 1.0, 1.0, 0.0], atol=1e-6)
+        np.testing.assert_allclose(raw_act.grad[2, 0].numpy(), [1.0, 1.0, 1.0, 1.0], atol=1e-6)
+
+        # 4. Canonical events & MQTT adapter translation validate live_assist_pump_mode.
+        ev_start = LiveShotStartedEvent(
+            shot_id="s1",
+            install_id="inst1",
+            machine_id="gaggimate:aa11",
+            timestamp_ms=1_700_000_000_000,
+            sample_interval_ms=250,
+            weight_source="scale",
+            flow_source="scale",
+            live_assist_pump_mode="flow_only",
+        )
+        self.assertEqual(ev_start.live_assist_pump_mode, CONTROL_MODE_FLOW_ONLY)
+        with self.assertRaises(ValueError):
+            LiveShotStartedEvent(
+                shot_id="s2",
+                install_id="inst1",
+                machine_id="gaggimate:aa11",
+                timestamp_ms=1_700_000_000_000,
+                sample_interval_ms=250,
+                weight_source="scale",
+                flow_source="scale",
+                live_assist_pump_mode="bogus_mode",
+            )
+        opt_ev = OptimizerSettingsEvent(
+            install_id="inst1",
+            machine_id="gaggimate:aa11",
+            timestamp=1_700_000_000,
+            live_assist_pump_mode="pressure_only",
+        )
+        self.assertEqual(opt_ev.live_assist_pump_mode, CONTROL_MODE_PRESSURE_ONLY)
+
+        noop = lambda _ev: None
+        mqtt_client = GaggimateMQTTClient(Config(mqtt_host="localhost"), noop, noop, noop, noop, noop)
+        translated = mqtt_client.translate_live_shot_payload(
+            {
+                "event_type": "live_shot_started",
+                "schema_version": 1,
+                "shot_id": "shot_m1",
+                "machine_id": "gaggimate:aa11",
+                "timestamp_ms": 1_700_000_000_000,
+                "sample_interval_ms": 250,
+                "weight_source": "scale",
+                "flow_source": "scale",
+                "live_assist_pump_mode": "pressure_only",
+            },
+            "aa11",
+        )
+        self.assertIsInstance(translated, LiveShotStartedEvent)
+        self.assertEqual(translated.live_assist_pump_mode, CONTROL_MODE_PRESSURE_ONLY)
+
+        # 5. Simulator & trainer smoke test with control_mode_randomization_prob=0.40 and 0 safety violations.
+        reward_art = _make_dummy_reward_artifact(emb_dim=8)
+        ep_c9 = parse_gaggimate_export_payload(
+            _make_gaggimate_v8_export(shot_id="cm_c9", with_scale=True, puck_conductance=0.55, steady_pressure_bar=9.0),
+            trust_weight=1.0,
+        )
+        b_p = build_bean_taste_context(reward_art, BeanPreferenceHistory.empty(), dose_in_g=18.0, target_yield_hint_g=36.0, style_prior=sp_press)
+        b_f = build_bean_taste_context(reward_art, BeanPreferenceHistory.empty(), dose_in_g=18.0, target_yield_hint_g=36.0, style_prior=sp_flow)
+        b_a = build_bean_taste_context(reward_art, BeanPreferenceHistory.empty(), dose_in_g=18.0, target_yield_hint_g=36.0, style_prior=base)
+        c_p = PolicyShotContext("c_p", "u1", ep_c9, BeanPreferenceHistory.empty(), 0.0, 36.0, b_p, 0.0, sp_press)
+        c_f = PolicyShotContext("c_f", "u2", ep_c9, BeanPreferenceHistory.empty(), 0.0, 36.0, b_f, 0.0, sp_flow)
+        c_a = PolicyShotContext("c_a", "u3", ep_c9, BeanPreferenceHistory.empty(), 0.0, 36.0, b_a, 0.0, base)
+
+        wm = VectorizedHydraulicGRUEnsemble(ensemble_size=4, hidden_dim=16, num_layers=1, dual_limit_physics=True)
+        cfg = NeubayTrainingConfig(
+            rnn_hidden_dim=16,
+            mlp_hidden_dim=16,
+            critic_ensemble_size=4,
+            redq_subset_size=2,
+            gamma=1.0,
+            reward_scale=20.0,
+            rollout_batch_size=4,
+            train_batch_size=4,
+            total_iterations=2,
+            updates_per_iteration=2,
+            warmup_rollout_batches=1,
+            eval_episode_count=3,
+            skip_bean_context=True,
+            dual_limit=True,
+            use_centered_par=True,
+            zero_center_entropy_baseline=True,
+            control_mode_randomization_prob=0.40,
+            safety=PolicySafetyConfig(min_pressure_bar=0.5, max_pressure_bar=10.5, max_flow_ml_s=8.0, max_shot_steps=32, min_shot_steps=12),
+            device="cpu",
+            seed=23,
+        )
+        trainer = NeubayActorCriticTrainer(cfg)
+        art, metrics = trainer.train_and_evaluate(
+            world_model=wm,
+            reward_artifact=reward_art,
+            train_contexts=[c_a, c_p, c_f],
+            eval_contexts=[c_a, c_p, c_f],
+        )
+        self.assertEqual(metrics.actor_audit.safety_violations, 0)
+        sim = NeubayClosedLoopSimulator(world_model=wm, reward_artifact=reward_art, safety_config=cfg.safety, device=torch.device("cpu"))
+        from espresso_rl.optimizers.model_auditor import actor_from_artifact
+
+        rb = sim.rollout_batch(
+            actor_from_artifact(art, device=torch.device("cpu")),
+            [c_p, c_f],
+            rng=np.random.default_rng(7),
+            deterministic=True,
+            return_executed_actions=True,
+        )
+        self.assertEqual(rb.safety_violations, 0)
+        assert rb.commanded_flows_ml_s is not None and rb.commanded_pressures_bar is not None and rb.commanded_flow_modes is not None
+        t0 = rb.episodes[0].obs.shape[0]
+        t1 = rb.episodes[1].obs.shape[0]
+        np.testing.assert_allclose(rb.commanded_flows_ml_s[0, :t0], 8.0, atol=1e-5)
+        np.testing.assert_allclose(rb.commanded_flow_modes[0, :t0], 0.0, atol=1e-5)
+        np.testing.assert_allclose(rb.commanded_pressures_bar[1, :t1], 10.5, atol=1e-5)
+        np.testing.assert_allclose(rb.commanded_flow_modes[1, :t1], 1.0, atol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()

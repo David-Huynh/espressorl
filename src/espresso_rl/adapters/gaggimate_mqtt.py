@@ -31,7 +31,11 @@ from espresso_rl.domain.live_telemetry import (
     LiveShotSampleEvent,
     LiveShotStartedEvent,
 )
-from espresso_rl.domain.neubay_policy import BrewStylePrior
+from espresso_rl.domain.neubay_policy import (
+    CONTROL_MODE_ADAPTIVE,
+    BrewStylePrior,
+    control_mode_override_name,
+)
 from espresso_rl.domain.cpbo import PendingPreferenceRequest, RecipeDomain
 from espresso_rl.domain.models import Recommendation
 from espresso_rl.domain.models import new_id
@@ -697,6 +701,11 @@ class GaggimateMQTTClient:
                 live_assist_enabled=_optional_bool(payload.get("live_assist_enabled")) or False,
                 dial_in_active=_optional_bool(payload.get("dial_in_active")) or False,
                 taste_learning_enabled=_optional_bool(payload.get("taste_learning_enabled")) or False,
+                live_assist_pump_mode=(
+                    control_mode_override_name(payload.get("live_assist_pump_mode"))
+                    if payload.get("live_assist_pump_mode") is not None
+                    else CONTROL_MODE_ADAPTIVE
+                ),
             )
         if event_type == "live_shot_sample":
             sample = _required_field(payload, "sample")
@@ -885,6 +894,11 @@ class GaggimateMQTTClient:
             taste_goal=TasteGoal.from_dict(payload.get("taste_goal")),
             recipe_domain=(RecipeDomain.from_dict(recipe_domain) if recipe_domain is not None else None),
             live_assist_enabled=_optional_bool(payload.get("live_assist_enabled")),
+            live_assist_pump_mode=(
+                control_mode_override_name(payload.get("live_assist_pump_mode"))
+                if payload.get("live_assist_pump_mode") is not None
+                else None
+            ),
             taste_learning_enabled=_optional_bool(payload.get("taste_learning_enabled")),
             local_optimization_enabled=_optional_bool(payload.get("local_optimization_enabled")),
             source=payload.get("source", "gaggimate_mqtt"),

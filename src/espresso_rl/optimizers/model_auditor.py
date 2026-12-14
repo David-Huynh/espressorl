@@ -45,10 +45,13 @@ from espresso_rl.domain.neubay_policy import (
     HISTORY_ENCODER_SEQUENCE_A3,
     HISTORY_ENCODING_DEEPSETS,
     HISTORY_ENCODING_LEGACY,
+    STYLE_MODE_FLOW,
+    STYLE_MODE_PRESSURE,
     BeanTasteContext,
     BrewStylePrior,
     NeubayActorArtifact,
     NeubayPolicyEvalMetrics,
+    apply_control_mode_override,
     build_bean_taste_context,
     extract_history_pair_tensors,
     history_pair_feature_dim,
@@ -2076,6 +2079,25 @@ def audit_neubay_policy(
         style_specs: list[tuple[str, BeanPreferenceHistory, PrecomputedSequenceHistory | None, float | None, BrewStylePrior | None]] = [
             ("Cold Bean (No Prior History)", BeanPreferenceHistory.empty(), None, None, BrewStylePrior.open_adaptive() if actor_artifact.dual_limit else None),
         ]
+        if actor_artifact.dual_limit:
+            style_specs.append(
+                (
+                    "Control Mode: Forced Pressure-Only (Cold Bean, Open Corridor)",
+                    BeanPreferenceHistory.empty(),
+                    None,
+                    None,
+                    apply_control_mode_override(BrewStylePrior.open_adaptive(), STYLE_MODE_PRESSURE),
+                )
+            )
+            style_specs.append(
+                (
+                    "Control Mode: Forced Flow-Only (Cold Bean, Open Corridor)",
+                    BeanPreferenceHistory.empty(),
+                    None,
+                    None,
+                    apply_control_mode_override(BrewStylePrior.open_adaptive(), STYLE_MODE_FLOW),
+                )
+            )
         h_soup_ref: BeanPreferenceHistory | None = None
         sh_soup_ref: PrecomputedSequenceHistory | None = None
         h_c9_ref: BeanPreferenceHistory | None = None

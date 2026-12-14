@@ -14,7 +14,11 @@ from .models import (
     Recipe,
     ShotType,
 )
-from .optimization import DEFAULT_OPTIMIZER_MODE, normalize_optimizer_mode
+from .optimization import (
+    DEFAULT_OPTIMIZER_MODE,
+    control_mode_override_name,
+    normalize_optimizer_mode,
+)
 from .cpbo import (
     CPBOProfile,
     ComparisonMode,
@@ -755,6 +759,7 @@ class OptimizerSettingsEvent:
     taste_goal: TasteGoal = field(default_factory=TasteGoal.balanced)
     recipe_domain: RecipeDomain | None = None
     live_assist_enabled: bool | None = None
+    live_assist_pump_mode: str | None = None
     taste_learning_enabled: bool | None = None
     local_optimization_enabled: bool | None = None
     source: str = "unknown"
@@ -779,6 +784,12 @@ class OptimizerSettingsEvent:
             val = getattr(self, flag_name)
             if val is not None and not isinstance(val, bool):
                 raise ValueError(f"{flag_name} must be boolean when provided")
+        if self.live_assist_pump_mode is not None:
+            object.__setattr__(
+                self,
+                "live_assist_pump_mode",
+                control_mode_override_name(self.live_assist_pump_mode),
+            )
         object.__setattr__(self, "source", _optional_string(self.source, "source", 80) or "unknown")
 
 

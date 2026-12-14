@@ -6,7 +6,11 @@ from enum import StrEnum
 from typing import ClassVar
 
 from espresso_rl.domain.models import FIXED_CADENCE_SAMPLE_INTERVAL_MS
-from espresso_rl.domain.neubay_policy import BrewStylePrior
+from espresso_rl.domain.neubay_policy import (
+    CONTROL_MODE_ADAPTIVE,
+    BrewStylePrior,
+    control_mode_override_name,
+)
 from espresso_rl.domain.profile import PUMP_TARGET_MODE_FLOW, PUMP_TARGET_MODE_PRESSURE
 from espresso_rl.domain.recipe_limits import RECIPE_DOMAIN_OUTPUT_MAX_G
 
@@ -59,6 +63,7 @@ class LiveShotStartedEvent:
     live_assist_enabled: bool = False
     dial_in_active: bool = False
     taste_learning_enabled: bool = False
+    live_assist_pump_mode: str = CONTROL_MODE_ADAPTIVE
 
     event_type: ClassVar[str] = "live_shot_started"
 
@@ -96,6 +101,11 @@ class LiveShotStartedEvent:
         for flag_name in ("is_adaptive_profile", "live_assist_enabled", "dial_in_active", "taste_learning_enabled"):
             if not isinstance(getattr(self, flag_name), bool):
                 raise ValueError(f"{flag_name} must be boolean")
+        object.__setattr__(
+            self,
+            "live_assist_pump_mode",
+            control_mode_override_name(self.live_assist_pump_mode),
+        )
 
 
 @dataclass(frozen=True)

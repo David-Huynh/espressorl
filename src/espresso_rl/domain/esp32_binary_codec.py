@@ -36,10 +36,14 @@ from espresso_rl.domain.neubay_policy import (
     HISTORY_ENCODING_DEEPSETS_H3_ONLY,
     HISTORY_ENCODING_LEGACY,
     HISTORY_ENCODING_WINNER_SUMMARY,
+    STYLE_MODE_FLOW,
+    STYLE_MODE_PRESSURE,
     BrewStylePrior,
     NeubayActorArtifact,
     PolicySafetyConfig,
+    apply_control_mode_override,
     build_live_policy_obs,
+    resolve_initial_live_targets,
     uses_history_set_encoder,
 )
 from espresso_rl.domain.preference_reward import (
@@ -1142,6 +1146,7 @@ def _make_synthetic_shot_telemetry(
 ) -> dict[str, Any]:
     elapsed: list[float] = []
     pressure: list[float] = []
+    pump_flow: list[float] = []
     flow: list[float] = []
     weight: list[float] = []
     temp: list[float] = []
@@ -1157,13 +1162,16 @@ def _make_synthetic_shot_telemetry(
         if not valve_on:
             p_v = 0.0
             q_v = 0.0
+            qp_v = 0.0
         elif i < preinf_ticks:
             p_v = min(2.0, peak_p * 0.4) * (i + 1) / max(1, preinf_ticks)
             q_v = 0.0 if i < preinf_ticks - 2 else 0.25 * flow_gs
+            qp_v = max(q_v + 0.15, 2.2 - 0.1 * i)
         else:
             frac = float(i - preinf_ticks) / max(1.0, float(n_ticks - preinf_ticks - 1))
             p_v = max(0.2, peak_p + (tail_p - peak_p) * frac - 0.12 * math.sin(0.3 * i))
             q_v = max(0.05, flow_gs * (0.85 + 0.30 * frac))
+            qp_v = max(q_v, q_v * 1.08 + 0.08)
         if not is_cup_drop and not is_ext:
             w_acc += dt_s * q_v
             w_v = w_acc
@@ -1173,6 +1181,7 @@ def _make_synthetic_shot_telemetry(
             w_v = w_acc
         elapsed.append(round(t_s, 4))
         pressure.append(round(p_v, 5))
+        pump_flow.append(round(qp_v, 5))
         flow.append(round(q_v, 5))
         weight.append(round(w_v, 5))
         temp.append(round(temp_c + 0.008 * i, 4))
@@ -1183,6 +1192,7 @@ def _make_synthetic_shot_telemetry(
         "roast_level_code": float(roast_level_code),
         "elapsed_s": elapsed,
         "pressure_bar": pressure,
+        "pump_flow_ml_s": pump_flow,
         "beverage_flow_gs": flow,
         "weight_g": weight,
         "temperature_c": temp,
@@ -1253,6 +1263,8 @@ def build_esp32_sequence_golden_parity_fixture(
         roast_level_code=3.0,
     )
 
+    fv = int(a3_f32.feature_version)
+
     def _obs_from_raw(raw: Mapping[str, Any]) -> SequenceShotObservation:
         return extract_sequence_reward_observation(
             elapsed_s=raw["elapsed_s"],
@@ -1264,6 +1276,8 @@ def build_esp32_sequence_golden_parity_fixture(
             system_info=raw["system_info"],
             dose_g=float(raw["dose_g"]),
             roast_level_code=float(raw["roast_level_code"]),
+            pump_flow_ml_s=raw["pump_flow_ml_s"] if fv == 2 else None,
+            feature_version=fv,
         )
 
     obs_soup = _obs_from_raw(soup_raw)
@@ -1353,6 +1367,26 @@ def build_esp32_sequence_golden_parity_fixture(
     for name, sp, hist, hist_pairs_j, hist_prior_j, dose, y_hint, roast in (
         ("open_adaptive_warm_soup", BrewStylePrior.open_adaptive(), hist_soup, hist_soup_pairs_json, hist_soup_prior_json, 18.0, 58.0, 2.0),
         ("equipped_soup_cold", BrewStylePrior.soup(), SequencePreferenceHistory.empty(), [], [], 17.0, 54.4, 1.0),
+        (
+            "forced_pressure_only_cold",
+            apply_control_mode_override(BrewStylePrior.open_adaptive(), STYLE_MODE_PRESSURE),
+            SequencePreferenceHistory.empty(),
+            [],
+            [],
+            18.0,
+            36.0,
+            3.0,
+        ),
+        (
+            "forced_flow_only_cold",
+            apply_control_mode_override(BrewStylePrior.open_adaptive(), STYLE_MODE_FLOW),
+            SequencePreferenceHistory.empty(),
+            [],
+            [],
+            18.0,
+            40.0,
+            2.0,
+        ),
     ):
         b_ctx = actor_f32.build_runtime_bean_context_sequence(
             a3_f32,
@@ -1363,10 +1397,15 @@ def build_esp32_sequence_golden_parity_fixture(
             style_prior=sp if actor_f32.dual_limit else None,
         )
         h_state = actor_f32.initial_hidden()
-        prev_p = 1.0
-        prev_q = 4.0
+        prev_p, prev_q, prev_mode = resolve_initial_live_targets(
+            is_adaptive_profile=True,
+            style_prior=sp,
+            safety_config=actor_f32.safety_config,
+            base_pump_mode=PUMP_TARGET_MODE_PRESSURE,
+            base_pressure_target_bar=0.0,
+            base_flow_target_ml_s=0.0,
+        )
         prev_y = y_hint
-        prev_mode = PUMP_TARGET_MODE_FLOW if sp.primary_pump_mode == PUMP_TARGET_MODE_FLOW else PUMP_TARGET_MODE_PRESSURE
         ticks: list[dict[str, Any]] = []
         for idx in range(5):
             elapsed_s = idx * 0.25
@@ -1466,8 +1505,12 @@ def build_esp32_sequence_golden_parity_fixture(
             "history_set_out_dim": actor_f32.history_set_out_dim,
         },
         "a3_meta": {
-            "in_dim": SEQ_REWARD_IN_DIM,
-            "term_dim": SEQ_REWARD_TERM_DIM,
+            "in_dim": int(a3_f32.in_dim),
+            "term_dim": int(a3_f32.term_dim),
+            "encoder_type": str(a3_f32.encoder_type),
+            "feature_version": int(a3_f32.feature_version),
+            "tcn_kernel_size": int(a3_f32.tcn_kernel_size),
+            "tcn_dilation2": int(a3_f32.tcn_dilation2),
             "step_hidden_dim": a3_f32.step_hidden_dim,
             "emb_dim": a3_f32.emb_dim,
             "phi_hidden_dim": a3_f32.phi_hidden_dim,

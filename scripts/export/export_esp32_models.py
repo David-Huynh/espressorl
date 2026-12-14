@@ -31,7 +31,7 @@ from espresso_rl.domain.esp32_binary_codec import (
 from espresso_rl.domain.neubay_policy import HISTORY_ENCODER_H3_V2, HISTORY_ENCODER_SEQUENCE_A3
 from espresso_rl.domain.sequence_preference_reward import (
     SEQ_REWARD_ENSEMBLE_FORMAT,
-    SEQ_REWARD_FORMAT,
+    SEQ_REWARD_SUPPORTED_FORMATS,
     SequencePreferenceRewardArtifact,
     SequencePreferenceRewardEnsembleArtifact,
 )
@@ -44,7 +44,7 @@ def _load_sequence_reward_member(path: Path) -> SequencePreferenceRewardArtifact
     fmt = payload.get("format")
     if fmt == SEQ_REWARD_ENSEMBLE_FORMAT:
         return SequencePreferenceRewardEnsembleArtifact.from_dict(payload).representative_member
-    if fmt == SEQ_REWARD_FORMAT:
+    if fmt in SEQ_REWARD_SUPPORTED_FORMATS:
         return SequencePreferenceRewardArtifact.from_dict(payload)
     raise ValueError(f"unsupported sequence reward artifact format: {fmt!r}")
 

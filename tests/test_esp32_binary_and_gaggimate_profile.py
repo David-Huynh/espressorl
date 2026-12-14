@@ -573,7 +573,16 @@ class Esp32BinaryCodecAndGaggimateProfileTests(unittest.TestCase):
         self.assertEqual(fixture["format"], "espresso_rl_esp32_a3_golden_v1")
         self.assertEqual(fixture["actor_meta"]["history_encoder_type"], HISTORY_ENCODER_SEQUENCE_A3)
         self.assertEqual(len(fixture["a3_cases"]), 3)
-        self.assertEqual(len(fixture["actor_scenarios"]), 2)
+        self.assertEqual(len(fixture["actor_scenarios"]), 4)
+        self.assertEqual(
+            [sc["name"] for sc in fixture["actor_scenarios"]],
+            [
+                "open_adaptive_warm_soup",
+                "equipped_soup_cold",
+                "forced_pressure_only_cold",
+                "forced_flow_only_cold",
+            ],
+        )
         json.dumps(fixture, allow_nan=False)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -689,6 +698,79 @@ class Esp32BinaryCodecAndGaggimateProfileTests(unittest.TestCase):
         corrupted[len(corrupted) // 2] ^= 0x40
         with self.assertRaises(ValueError):
             decode_sequence_reward_bin(bytes(corrupted), public_key=pub, require_signature=True)
+
+        # Golden parity fixture + standalone v2 TCN CLI export.
+        obs_d = policy_obs_dim(8, dual_limit=True, history_encoding_mode=HISTORY_ENCODING_DEEPSETS, history_set_out_dim=8)
+        actor_mod = RecurrentTanhGaussianActor(
+            obs_dim=obs_d,
+            rnn_hidden_dim=16,
+            mlp_hidden_dim=16,
+            skip_bean_context=True,
+            dual_limit=True,
+            h3_emb_dim=8,
+            history_encoding_mode=HISTORY_ENCODING_DEEPSETS,
+            history_set_hidden_dim=16,
+            history_set_out_dim=8,
+        ).eval()
+        actor_art = actor_mod.to_artifact(
+            h3_emb_dim=8,
+            safety_config=PolicySafetyConfig(min_pressure_bar=0.5, max_pressure_bar=10.5, max_flow_ml_s=8.0, max_yield_stop_g=85.0),
+            world_model_ensemble_size=10,
+            training_steps=500,
+            history_encoder_type=HISTORY_ENCODER_SEQUENCE_A3,
+        )
+        fix_v2 = build_esp32_sequence_golden_parity_fixture(
+            actor_art,
+            tcn_art,
+            signing_seed=seed,
+            include_binary_b64=False,
+            quantize=ACTOR_QUANT_INT8_PER_CHANNEL,
+        )
+        self.assertEqual(fix_v2["a3_meta"]["in_dim"], SEQ_REWARD_V2_IN_DIM)
+        self.assertEqual(fix_v2["a3_meta"]["term_dim"], SEQ_REWARD_V2_TERM_DIM)
+        self.assertEqual(fix_v2["a3_meta"]["feature_version"], 2)
+        self.assertEqual(fix_v2["a3_meta"]["tcn_kernel_size"], 5)
+        self.assertEqual(fix_v2["a3_meta"]["tcn_dilation2"], 2)
+        self.assertEqual(len(fix_v2["trajectory_extraction_case"]["expected_term"]), SEQ_REWARD_V2_TERM_DIM)
+        self.assertIn("pump_flow_ml_s", fix_v2["trajectory_extraction_case"])
+        sc_by_name = {sc["name"]: sc for sc in fix_v2["actor_scenarios"]}
+        for tk in sc_by_name["forced_pressure_only_cold"]["ticks"]:
+            self.assertEqual(tk["expected_command"]["pump_target_mode"], 1)
+            self.assertAlmostEqual(tk["expected_command"]["flow_target_ml_s"], 8.0, places=5)
+        for tk in sc_by_name["forced_flow_only_cold"]["ticks"]:
+            self.assertEqual(tk["expected_command"]["pump_target_mode"], 2)
+            self.assertAlmostEqual(tk["expected_command"]["pressure_target_bar"], 10.5, places=5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            a_json = tmp_p / "actor_v2.json"
+            s_json = tmp_p / "tcn_v2.json"
+            a_json.write_text(json.dumps(actor_art.to_dict()), encoding="utf-8")
+            s_json.write_text(json.dumps(tcn_art.to_dict()), encoding="utf-8")
+            export_dir = Path(__file__).parents[1] / "scripts" / "export"
+            sys.path.insert(0, str(export_dir))
+            try:
+                import export_esp32_models as exp_cli
+
+                rc = exp_cli.main(
+                    [
+                        "--actor-json",
+                        str(a_json),
+                        "--seq-reward-json",
+                        str(s_json),
+                        "--out-dir",
+                        str(tmp_p / "bins"),
+                        "--golden-out",
+                        str(tmp_p / "golden_tcn_v2.json"),
+                        "--quantize",
+                        ACTOR_QUANT_INT8_PER_CHANNEL,
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                dec_out = decode_sequence_reward_bin((tmp_p / "bins" / "h3.bin").read_bytes())
+                self.assertEqual(dec_out.encoder_type, SEQ_REWARD_ENCODER_TCN)
+            finally:
+                sys.path.remove(str(export_dir))
 
 
 if __name__ == "__main__":

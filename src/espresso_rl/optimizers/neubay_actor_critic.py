@@ -37,6 +37,7 @@ from espresso_rl.domain.neubay_policy import (
     NeubayActorArtifact,
     NeubayPolicyEvalMetrics,
     PolicySafetyConfig,
+    apply_control_mode_override,
     build_bean_taste_context,
     extract_history_pair_tensors,
     history_pair_feature_dim,
@@ -137,6 +138,7 @@ class NeubayTrainingConfig:
     use_centered_par: bool = False
     zero_center_entropy_baseline: bool = False
     equipped_soup_real_prob: float = 0.0
+    control_mode_randomization_prob: float = 0.0
     safety: PolicySafetyConfig = field(default_factory=PolicySafetyConfig)
     device: str = "auto"
     seed: int = 17
@@ -205,6 +207,10 @@ class NeubayTrainingConfig:
             raise ValueError("bag_rollout_batch_size, bag_rollout_every, and max_bag_buffer_bags must be >= 1")
         if not math.isfinite(float(self.equipped_soup_real_prob)) or not (0.0 <= float(self.equipped_soup_real_prob) <= 0.5):
             raise ValueError("equipped_soup_real_prob must be finite and in [0.0, 0.5]")
+        if not math.isfinite(float(self.control_mode_randomization_prob)) or not (
+            0.0 <= float(self.control_mode_randomization_prob) <= 0.8
+        ):
+            raise ValueError("control_mode_randomization_prob must be finite and in [0.0, 0.8]")
         dev = (self.device or "").strip().lower()
         if dev not in {"cpu", "cuda", "auto"} and not dev.startswith("cuda:"):
             raise ValueError(f"unsupported device: {self.device!r}")
@@ -961,6 +967,9 @@ class NeubayClosedLoopSimulator:
         cur_wp = seed_wp_t[:, 0].clone()
         prev_p_cmd = torch.clamp(cur_p.clone(), p_lo_t, p_hi_t) if is_dual else cur_p.clone()
         prev_q_cmd = 0.5 * (q_lo_t + q_hi_t)
+        if is_dual:
+            prev_p_cmd = torch.where(pref_modes_t == STYLE_MODE_FLOW, p_hi_t, prev_p_cmd)
+            prev_q_cmd = torch.where(pref_modes_t == STYLE_MODE_PRESSURE, q_hi_t, prev_q_cmd)
         prev_y_cmd = y_hint_t.clone()
         ones_b = torch.ones(b, device=dev, dtype=torch.float32)
         zeros_b = torch.zeros(b, device=dev, dtype=torch.float32)
@@ -1083,9 +1092,17 @@ class NeubayClosedLoopSimulator:
                     prev_q_clamped = torch.clamp(prev_q_cmd, q_lo_t, q_hi_t)
                     slew_q = torch.clamp(proposed_q, prev_q_clamped - max_dq, prev_q_clamped + max_dq)
                     safe_q = torch.clamp(slew_q, q_lo_t, q_hi_t)
+                    # Single-mode override semantics: hold the inactive ceiling open at p_hi / q_hi
+                    # (matching PolicySafetyConfig.decode_safe_dual_action bit-for-bit; never zeroed).
+                    is_locked_flow = pref_modes_t == STYLE_MODE_FLOW
+                    is_locked_press = pref_modes_t == STYLE_MODE_PRESSURE
+                    safe_p = torch.where(is_locked_flow, p_hi_t, safe_p)
+                    safe_q = torch.where(is_locked_press, q_hi_t, safe_q)
                 else:
                     prev_q_clamped = torch.full_like(safe_p, flow_lim)
                     safe_q = prev_q_clamped
+                    is_locked_flow = torch.zeros(b, device=dev, dtype=torch.bool)
+                    is_locked_press = torch.zeros(b, device=dev, dtype=torch.bool)
 
                 safe_y = torch.clamp(y_lo_t + 0.5 * (a_y + 1.0) * (y_hi_t - y_lo_t), self.safety.min_yield_stop_g, self.safety.max_yield_stop_g)
 
@@ -1095,7 +1112,7 @@ class NeubayClosedLoopSimulator:
                     | (safe_p > p_hi_t + 1e-5)
                     | (safe_p < p_min - 1e-5)
                     | (safe_p > p_max + 1e-5)
-                    | (torch.abs(safe_p - prev_clamped) > max_dp + 1e-4)
+                    | ((~is_locked_flow) & (torch.abs(safe_p - prev_clamped) > max_dp + 1e-4))
                     | (safe_y < self.safety.min_yield_stop_g - 1e-5)
                     | (safe_y > self.safety.max_yield_stop_g + 1e-5)
                 )
@@ -1104,7 +1121,7 @@ class NeubayClosedLoopSimulator:
                         viol_cond
                         | (safe_q < q_lo_t - 1e-5)
                         | (safe_q > q_hi_t + 1e-5)
-                        | (torch.abs(safe_q - prev_q_clamped) > max_dq + 1e-4)
+                        | ((~is_locked_press) & (torch.abs(safe_q - prev_q_clamped) > max_dq + 1e-4))
                     )
                 safety_viol_ticks_t = safety_viol_ticks_t + torch.any(active & viol_cond).to(torch.int64)
 
@@ -1688,10 +1705,18 @@ def build_real_replay_episode(
 
     p_lo, p_hi = safety.effective_pressure_corridor(ctx.style_prior)
     q_lo, q_hi = safety.effective_flow_corridor(ctx.style_prior)
-    prev_mode_flow = 1.0 if int(seq.pump_target_mode[0]) == PUMP_TARGET_MODE_FLOW else 0.0
-    prev_p_cmd = float(seq.pressure_bar[0])
+    pref_mode = int(ctx.style_prior.primary_pump_mode) if (dual_limit and ctx.style_prior is not None) else STYLE_MODE_ADAPTIVE
+    if pref_mode == STYLE_MODE_FLOW:
+        prev_mode_flow = 1.0
+    elif pref_mode == STYLE_MODE_PRESSURE:
+        prev_mode_flow = 0.0
+    else:
+        prev_mode_flow = 1.0 if int(seq.pump_target_mode[0]) == PUMP_TARGET_MODE_FLOW else 0.0
+    prev_p_cmd = float(p_hi) if pref_mode == STYLE_MODE_FLOW else float(seq.pressure_bar[0])
     q0_raw = float(seq.pump_flow_target_ml_s[0])
-    if 0.1 < q0_raw <= 10.0:
+    if pref_mode == STYLE_MODE_PRESSURE:
+        prev_q_cmd = float(q_hi)
+    elif 0.1 < q0_raw <= 10.0:
         prev_q_cmd = float(np.clip(q0_raw, q_lo, q_hi))
     elif prev_mode_flow > 0.5:
         prev_q_cmd = float(np.clip(seq.pump_flow_ml_s[0], q_lo, q_hi))
@@ -1717,18 +1742,22 @@ def build_real_replay_episode(
             live_vec.append(prev_mode_flow)
         obs[t, :live_dim] = np.asarray(live_vec, dtype=np.float32)
         obs[t, live_dim:] = b_ctx
-        is_flow_t1 = int(seq.pump_target_mode[t + 1]) == PUMP_TARGET_MODE_FLOW
+        is_flow_t1 = (
+            True
+            if pref_mode == STYLE_MODE_FLOW
+            else (False if pref_mode == STYLE_MODE_PRESSURE else (int(seq.pump_target_mode[t + 1]) == PUMP_TARGET_MODE_FLOW))
+        )
         p_raw = float(seq.pressure_target_bar[t + 1])
         q_raw = float(seq.pump_flow_target_ml_s[t + 1])
         if dual_limit:
             if is_flow_t1:
-                # In Flow Mode, pressure_target <= 0.1 (e.g. Gaggimate `"pressure": 0`) means unconstrained ceiling.
+                # In Flow Mode, pressure_target <= 0.1 (or locked Flow-Only mode) holds ceiling at p_hi.
                 q_cmd = q_raw if (0.1 < q_raw <= 10.0) else float(np.clip(seq.pump_flow_ml_s[t + 1], q_lo, q_hi))
-                p_cmd = p_raw if p_raw > 0.1 else float(p_hi)
+                p_cmd = float(p_hi) if pref_mode == STYLE_MODE_FLOW else (p_raw if p_raw > 0.1 else float(p_hi))
             else:
-                # In Pressure Mode, flow_target <= 0.1 means unconstrained flow ceiling (q_hi), NOT puck-limited flow.
+                # In Pressure Mode, flow_target <= 0.1 (or locked Pressure-Only mode) holds ceiling at q_hi.
                 p_cmd = p_raw if p_raw > 0.1 else float(seq.pressure_bar[t + 1])
-                q_cmd = q_raw if (0.1 < q_raw <= 10.0) else float(q_hi)
+                q_cmd = float(q_hi) if pref_mode == STYLE_MODE_PRESSURE else (q_raw if (0.1 < q_raw <= 10.0) else float(q_hi))
             act[t] = safety.encode_dual_action_from_physical(
                 pressure_cap_bar=p_cmd,
                 flow_cap_ml_s=q_cmd,
@@ -1935,9 +1964,9 @@ def build_initial_shot_state(
     if dual_limit:
         p_lo, p_hi = safety.effective_pressure_corridor(ctx.style_prior)
         q_lo, q_hi = safety.effective_flow_corridor(ctx.style_prior)
-        prev_p = float(np.clip(p0, p_lo, p_hi))
-        prev_q = 0.5 * (p_lo * 0.0 + q_lo + q_hi)
         pref_mode = int(ctx.style_prior.primary_pump_mode) if ctx.style_prior is not None else STYLE_MODE_ADAPTIVE
+        prev_p = float(p_hi) if pref_mode == STYLE_MODE_FLOW else float(np.clip(p0, p_lo, p_hi))
+        prev_q = float(q_hi) if pref_mode == STYLE_MODE_PRESSURE else (0.5 * (q_lo + q_hi))
         if pref_mode == STYLE_MODE_FLOW:
             prev_mf = 1.0
         elif pref_mode == STYLE_MODE_PRESSURE:
@@ -2532,6 +2561,28 @@ def apply_terminal_centered_par(
     return episode
 
 
+def _project_dual_mode_actions(obs: torch.Tensor, act: torch.Tensor, live_dim: int) -> torch.Tensor:
+    """Project Dual-Limit actor actions onto the active subspace for single-mode Pressure/Flow episodes.
+
+    Matches `PolicySafetyConfig.decode_safe_dual_action` & `NeubayClosedLoopSimulator`:
+    - `mode_flag < 0.25` (Pressure-Only): `a_q = +1.0` (`q_hi` open), `a_m = -0.8`; preserves gradients on `a_p, a_y`.
+    - `mode_flag > 0.75` (Flow-Only): `a_p = +1.0` (`p_hi` open), `a_m = +0.8`; preserves gradients on `a_q, a_y`.
+    - Adaptive (`0.25 <= mode_flag <= 0.75`): leaves all 4 action channels untouched.
+    """
+    mode_flag = obs[..., live_dim + 7]
+    is_press = mode_flag < 0.25
+    is_flow = mode_flag > 0.75
+    a_p = torch.where(is_flow, torch.ones_like(act[..., 0]), act[..., 0])
+    a_q = torch.where(is_press, torch.ones_like(act[..., 1]), act[..., 1])
+    a_y = act[..., 2]
+    a_m = torch.where(
+        is_flow,
+        torch.full_like(act[..., 3], 0.8),
+        torch.where(is_press, torch.full_like(act[..., 3], -0.8), act[..., 3]),
+    )
+    return torch.stack((a_p, a_q, a_y, a_m), dim=-1)
+
+
 class NeubayActorCriticTrainer:
     """Recurrent REDQ NEUBAY Actor-Critic trainer across all K=100 world models + frozen H3 reward."""
 
@@ -2723,6 +2774,82 @@ class NeubayActorCriticTrainer:
                     real_buffer.append(ep_s)
         soup_real_indices = np.asarray(soup_real_idxs_list, dtype=np.int64)
 
+        # Optional 3-Mode Contextual Control Mode real replay tagging:
+        # Tags genuine Pressure-Mode (fm_frac <= 0.05) and Flow-Mode (fm_frac >= 0.70) real shots
+        # with STYLE_MODE_PRESSURE / STYLE_MODE_FLOW so both real and imagined batches cover all 3 modes cleanly.
+        press_real_idxs_list: list[int] = []
+        flow_real_idxs_list: list[int] = []
+        if cfg.dual_limit and float(cfg.control_mode_randomization_prob) > 0.0:
+            sp_press_open = apply_control_mode_override(BrewStylePrior.open_adaptive(), STYLE_MODE_PRESSURE)
+            sp_flow_open = apply_control_mode_override(BrewStylePrior.open_adaptive(), STYLE_MODE_FLOW)
+            for c in train_contexts:
+                seq = c.episode.sequence
+                fm_frac = float(np.mean(seq.pump_target_mode == PUMP_TARGET_MODE_FLOW))
+                if fm_frac <= 0.05:
+                    sp_tag = sp_press_open
+                    target_list = press_real_idxs_list
+                elif fm_frac >= 0.70:
+                    sp_tag = sp_flow_open
+                    target_list = flow_real_idxs_list
+                else:
+                    continue
+                dose_g = float(c.episode.dose_in_g or 18.0)
+                y_h = float(c.target_yield_hint_g)
+                if cfg.use_sequence_history_encoder and seq_scorer is not None:
+                    b_ctx_m, hf_m, hlc_m, hm_m = seq_scorer.build_actor_history_inputs(
+                        c.seq_history_cache,
+                        dose_in_g=dose_g,
+                        target_yield_hint_g=y_h,
+                        roast_level_code=c.roast_level_code,
+                        style_prior=sp_tag,
+                        history_encoding_mode=cfg.history_encoding_mode,
+                    )
+                else:
+                    b_ctx_m = build_bean_taste_context(
+                        reward_artifact,
+                        c.history,
+                        dose_in_g=dose_g,
+                        target_yield_hint_g=y_h,
+                        roast_level_code=c.roast_level_code,
+                        style_prior=sp_tag,
+                        history_encoding_mode=cfg.history_encoding_mode,
+                    )
+                    hf_m, hlc_m, hm_m = c.hist_pair_feats, c.hist_pair_log_conf, c.hist_pair_mask
+                c_mode = PolicyShotContext(
+                    episode_id=c.episode_id,
+                    user_id=c.user_id,
+                    episode=c.episode,
+                    history=c.history,
+                    roast_level_code=c.roast_level_code,
+                    target_yield_hint_g=y_h,
+                    bean_context=b_ctx_m,
+                    human_h3_reward=c.human_h3_reward,
+                    style_prior=sp_tag,
+                    hist_pair_feats=hf_m,
+                    hist_pair_log_conf=hlc_m,
+                    hist_pair_mask=hm_m,
+                    seq_history_cache=c.seq_history_cache,
+                    real_dense_rewards=c.real_dense_rewards,
+                    seq_obs=c.seq_obs,
+                )
+                ep_m = build_real_replay_episode(
+                    c_mode,
+                    cfg.safety,
+                    dual_limit=cfg.dual_limit,
+                    reward_artifact=reward_artifact,
+                )
+                if par_refs is not None:
+                    apply_terminal_centered_par(
+                        ep_m,
+                        terminal_score=c.human_h3_reward,
+                        r_ref=resolve_observable_par_ref(c_mode, par_refs),
+                    )
+                target_list.append(len(real_buffer))
+                real_contexts.append(c_mode)
+                real_buffer.append(ep_m)
+        press_real_indices = np.asarray(press_real_idxs_list, dtype=np.int64)
+        flow_real_indices = np.asarray(flow_real_idxs_list, dtype=np.int64)
+
         use_multi_shot_bags = int(cfg.bag_horizon) > 1 and float(cfg.bag_rollout_ratio) > 0.0
         style_pools = (
             build_training_style_pools(train_contexts)
@@ -2862,7 +2989,8 @@ class NeubayActorCriticTrainer:
             else:
                 hf0_t = hlc0_t = hm0_t = None
             pi_a0, pi_lp0, _ = actor.sample_sequence(obs0_t, hf0_t, hlc0_t, hm0_t)
-            q0_all, _ = target_critic.forward_sequence(obs0_t, pi_a0, hf0_t, hlc0_t, hm0_t)
+            pi_a0_eff = _project_dual_mode_actions(obs0_t, pi_a0, live_dim) if cfg.dual_limit else pi_a0
+            q0_all, _ = target_critic.forward_sequence(obs0_t, pi_a0_eff, hf0_t, hlc0_t, hm0_t)
             q0_min = q0_all.index_select(0, sub_idx).min(dim=0).values[:, 0]
             return q0_min - alpha_val * (pi_lp0[:, 0] + ent_shift)
         warm_train_indices = np.asarray(
@@ -2911,16 +3039,40 @@ class NeubayActorCriticTrainer:
             return out
 
         def _sample_real_batch_indices(n: int) -> np.ndarray:
-            if len(soup_real_indices) > 0 and float(cfg.equipped_soup_real_prob) > 0.0:
-                n_eq = min(max(1, int(round(n * float(cfg.equipped_soup_real_prob)))), n)
-                rem = n - n_eq
-                parts_r: list[np.ndarray] = [soup_real_indices[rng.integers(0, len(soup_real_indices), size=n_eq)]]
-                if rem > 0:
-                    parts_r.append(_sample_train_indices(rem))
-                out_r = np.concatenate(parts_r, axis=0)
-                rng.shuffle(out_r)
-                return out_r
-            return _sample_train_indices(n)
+            parts_r: list[np.ndarray] = []
+            rem = n
+            if len(soup_real_indices) > 0 and float(cfg.equipped_soup_real_prob) > 0.0 and rem > 0:
+                n_eq = min(max(1, int(round(n * float(cfg.equipped_soup_real_prob)))), rem)
+                parts_r.append(soup_real_indices[rng.integers(0, len(soup_real_indices), size=n_eq)])
+                rem -= n_eq
+            mode_p = float(cfg.control_mode_randomization_prob)
+            if cfg.dual_limit and mode_p > 0.0 and rem > 0:
+                max_mode_budget = max(0, min(rem, int(round(n * min(0.35, 0.5 * mode_p)))))
+                if max_mode_budget > 0:
+                    has_p = len(press_real_indices) > 0
+                    has_f = len(flow_real_indices) > 0
+                    if has_p and has_f:
+                        n_pm = max_mode_budget // 2
+                        n_fm = max_mode_budget - n_pm
+                    elif has_p:
+                        n_pm, n_fm = max_mode_budget, 0
+                    elif has_f:
+                        n_pm, n_fm = 0, max_mode_budget
+                    else:
+                        n_pm = n_fm = 0
+                    if n_pm > 0:
+                        parts_r.append(press_real_indices[rng.integers(0, len(press_real_indices), size=n_pm)])
+                        rem -= n_pm
+                    if n_fm > 0:
+                        parts_r.append(flow_real_indices[rng.integers(0, len(flow_real_indices), size=n_fm)])
+                        rem -= n_fm
+            if not parts_r:
+                return _sample_train_indices(n)
+            if rem > 0:
+                parts_r.append(_sample_train_indices(rem))
+            out_r = np.concatenate(parts_r, axis=0)
+            rng.shuffle(out_r)
+            return out_r
 
         def _equip_style_prior(c: PolicyShotContext, sp: BrewStylePrior, *, override_y: bool) -> PolicyShotContext:
             dose_g = float(c.episode.dose_in_g or 18.0)
@@ -2985,6 +3137,23 @@ class NeubayActorCriticTrainer:
             warm_p = 0.4 * cold_p
             brack_p = float(cfg.bracketed_history_prob)
             balance_soup = cfg.dual_limit and float(cfg.equipped_soup_real_prob) > 0.0
+            mode_rand_p = float(cfg.control_mode_randomization_prob) if cfg.dual_limit else 0.0
+
+            def _maybe_randomize_control_mode(ctx_in: PolicyShotContext) -> PolicyShotContext:
+                if mode_rand_p <= 0.0:
+                    return ctx_in
+                sp_cur = ctx_in.style_prior if ctx_in.style_prior is not None else BrewStylePrior.open_adaptive()
+                if sp_cur.primary_pump_mode != STYLE_MODE_ADAPTIVE:
+                    return ctx_in
+                if rng.random() >= mode_rand_p:
+                    return ctx_in
+                forced_mode = STYLE_MODE_PRESSURE if (rng.random() < 0.5) else STYLE_MODE_FLOW
+                return _equip_style_prior(
+                    ctx_in,
+                    apply_control_mode_override(sp_cur, forced_mode),
+                    override_y=False,
+                )
+
             for c in sampled:
                 if style_pools is not None and brack_p > 0.0 and rng.random() < brack_p:
                     synth = sample_bracketed_training_context(
@@ -3000,10 +3169,12 @@ class NeubayActorCriticTrainer:
                     if synth is not None:
                         if balance_soup and synth.episode_id.startswith("bracket_soup_") and rng.random() < 0.40:
                             synth = _equip_style_prior(synth, BrewStylePrior.soup(), override_y=True)
+                        else:
+                            synth = _maybe_randomize_control_mode(synth)
                         out_ctxs.append(synth)
                         continue
                 if not cfg.dual_limit or cold_p <= 0.0:
-                    out_ctxs.append(c)
+                    out_ctxs.append(_maybe_randomize_control_mode(c))
                     continue
                 if balance_soup and float(np.max(c.episode.sequence.pressure_bar)) <= 3.5 and rng.random() < 0.45:
                     sp, override_y = BrewStylePrior.soup(), True
@@ -3016,9 +3187,9 @@ class NeubayActorCriticTrainer:
                         continuous_corridor_prob=0.50,
                     )
                 if sp is not None:
-                    out_ctxs.append(_equip_style_prior(c, sp, override_y=override_y))
+                    out_ctxs.append(_maybe_randomize_control_mode(_equip_style_prior(c, sp, override_y=override_y)))
                 else:
-                    out_ctxs.append(c)
+                    out_ctxs.append(_maybe_randomize_control_mode(c))
             return out_ctxs
 
         def _shape_rollout_batch(rb: SimulatedRolloutBatch, ctxs: Sequence[PolicyShotContext]) -> list[ReplayEpisode]:
@@ -3226,10 +3397,11 @@ class NeubayActorCriticTrainer:
 
                 # Single actor sequence forward pass per update: detached for REDQ TD targets, kept live for actor loss.
                 pi_act, pi_lp, _ = actor.sample_sequence(obs_b, hf_b, hlc_b, hm_b)
+                pi_act_eff = _project_dual_mode_actions(obs_b, pi_act, live_dim) if cfg.dual_limit else pi_act
 
                 # Compute REDQ in-target min across M=2 random target critics + TD(lambda) targets.
                 with torch.no_grad():
-                    q_targ_all, _ = target_critic.forward_sequence(obs_b, pi_act.detach(), hf_b, hlc_b, hm_b)  # (E_Q, B, T)
+                    q_targ_all, _ = target_critic.forward_sequence(obs_b, pi_act_eff.detach(), hf_b, hlc_b, hm_b)  # (E_Q, B, T)
                     sub_idx = torch.randperm(cfg.critic_ensemble_size, device=device)[: cfg.redq_subset_size]
                     q_sub_min = q_targ_all.index_select(0, sub_idx).min(dim=0).values  # (B, T)
                     v_all = q_sub_min - alpha_val * (pi_lp.detach() + ent_shift)  # (B, T)
@@ -3318,7 +3490,7 @@ class NeubayActorCriticTrainer:
                 for p in critic.parameters():
                     p.requires_grad_(False)
                 bean_ctx_b = critic_full_obs[..., live_dim:].detach() if cfg.skip_bean_context else None
-                q_pi_mean = critic.q_from_latent(z_critic.detach(), pi_act, bean_ctx_b).mean(dim=0)  # (B, T)
+                q_pi_mean = critic.q_from_latent(z_critic.detach(), pi_act_eff, bean_ctx_b).mean(dim=0)  # (B, T)
                 actor_loss = ((alpha_val * pi_lp - q_pi_mean) * mask_b).sum() / denom
                 if not torch.isfinite(actor_loss):
                     raise RuntimeError("non-finite REDQ actor loss encountered")

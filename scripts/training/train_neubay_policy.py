@@ -113,6 +113,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Fraction of real replay batches drawn from Equipped-SOUP tagged Flow-Mode SOUP shots [0.0, 0.5] (also balances synthetic SOUP conditioning).",
     )
     parser.add_argument(
+        "--control-mode-randomization-prob",
+        type=float,
+        default=0.0,
+        help="Fraction of Dual-Limit Adaptive rollouts (and pure real shots) randomized into Pressure-Only / Flow-Only action-corridor constraints [0.0, 0.8].",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=Path("data/models/neubay_actor_v1.json"),
@@ -235,6 +241,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_centered_par=args.centered_par,
         zero_center_entropy_baseline=args.zero_center_entropy,
         equipped_soup_real_prob=args.equipped_soup_real_prob,
+        control_mode_randomization_prob=args.control_mode_randomization_prob,
         safety=safety_cfg,
         device=args.device,
         seed=args.seed,

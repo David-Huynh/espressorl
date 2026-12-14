@@ -37,6 +37,7 @@ from espresso_rl.domain.neubay_policy import (
     BeanTasteContext,
     BrewStylePrior,
     NeubayActorArtifact,
+    apply_control_mode_override,
     build_live_policy_obs,
     resolve_initial_live_targets,
     resolve_target_yield_hint_g,
@@ -516,7 +517,8 @@ class LiveAssistPolicyService:
             return
         assert self._actor is not None
 
-        style_prior = event.style_prior or BrewStylePrior.open_adaptive()
+        base_style_prior = event.style_prior or BrewStylePrior.open_adaptive()
+        style_prior = apply_control_mode_override(base_style_prior, event.live_assist_pump_mode)
         dose_g = float(event.dose_g) if event.dose_g is not None else 18.0
         target_yield_hint_g = resolve_target_yield_hint_g(
             is_adaptive_profile=event.is_adaptive_profile,

@@ -700,6 +700,7 @@ def test_resolve_initial_live_targets_and_phase0_no_slew_dip() -> None:
     assert m == PUMP_TARGET_MODE_PRESSURE
 
     # 3. Standard Flow-mode Phase-0 profile (SOUP: 6.0 mL/s, unconstrained pressure=0).
+    # Single-mode Flow prior holds the inactive pressure ceiling open at p_hi (3.5 bar, never zeroed/pinched).
     soup = BrewStylePrior.soup()
     p, q, m = resolve_initial_live_targets(
         is_adaptive_profile=False,
@@ -709,7 +710,7 @@ def test_resolve_initial_live_targets_and_phase0_no_slew_dip() -> None:
         base_pressure_target_bar=0.0,
         base_flow_target_ml_s=6.0,
     )
-    assert p == pytest.approx(1.0)
+    assert p == pytest.approx(3.5)
     assert q == pytest.approx(6.0)
     assert m == PUMP_TARGET_MODE_FLOW
 
@@ -726,6 +727,7 @@ def test_resolve_initial_live_targets_and_phase0_no_slew_dip() -> None:
     assert q == pytest.approx(3.9)
     assert m == PUMP_TARGET_MODE_PRESSURE
 
+    # Out-of-bounds clamping on Flow-mode prior still locks Flow mode + open pressure ceiling p_hi (3.5 bar).
     p, q, m = resolve_initial_live_targets(
         is_adaptive_profile=False,
         style_prior=soup,
@@ -736,6 +738,20 @@ def test_resolve_initial_live_targets_and_phase0_no_slew_dip() -> None:
     )
     assert p == pytest.approx(3.5)
     assert q == pytest.approx(1.5)
+    assert m == PUMP_TARGET_MODE_FLOW
+
+    # Pressure-only prior holds the inactive flow ceiling open at q_hi (never zeroed).
+    press_only = BrewStylePrior.classic_9bar()
+    p, q, m = resolve_initial_live_targets(
+        is_adaptive_profile=False,
+        style_prior=press_only,
+        safety_config=safety,
+        base_pump_mode=PUMP_TARGET_MODE_FLOW,
+        base_pressure_target_bar=9.0,
+        base_flow_target_ml_s=1.0,
+    )
+    assert p == pytest.approx(9.0)
+    assert q == pytest.approx(press_only.max_flow_ml_s)
     assert m == PUMP_TARGET_MODE_PRESSURE
 
     # 5. End-to-end LiveAssistPolicyService tick-0 check on bundled v6_deepsets actor:
@@ -861,6 +877,63 @@ def test_resolve_initial_live_targets_and_phase0_no_slew_dip() -> None:
     )
     assert len(publisher.commands) == 2
     assert publisher.commands[1].pressure_target_bar <= 1.76
+
+    # 6. Contextual 3-mode override: pressure_only holds flow ceiling open at q_hi; flow_only holds p_hi.
+    for shot_id, mode_key, exp_pump_mode in (
+        ("shot-forced-press", "pressure_only", PUMP_TARGET_MODE_PRESSURE),
+        ("shot-forced-flow", "flow_only", PUMP_TARGET_MODE_FLOW),
+    ):
+        svc.shot_started(
+            LiveShotStartedEvent(
+                shot_id=shot_id,
+                install_id="inst-1",
+                machine_id="gaggimate:AABBCC112233",
+                timestamp_ms=1_700_000_020_000,
+                sample_interval_ms=250,
+                weight_source="hardware_scale",
+                flow_source="hardware_scale",
+                dose_g=18.0,
+                target_yield_g=36.0,
+                profile_id="espressorl_adaptive",
+                is_adaptive_profile=True,
+                style_prior=adaptive,
+                live_assist_enabled=True,
+                live_assist_pump_mode=mode_key,
+            )
+        )
+        before_count = len(publisher.commands)
+        svc.shot_sample(
+            LiveShotSampleEvent(
+                shot_id=shot_id,
+                install_id="inst-1",
+                machine_id="gaggimate:AABBCC112233",
+                timestamp_ms=1_700_000_020_250,
+                sequence=1,
+                elapsed_ms=250,
+                pressure_bar=2.0,
+                pressure_target_bar=9.0,
+                pump_flow_ml_s=2.0,
+                pump_flow_target_ml_s=2.0,
+                beverage_flow_g_s=0.0,
+                weight_g=0.0,
+                temperature_c=93.0,
+                temperature_target_c=93.0,
+                pump_target_mode=PUMP_TARGET_MODE_PRESSURE,
+                valve_open=True,
+                water_pumped_ml=0.5,
+            )
+        )
+        assert len(publisher.commands) == before_count + 1
+        cmd = publisher.commands[-1]
+        assert cmd.pump_mode == exp_pump_mode
+        p_lo, p_hi = loaded.actor.safety_config.effective_pressure_corridor(adaptive)
+        q_lo, q_hi = loaded.actor.safety_config.effective_flow_corridor(adaptive)
+        if mode_key == "pressure_only":
+            assert cmd.flow_target_ml_s == pytest.approx(q_hi)
+            assert p_lo <= cmd.pressure_target_bar <= p_hi
+        else:
+            assert cmd.pressure_target_bar == pytest.approx(p_hi)
+            assert q_lo <= cmd.flow_target_ml_s <= q_hi
 
 
 def test_hexagonal_boundary_live_assist_has_zero_adapter_imports() -> None:
