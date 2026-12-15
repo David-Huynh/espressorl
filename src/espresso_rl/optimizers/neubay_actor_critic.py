@@ -12,6 +12,7 @@ import torch.nn.functional as F
 
 from espresso_rl.domain.hydraulic_world_model import (
     HydraulicTrainingEpisode,
+    WORLD_MODEL_PUCK_LOG_G0_RANGE,
     estimate_episode_puck_log_conductance,
 )
 from espresso_rl.domain.neubay_policy import (
@@ -792,6 +793,7 @@ class NeubayClosedLoopSimulator:
         midshot_perturb_tick: int = 40,
         open_loop_action_override: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
         return_executed_actions: bool = False,
+        puck_log_g0_override: Sequence[float] | None = None,
     ) -> SimulatedRolloutBatch:
         """Roll out `B` episodes in parallel, each pinned to ONE fixed world-model member k ~ {0..K-1}."""
         b = len(contexts)
@@ -830,10 +832,17 @@ class NeubayClosedLoopSimulator:
             puck_b1 = wm.puck_b1.index_select(0, k_idx)         # (B, P_h)
             puck_w2 = wm.puck_w2_weight.index_select(0, k_idx)  # (B, P_h, 4)
             puck_b2 = wm.puck_b2.index_select(0, k_idx)         # (B, 4)
-            puck_log_g0_np = np.asarray(
-                [estimate_episode_puck_log_conductance(c.episode)[0] for c in contexts],
-                dtype=np.float32,
-            )
+            if puck_log_g0_override is not None:
+                puck_log_g0_np = np.asarray(puck_log_g0_override, dtype=np.float32).reshape(-1)
+                if puck_log_g0_np.shape != (b,) or not np.all(np.isfinite(puck_log_g0_np)):
+                    raise ValueError(f"puck_log_g0_override must be finite length {b}")
+                lo_g, hi_g = WORLD_MODEL_PUCK_LOG_G0_RANGE
+                puck_log_g0_np = np.clip(puck_log_g0_np, lo_g, hi_g).astype(np.float32)
+            else:
+                puck_log_g0_np = np.asarray(
+                    [estimate_episode_puck_log_conductance(c.episode)[0] for c in contexts],
+                    dtype=np.float32,
+                )
             puck_log_g0_t = torch.from_numpy(puck_log_g0_np).to(dev)
             base_g_t = torch.exp(puck_log_g0_t)
         else:
