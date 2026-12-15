@@ -616,7 +616,7 @@ class BlankMicronsAndWarmStartIntegrationTests(unittest.TestCase):
             "ports/grinder_catalog.py",
             "application/grinder_warm_start.py",
             "application/cpbo_runtime.py",
-            "optimizers/cpbo.py",
+            "optimizers/stackelberg_outer_optimizer.py",
         ):
             src = pkg / rel
             tree = ast.parse(src.read_text(encoding="utf-8"), filename=str(src))

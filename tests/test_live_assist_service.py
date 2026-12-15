@@ -243,11 +243,11 @@ def test_domain_stage_gating_adaptive_yield_hint_and_mode_derivation() -> None:
         style_prior=BrewStylePrior.soup(),
     ) == pytest.approx(54.0)
 
-    # Auto 2D/3D derivation.
+    # Outer-loop BO always stays 2D [grind, dose] (3D yield search removed).
     assert derive_cpbo_controller_mode(models_loaded=True, live_assist_enabled=True) == ControllerMode.NEUBAY_RL
-    assert derive_cpbo_controller_mode(models_loaded=True, live_assist_enabled=False) == ControllerMode.STATIC_PROFILE
-    assert derive_cpbo_controller_mode(models_loaded=False, live_assist_enabled=True) == ControllerMode.STATIC_PROFILE
-    assert derive_cpbo_controller_mode(models_loaded=False, live_assist_enabled=False) == ControllerMode.STATIC_PROFILE
+    assert derive_cpbo_controller_mode(models_loaded=True, live_assist_enabled=False) == ControllerMode.NEUBAY_RL
+    assert derive_cpbo_controller_mode(models_loaded=False, live_assist_enabled=True) == ControllerMode.NEUBAY_RL
+    assert derive_cpbo_controller_mode(models_loaded=False, live_assist_enabled=False) == ControllerMode.NEUBAY_RL
 
 
 def test_live_control_command_and_taste_comparison_validation() -> None:

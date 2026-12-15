@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import math
 import unittest
-
-import torch
 
 from espresso_rl.domain.cpbo import (
     ComparisonMode,
@@ -17,13 +14,19 @@ from espresso_rl.domain.cpbo import (
     RecipePoint,
     RecipeSpace,
     ShotRequest,
+    TrustRegionState,
 )
 from espresso_rl.domain.models import GrinderStepDirection
 from espresso_rl.domain.taste_goal import TasteGoal
-from espresso_rl.optimizers.cpbo_jnd import jnd_probabilities
 from espresso_rl.optimizers.cpbo_config import (
+    TrustRegionConfig,
     cpbo_config_from_dict,
     paper_fidelity_cpbo_config,
+)
+from espresso_rl.optimizers.cpbo_trust_region import (
+    resume_trust_region,
+    trust_region_bounds,
+    update_trust_region,
 )
 
 
@@ -225,50 +228,110 @@ class RecipeSpaceTests(unittest.TestCase):
         self.assertEqual(comparison.label, PreferenceLabel.TIE)
 
 
-class JNDLikelihoodTests(unittest.TestCase):
-    def test_probabilities_sum_to_one_and_stay_in_unit_interval(self) -> None:
-        difference = torch.linspace(-5.0, 5.0, 101, dtype=torch.float64)
-        probabilities = jnd_probabilities(difference, gamma=0.3, sigma_pref=0.2)
-        self.assertTrue(torch.all(probabilities >= 0.0))
-        self.assertTrue(torch.all(probabilities <= 1.0))
-        self.assertTrue(
-            torch.allclose(
-                probabilities.sum(-1),
-                torch.ones(101, dtype=torch.float64),
-                atol=1e-12,
+class TrustRegionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = TrustRegionConfig()
+        self.state = TrustRegionState(center=(0.5, 0.5, 0.5))
+
+    def test_success_and_failure_counters_reset_each_other(self) -> None:
+        success = update_trust_region(
+            self.state,
+            PreferenceLabel.NEW_BETTER,
+            candidate_center=(0.6, 0.5, 0.5),
+            config=self.config,
+        )
+        self.assertEqual(success.success_count, 1)
+        self.assertEqual(success.failure_count, 0)
+        loss = update_trust_region(
+            success,
+            PreferenceLabel.ANCHOR_BETTER,
+            candidate_center=(0.7, 0.5, 0.5),
+            config=self.config,
+        )
+        self.assertEqual(loss.success_count, 0)
+        self.assertEqual(loss.failure_count, 1)
+        tie = update_trust_region(
+            success,
+            PreferenceLabel.TIE,
+            candidate_center=(0.7, 0.5, 0.5),
+            config=self.config,
+        )
+        self.assertEqual(tie.center, success.center)
+        self.assertEqual(tie.failure_count, 1)
+
+    def test_expansion_and_contraction_thresholds(self) -> None:
+        state = self.state
+        for index in range(3):
+            state = update_trust_region(
+                state,
+                PreferenceLabel.NEW_BETTER,
+                candidate_center=(0.5 + index * 0.01, 0.5, 0.5),
+                config=self.config,
             )
+        self.assertEqual(state.length, 1.6)
+        for _ in range(2):
+            state = update_trust_region(
+                state,
+                PreferenceLabel.ANCHOR_BETTER,
+                candidate_center=(0.2, 0.2, 0.2),
+                config=self.config,
+            )
+        self.assertEqual(state.length, 0.8)
+
+    def test_bounds_are_lengthscale_shaped_and_feasible(self) -> None:
+        lower, upper = trust_region_bounds(
+            self.state,
+            (0.2, 1.0, 2.0),
+            self.config,
         )
+        self.assertTrue(all(0.0 <= value <= 1.0 for value in (*lower, *upper)))
+        self.assertTrue(all(low <= high for low, high in zip(lower, upper)))
+        self.assertNotAlmostEqual(upper[0] - lower[0], upper[2] - lower[2])
 
-    def test_swapping_new_and_anchor_swaps_preference_outcomes(self) -> None:
-        difference = torch.tensor([-1.3, -0.2, 0.0, 0.7], dtype=torch.float64)
-        forward = jnd_probabilities(difference, gamma=0.25, sigma_pref=0.3)
-        reversed_pair = jnd_probabilities(-difference, gamma=0.25, sigma_pref=0.3)
-        self.assertTrue(torch.allclose(forward[:, 0], reversed_pair[:, 2], atol=1e-12))
-        self.assertTrue(torch.allclose(forward[:, 2], reversed_pair[:, 0], atol=1e-12))
-        self.assertTrue(torch.allclose(forward[:, 1], reversed_pair[:, 1], atol=1e-12))
-
-    def test_tie_is_symmetric_and_gamma_zero_is_binary_probit(self) -> None:
-        difference = torch.tensor([-1.0, -0.3, 0.0, 0.3, 1.0], dtype=torch.float64)
-        with_tie = jnd_probabilities(difference, gamma=0.4, sigma_pref=0.2)
-        self.assertTrue(torch.allclose(with_tie[:, 1], torch.flip(with_tie[:, 1], (0,)), atol=1e-12))
-        binary = jnd_probabilities(difference, gamma=0.0, sigma_pref=0.2)
-        expected_new = torch.special.ndtr(difference / (math.sqrt(2.0) * 0.2))
-        self.assertTrue(
-            torch.allclose(binary[:, 1], torch.zeros(5, dtype=torch.float64), atol=1e-15)
+    def test_minimum_contraction_converges_without_full_domain_restart(self) -> None:
+        tiny = TrustRegionState(
+            center=(0.4, 0.5, 0.6),
+            length=self.config.minimum_length * 1.1,
+            failure_count=1,
         )
-        self.assertTrue(torch.allclose(binary[:, 0], expected_new, atol=1e-12))
-        self.assertTrue(torch.allclose(binary[:, 2], 1.0 - expected_new, atol=1e-12))
+        converged = update_trust_region(
+            tiny,
+            PreferenceLabel.TIE,
+            candidate_center=(0.9, 0.9, 0.9),
+            config=self.config,
+        )
+        self.assertTrue(converged.locally_converged)
+        self.assertFalse(converged.restart_pending)
+        self.assertEqual(converged.center, tiny.center)
+        self.assertEqual(converged.length, self.config.minimum_length)
+        self.assertEqual(converged.transitions[-1].action.value, "converged")
+        with self.assertRaisesRegex(ValueError, "must be resumed"):
+            update_trust_region(
+                converged,
+                PreferenceLabel.ANCHOR_BETTER,
+                candidate_center=(0.9, 0.9, 0.9),
+                config=self.config,
+            )
 
-    def test_positive_difference_increases_new_better_probability(self) -> None:
-        difference = torch.tensor([-1.0, 0.0, 1.0], dtype=torch.float64)
-        probabilities = jnd_probabilities(difference, gamma=0.2, sigma_pref=0.2)
-        self.assertTrue(torch.all(torch.diff(probabilities[:, 0]) > 0))
-
-    def test_increasing_gamma_increases_tie_probability_near_zero(self) -> None:
-        difference = torch.tensor([0.0], dtype=torch.float64)
-        low = jnd_probabilities(difference, gamma=0.1, sigma_pref=0.2)
-        high = jnd_probabilities(difference, gamma=0.5, sigma_pref=0.2)
-        self.assertGreater(float(high[0, 1]), float(low[0, 1]))
+    def test_resume_restores_initial_radius_around_incumbent(self) -> None:
+        converged = TrustRegionState(
+            center=(0.4, 0.5, 0.6),
+            length=self.config.minimum_length,
+            locally_converged=True,
+        )
+        resumed = resume_trust_region(
+            converged,
+            center=(0.3, 0.4, 0.5),
+            config=self.config,
+            after_comparison_id="comparison_7",
+            incumbent_shot_id="shot_3",
+            created_at=123,
+        )
+        self.assertFalse(resumed.locally_converged)
+        self.assertEqual(resumed.length, self.config.initial_length)
+        self.assertEqual(resumed.center, (0.3, 0.4, 0.5))
+        self.assertEqual(resumed.transitions[-1].action.value, "resumed")
+        self.assertEqual(resumed.transitions[-1].after_comparison_id, "comparison_7")
 
 
 def recipe_space(direction: GrinderStepDirection) -> RecipeSpace:

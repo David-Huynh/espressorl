@@ -26,6 +26,7 @@ from espresso_rl.domain.events import (
     PreferenceFeedbackEvent,
 )
 from espresso_rl.domain.models import Recipe, Recommendation, RecommendationMode, ShotRecord, ShotType
+from espresso_rl.domain.puck_hydraulics_kalman import compute_darcy_forchheimer_log_g0
 from espresso_rl.ports.repositories import ShotRepository
 
 
@@ -731,7 +732,7 @@ def _shot_started_at(shot: ShotRecord) -> int:
 
 
 def _shot_metadata(shot: ShotRecord) -> dict[str, object]:
-    return {
+    meta: dict[str, object] = {
         "canonical_shot_id": shot.shot_id,
         "beverage_out_g": shot.beverage_out_g,
         "shot_time_s": shot.shot_time_s,
@@ -743,6 +744,18 @@ def _shot_metadata(shot: ShotRecord) -> dict[str, object]:
         "predicted_final_beverage_out_g": shot.predicted_final_beverage_out_g,
         "predictive_stop_applied": shot.predictive_stop_applied,
     }
+    seq = shot.fixed_cadence_sequence
+    if seq is not None:
+        obs_lg, ok = compute_darcy_forchheimer_log_g0(
+            pressure_bar=seq.pressure_bar,
+            beverage_flow_g_s=seq.beverage_flow_g_s,
+            weight_g=seq.weight_g,
+            pump_flow_ml_s=seq.pump_flow_ml_s,
+            valve_open=seq.valve_open,
+        )
+        if ok:
+            meta["observed_log_g0"] = float(obs_lg)
+    return meta
 
 
 def _same_machine_id(left: str, right: str) -> bool:

@@ -15,11 +15,14 @@ from pathlib import Path
 
 from espresso_rl.domain.esp32_binary_codec import (
     A3_BIN_MAGIC,
+    FV_BIN_MAGIC,
     H3_BIN_MAGIC,
     decode_actor_bin,
+    decode_follower_value_bin,
     decode_h3_bin,
     decode_sequence_reward_bin,
 )
+from espresso_rl.domain.stackelberg_follower_value import FollowerValueSurfaceArtifact
 from espresso_rl.domain.neubay_policy import (
     HISTORY_ENCODER_H3_V2,
     HISTORY_ENCODER_SEQUENCE_A3,
@@ -39,6 +42,7 @@ logger = logging.getLogger(__name__)
 _BUNDLED_MODELS_DIR = Path(__file__).resolve().parent.parent / "models" / "rl"
 BUNDLED_ACTOR_PATH = _BUNDLED_MODELS_DIR / "actor.bin"
 BUNDLED_H3_PATH = _BUNDLED_MODELS_DIR / "h3.bin"
+BUNDLED_FV_PATH = _BUNDLED_MODELS_DIR / "fv.bin"
 MAX_MODEL_FILE_BYTES = 16 * 1024 * 1024  # 16 MiB defensive cap for JSON/bin files
 
 
@@ -51,6 +55,9 @@ class LoadedNeubayModels:
     actor_source: str
     h3_source: str
     seq_encoder: SequencePreferenceRewardArtifact | None = None
+    follower_value: FollowerValueSurfaceArtifact | None = None
+    fv_bytes: int = 0
+    fv_source: str = ""
 
     @property
     def encoder_emb_dim(self) -> int:
@@ -189,19 +196,58 @@ def _try_load_verified_pair(
     )
 
 
+def _load_follower_value_file(path: Path) -> tuple[FollowerValueSurfaceArtifact, int]:
+    raw = path.read_bytes()
+    if len(raw) == 0 or len(raw) > MAX_MODEL_FILE_BYTES:
+        raise ValueError(f"follower value file size out of bounds: {len(raw)} bytes")
+    if path.suffix.lower() == ".json":
+        return FollowerValueSurfaceArtifact.from_dict(json.loads(raw.decode("utf-8"))), len(raw)
+    if len(raw) < 4:
+        raise ValueError("follower value binary too short for magic header")
+    (magic,) = struct.unpack_from("<I", raw, 0)
+    if magic != FV_BIN_MAGIC:
+        raise ValueError(f"unsupported follower value binary magic: 0x{magic:08x}")
+    return decode_follower_value_bin(raw), len(raw)
+
+
+def load_verified_follower_value(
+    *,
+    fv_override_path: Path | str | None = None,
+    bundled_fv_path: Path = BUNDLED_FV_PATH,
+) -> tuple[FollowerValueSurfaceArtifact | None, int, str]:
+    """Load and verify optional `FVS1` / JSON Follower Value Surface `V^{pi*}` with zero-trust fallback."""
+    candidates: list[tuple[str, Path]] = []
+    if fv_override_path is not None and str(fv_override_path).strip():
+        candidates.append(("override", Path(fv_override_path)))
+    candidates.append(("bundled", bundled_fv_path))
+    for label, path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            art, n_bytes = _load_follower_value_file(path)
+            source = f"{label}:{path.name}"
+            logger.info("Loaded verified Stackelberg follower value surface: %s (%.1f KB)", source, n_bytes / 1024.0)
+            return art, n_bytes, source
+        except Exception as exc:
+            logger.warning("Rejected %s follower value artifact %s: %s", label, path, exc)
+    return None, 0, ""
+
+
 def load_verified_neubay_models(
     *,
     actor_override_path: Path | str | None = None,
     h3_override_path: Path | str | None = None,
+    fv_override_path: Path | str | None = None,
     bundled_actor_path: Path = BUNDLED_ACTOR_PATH,
     bundled_h3_path: Path = BUNDLED_H3_PATH,
+    bundled_fv_path: Path = BUNDLED_FV_PATH,
 ) -> LoadedNeubayModels | None:
-    """Load and verify a compatible `(NeubayActorArtifact, A3E1 | H3R1)` pair atomically.
+    """Load and verify a compatible `(NeubayActorArtifact, A3E1 | H3R1)` pair + optional `FVS1` atomically.
 
     If explicit override paths are provided and form a valid matching pair (with each other
     or with the remaining bundled slot), that pair is returned; otherwise falls back
     atomically to `(bundled_actor_path, bundled_h3_path)`. Returns `None` if neither pair
-    passes zero-trust verification so the runtime cleanly falls back to static-profile BO.
+    passes zero-trust verification so the runtime cleanly falls back to 2D Stackelberg BO.
     """
     has_actor_ov = actor_override_path is not None and bool(str(actor_override_path).strip())
     has_h3_ov = h3_override_path is not None and bool(str(h3_override_path).strip())
@@ -218,6 +264,11 @@ def load_verified_neubay_models(
         )
     candidate_pairs.append(("bundled", bundled_actor_path, "bundled", bundled_h3_path))
 
+    fv_art, fv_bytes, fv_source = load_verified_follower_value(
+        fv_override_path=fv_override_path,
+        bundled_fv_path=bundled_fv_path,
+    )
+
     for a_lbl, a_path, e_lbl, e_path in candidate_pairs:
         loaded = _try_load_verified_pair(
             actor_label=a_lbl,
@@ -226,7 +277,18 @@ def load_verified_neubay_models(
             encoder_path=e_path,
         )
         if loaded is not None:
-            return loaded
+            return LoadedNeubayModels(
+                actor=loaded.actor,
+                h3=loaded.h3,
+                seq_encoder=loaded.seq_encoder,
+                actor_bytes=loaded.actor_bytes,
+                h3_bytes=loaded.h3_bytes,
+                actor_source=loaded.actor_source,
+                h3_source=loaded.h3_source,
+                follower_value=fv_art,
+                fv_bytes=fv_bytes,
+                fv_source=fv_source,
+            )
 
-    logger.warning("Live Assist models unavailable; static-profile BO fallback active")
+    logger.warning("Live Assist models unavailable; 2D Stackelberg BO fallback active")
     return None

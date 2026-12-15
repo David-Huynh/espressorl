@@ -8,9 +8,31 @@ from pathlib import Path
 
 import numpy as np
 
-from espresso_rl.domain.cpbo import PreferenceLabel
+from espresso_rl.domain.cpbo import (
+    ComparisonMode,
+    ControllerMode,
+    OptimizationRun,
+    OptimizationRunContext,
+    OptimizerState,
+    PhysicalShotStatus,
+    PreferenceComparison,
+    PreferenceLabel,
+    PreferenceShot,
+    RecipeParameter,
+    RecipePoint,
+    RecipeSpace,
+    TrustRegionState,
+)
+from espresso_rl.domain.ed25519 import public_key_from_seed
+from espresso_rl.domain.esp32_binary_codec import (
+    build_esp32_stackelberg_outer_golden_fixture,
+    decode_follower_value_bin,
+    encode_follower_value_bin,
+)
 from espresso_rl.domain.models import GrinderStepDirection
 from espresso_rl.domain.neubay_policy import BrewStylePrior
+from espresso_rl.optimizers.cpbo_config import CPBOConfig
+from espresso_rl.optimizers.stackelberg_outer_optimizer import StackelbergPriorMeanOptimizer
 from espresso_rl.domain.puck_hydraulics_kalman import (
     GrinderHydraulicsPrior,
     HydraulicsObservation,
@@ -239,12 +261,101 @@ class StackelbergOuterLoopTests(unittest.TestCase):
         for c_metrics in summary["overall"].values():
             self.assertEqual(c_metrics["safety_violations"], 0.0)
 
+    def test_fvs1_binary_codec_ed25519_tamper_and_production_2d_optimizer(self) -> None:
+        fv = _make_synthetic_follower_value()
+        seed = bytes(range(32))
+        pub = public_key_from_seed(seed)
+        raw = encode_follower_value_bin(fv, signing_seed=seed)
+        decoded = decode_follower_value_bin(raw, public_key=pub, require_signature=True)
+        p1 = fv.predict(log_g0=-0.35, dose_g=18.5, style_prior=BrewStylePrior.classic_9bar())
+        p2 = decoded.predict(log_g0=-0.35, dose_g=18.5, style_prior=BrewStylePrior.classic_9bar())
+        self.assertAlmostEqual(p1.expected_reward, p2.expected_reward, places=6)
+        self.assertAlmostEqual(p1.timeout_prob, p2.timeout_prob, places=6)
+
+        # Single-bit tamper rejection + unsigned rejection when signature required.
+        bad = bytearray(raw)
+        bad[len(bad) // 2] ^= 0x01
+        with self.assertRaises(ValueError):
+            decode_follower_value_bin(bytes(bad), public_key=pub, require_signature=True)
+        unsigned = encode_follower_value_bin(fv)
+        with self.assertRaises(ValueError):
+            decode_follower_value_bin(unsigned, public_key=pub, require_signature=True)
+
+        # Golden fixture builds cleanly and matches deterministic structure.
+        fixture = build_esp32_stackelberg_outer_golden_fixture(fv)
+        self.assertEqual(fixture["format"], "esp32_stackelberg_outer_golden_v1")
+        self.assertEqual(len(fixture["scenarios"]), 2)
+
+        # Production `StackelbergPriorMeanOptimizer` strictly locks 2D yield & works with and without fv!
+        cfg = CPBOConfig()
+        space = RecipeSpace(
+            grind=RecipeParameter("grind_size", -10.0, 10.0, 0.5, "steps"),
+            dose=RecipeParameter("dose_g", 16.0, 20.0, 0.1, "g"),
+            target_output=RecipeParameter("target_output_g", 20.0, 80.0, 1.0, "g"),
+            grinder_step_direction=GrinderStepDirection.HIGHER_IS_FINER,
+        )
+        run = OptimizationRun(
+            run_id="run_prod_2d",
+            context=OptimizationRunContext(
+                install_id="inst",
+                machine_id="mach",
+                bean_context_id="bean",
+                grinder_context_id="grinder",
+                profile_id="soup",
+                controller_mode=ControllerMode.STATIC_PROFILE,  # even legacy enum stays strictly 2D!
+                style_prior=BrewStylePrior.soup(),
+            ),
+            comparison_mode=ComparisonMode.BEST_INCUMBENT,
+            recipe_space=space,
+            created_at=1_700_000_000,
+            configuration_version=cfg.effective_configuration_version,
+        )
+        r0 = RecipePoint.create(run.run_id, space, 0.0, 18.0, 54.0, created_at=1_700_000_000)
+        s0 = PreferenceShot(
+            shot_id="s0",
+            recipe_id=r0.recipe_id,
+            optimization_run_id=run.run_id,
+            sequence_number=1,
+            started_at=1_700_000_000,
+            completed_at=1_700_000_030,
+            status=PhysicalShotStatus.VALID,
+            telemetry_available=True,
+            metadata={"observed_log_g0": -0.35},
+        )
+        st = OptimizerState(
+            optimization_run_id=run.run_id,
+            previous_valid_shot_id="s0",
+            incumbent_shot_id="s0",
+            iteration=1,
+            trust_region_state=TrustRegionState(center=r0.normalized_x, length=0.6),
+            model_checkpoint=None,
+            trace_model_checkpoint=None,
+            random_seed=17,
+            configuration_version=cfg.effective_configuration_version,
+            updated_at=1_700_000_030,
+        )
+        for fv_opt in (fv, None):
+            engine = StackelbergPriorMeanOptimizer(cfg, follower_value=fv_opt)
+            comp = engine.suggest(
+                run=run,
+                recipes=[r0],
+                shots=[s0],
+                comparisons=[],
+                state=st,
+                now=1_700_000_060,
+            )
+            self.assertAlmostEqual(comp.suggestion.recipe.target_output_g, 54.0, places=6)
+            self.assertTrue(16.0 <= comp.suggestion.recipe.dose_g <= 20.0)
+            self.assertTrue(-10.0 <= comp.suggestion.recipe.grind_size <= 10.0)
+
     def test_hexagonal_boundary_new_stackelberg_modules_import_zero_adapters(self) -> None:
         root = Path(__file__).resolve().parents[1] / "src" / "espresso_rl"
         forbidden = ("espresso_rl.adapters", "espresso_rl.application", "paho", "sqlite3", "psycopg")
         for rel in (
             Path("domain/puck_hydraulics_kalman.py"),
             Path("domain/stackelberg_follower_value.py"),
+            Path("domain/stackelberg_outer_core.py"),
+            Path("optimizers/stackelberg_outer_optimizer.py"),
             Path("optimizers/stackelberg_outer_benchmark.py"),
         ):
             tree = ast.parse((root / rel).read_text(encoding="utf-8"))

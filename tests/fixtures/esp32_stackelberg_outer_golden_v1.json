@@ -1,0 +1,235 @@
+{
+  "format": "esp32_stackelberg_outer_golden_v1",
+  "fv_bin_bytes": 21040,
+  "fv_meta": {
+    "input_dim": 8,
+    "hidden_dim": 64,
+    "history_dim": 0
+  },
+  "fv_cases": [
+    {
+      "name": "classic_nominal",
+      "style_prior": {
+        "style_id": "classic_9bar",
+        "min_pressure_bar": 1.5,
+        "max_pressure_bar": 10.0,
+        "min_flow_ml_s": 0.5,
+        "max_flow_ml_s": 5.5,
+        "default_brew_ratio": 2.0,
+        "primary_pump_mode": 1,
+        "default_temperature_c": 93.0
+      },
+      "log_g0": -0.4,
+      "std_log_g0": 0.22,
+      "dose_g": 18.0,
+      "point": {
+        "expected_reward": 0.39092719554901123,
+        "reward_std": 0.129983589053154,
+        "timeout_prob": 0.0038632971700280905,
+        "expected_duration_s": 33.05214309692383
+      },
+      "gauss_hermite": {
+        "expected_reward": 0.3046310481206539,
+        "reward_std": 0.1698326210424156,
+        "timeout_prob": 0.023049877440784385,
+        "expected_duration_s": 34.51226803357175
+      }
+    },
+    {
+      "name": "soup_coarse",
+      "style_prior": {
+        "style_id": "soup_low_pressure",
+        "min_pressure_bar": 0.5,
+        "max_pressure_bar": 3.5,
+        "min_flow_ml_s": 1.5,
+        "max_flow_ml_s": 8.0,
+        "default_brew_ratio": 3.2,
+        "primary_pump_mode": 2,
+        "default_temperature_c": 88.0
+      },
+      "log_g0": 1.15,
+      "std_log_g0": 0.3,
+      "dose_g": 17.5,
+      "point": {
+        "expected_reward": -1.0958963632583618,
+        "reward_std": 0.12439864873886108,
+        "timeout_prob": 0.0070281485095620155,
+        "expected_duration_s": 23.533794403076172
+      },
+      "gauss_hermite": {
+        "expected_reward": -1.0947805290981103,
+        "reward_std": 0.1252947456797775,
+        "timeout_prob": 0.007253520762293329,
+        "expected_duration_s": 23.71391239879347
+      }
+    },
+    {
+      "name": "open_adaptive_choked",
+      "style_prior": {
+        "style_id": "open_adaptive",
+        "min_pressure_bar": 0.5,
+        "max_pressure_bar": 10.5,
+        "min_flow_ml_s": 0.4,
+        "max_flow_ml_s": 8.0,
+        "default_brew_ratio": 2.0,
+        "primary_pump_mode": 0,
+        "default_temperature_c": 93.0
+      },
+      "log_g0": -1.1,
+      "std_log_g0": 0.18,
+      "dose_g": 19.0,
+      "point": {
+        "expected_reward": -0.5659420490264893,
+        "reward_std": 0.22731059789657593,
+        "timeout_prob": 0.9388136863708496,
+        "expected_duration_s": 60.825103759765625
+      },
+      "gauss_hermite": {
+        "expected_reward": -0.559134876362345,
+        "reward_std": 0.30189104008958473,
+        "timeout_prob": 0.9042782116141672,
+        "expected_duration_s": 60.24092079164128
+      }
+    }
+  ],
+  "scenarios": [
+    {
+      "name": "soup_shot1_choked_probe",
+      "style_prior": {
+        "style_id": "soup_low_pressure",
+        "min_pressure_bar": 0.5,
+        "max_pressure_bar": 3.5,
+        "min_flow_ml_s": 1.5,
+        "max_flow_ml_s": 8.0,
+        "default_brew_ratio": 3.2,
+        "primary_pump_mode": 2,
+        "default_temperature_c": 88.0
+      },
+      "higher_is_coarser": true,
+      "anchor_index": 0,
+      "query_timestamp_s": 1700000060.0,
+      "config": {
+        "grind_min": -12.0,
+        "grind_max": 12.0,
+        "grind_resolution": 0.5,
+        "dose_min_g": 16.0,
+        "dose_max_g": 20.0,
+        "dose_resolution_g": 0.1,
+        "max_grind_step_uncalibrated": 4.0,
+        "max_grind_step_calibrated": 8.0
+      },
+      "points": [
+        {
+          "grind_step": 0.0,
+          "dose_g": 18.0,
+          "target_yield_g": 54.0,
+          "timestamp_s": 1700000000.0,
+          "has_observed_log_g0": true,
+          "observed_log_g0": -0.3
+        }
+      ],
+      "comparisons": [],
+      "expected": {
+        "next_grind_step": 2.5,
+        "next_dose_g": 17.0,
+        "next_target_yield_g": 54.0,
+        "kalman_theta0": -0.29881870781099323,
+        "kalman_beta_g": 0.08,
+        "kalman_beta_d": 0.075,
+        "predicted_log_g0": -0.023818707810993225,
+        "prior_mean": -1.0967118514132053,
+        "residual_mean": 0.0,
+        "prep_outlier_count": 0
+      }
+    },
+    {
+      "name": "classic_multishot_outlier_aging_override",
+      "style_prior": {
+        "style_id": "classic_9bar",
+        "min_pressure_bar": 1.5,
+        "max_pressure_bar": 10.0,
+        "min_flow_ml_s": 0.5,
+        "max_flow_ml_s": 5.5,
+        "default_brew_ratio": 2.0,
+        "primary_pump_mode": 1,
+        "default_temperature_c": 93.0
+      },
+      "higher_is_coarser": false,
+      "anchor_index": 3,
+      "query_timestamp_s": 1700259500.0,
+      "config": {
+        "grind_min": -12.0,
+        "grind_max": 12.0,
+        "grind_resolution": 0.25,
+        "dose_min_g": 16.5,
+        "dose_max_g": 19.5,
+        "dose_resolution_g": 0.1,
+        "max_grind_step_uncalibrated": 4.0,
+        "max_grind_step_calibrated": 8.0
+      },
+      "points": [
+        {
+          "grind_step": 0.0,
+          "dose_g": 18.0,
+          "target_yield_g": 36.0,
+          "timestamp_s": 1700000000.0,
+          "has_observed_log_g0": true,
+          "observed_log_g0": -0.55
+        },
+        {
+          "grind_step": -3.0,
+          "dose_g": 18.0,
+          "target_yield_g": 36.0,
+          "timestamp_s": 1700000600.0,
+          "has_observed_log_g0": true,
+          "observed_log_g0": -0.15
+        },
+        {
+          "grind_step": -3.0,
+          "dose_g": 18.0,
+          "target_yield_g": 36.0,
+          "timestamp_s": 1700001200.0,
+          "has_observed_log_g0": true,
+          "observed_log_g0": 0.72
+        },
+        {
+          "grind_step": -4.5,
+          "dose_g": 18.5,
+          "target_yield_g": 36.0,
+          "timestamp_s": 1700259200.0,
+          "has_observed_log_g0": true,
+          "observed_log_g0": 0.15
+        }
+      ],
+      "comparisons": [
+        {
+          "new_idx": 1,
+          "anchor_idx": 0,
+          "label": "new_better"
+        },
+        {
+          "new_idx": 2,
+          "anchor_idx": 1,
+          "label": "anchor_better"
+        },
+        {
+          "new_idx": 3,
+          "anchor_idx": 1,
+          "label": "new_better"
+        }
+      ],
+      "expected": {
+        "next_grind_step": -4.75,
+        "next_dose_g": 19.3,
+        "next_target_yield_g": 36.0,
+        "kalman_theta0": -0.4741925148252132,
+        "kalman_beta_g": 0.1458716042955109,
+        "kalman_beta_d": 0.07483783706167957,
+        "predicted_log_g0": 0.12287106543424686,
+        "prior_mean": -0.195993146043153,
+        "residual_mean": 0.48394294027525303,
+        "prep_outlier_count": 1
+      }
+    }
+  ]
+}

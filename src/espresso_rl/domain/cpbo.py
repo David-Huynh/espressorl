@@ -80,10 +80,9 @@ class ControllerMode(str, Enum):
 
 
 def derive_cpbo_controller_mode(*, models_loaded: bool, live_assist_enabled: bool) -> ControllerMode:
-    """Automatically derive 2D [grind, dose] vs 3D [grind, dose, yield] BO fallback."""
-    if models_loaded and live_assist_enabled:
-        return ControllerMode.NEUBAY_RL
-    return ControllerMode.STATIC_PROFILE
+    """Always use 2D [grind, dose] Stackelberg outer-loop BO (3D yield search removed)."""
+    _ = (models_loaded, live_assist_enabled)
+    return ControllerMode.NEUBAY_RL
 
 
 @dataclass(frozen=True)

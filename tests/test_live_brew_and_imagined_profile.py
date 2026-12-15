@@ -41,8 +41,8 @@ from espresso_rl.domain.neubay_policy import (
 )
 from espresso_rl.domain.preference_reward import BeanPreferenceHistory
 from espresso_rl.domain.profile import PUMP_TARGET_MODE_FLOW, PUMP_TARGET_MODE_PRESSURE
-from espresso_rl.optimizers.cpbo import ConsecutivePreferentialBayesianOptimizer
-from espresso_rl.optimizers.cpbo_config import CPBOConfig, MESConfig
+from espresso_rl.optimizers.cpbo_config import CPBOConfig
+from espresso_rl.optimizers.stackelberg_outer_optimizer import StackelbergPriorMeanOptimizer
 from espresso_rl.optimizers.hydraulic_world_model_trainer import VectorizedHydraulicGRUEnsemble
 from test_esp32_binary_and_gaggimate_profile import _make_artifacts
 
@@ -247,25 +247,14 @@ class LiveBrewAndImaginedProfileTests(unittest.TestCase):
         rendered = render_gaggimate_adaptive_profile(prev)
         self.assertEqual(rendered["id"], ADAPTIVE_SYSTEM_PROFILE_ID)
 
-    def test_cpbo_optimizer_locks_target_output_to_2d_in_neubay_rl_mode_and_keeps_3d_static_fallback(self) -> None:
+    def test_stackelberg_optimizer_always_locks_target_output_to_2d_grind_dose(self) -> None:
         space = RecipeSpace(
             grind=RecipeParameter("grind_size", -5.0, 5.0, 0.5, "steps"),
             dose=RecipeParameter("dose_g", 16.0, 20.0, 0.5, "g"),
             target_output=RecipeParameter("target_output_g", 24.0, 60.0, 1.0, "g"),
             grinder_step_direction=GrinderStepDirection.HIGHER_IS_COARSER,
         )
-        opt = ConsecutivePreferentialBayesianOptimizer(
-            CPBOConfig(
-                acquisition=MESConfig(
-                    sobol_candidate_count=64,
-                    local_candidate_count=16,
-                    posterior_max_function_samples=128,
-                    gumbel_maximum_samples=256,
-                    maximum_value_bins=4,
-                    truncated_samples_per_bin=64,
-                )
-            )
-        )
+        opt = StackelbergPriorMeanOptimizer(CPBOConfig())
 
         def _run_one_suggestion(mode: ControllerMode) -> tuple[RecipePoint, tuple[float, float, float], tuple[float, float, float]]:
             ctx = OptimizationRunContext(
@@ -325,8 +314,10 @@ class LiveBrewAndImaginedProfileTests(unittest.TestCase):
         self.assertAlmostEqual(rec_rl.target_output_g, 36.0, places=6)
         self.assertAlmostEqual(lo_rl[2], hi_rl[2], places=9)
 
-        _rec_st, lo_st, hi_st = _run_one_suggestion(ControllerMode.STATIC_PROFILE)
-        self.assertLess(lo_st[2], hi_st[2])
+        # Even when legacy STATIC_PROFILE enum is passed, 3D CPBO is removed -> yield stays locked!
+        rec_st, lo_st, hi_st = _run_one_suggestion(ControllerMode.STATIC_PROFILE)
+        self.assertAlmostEqual(rec_st.target_output_g, 36.0, places=6)
+        self.assertAlmostEqual(lo_st[2], hi_st[2], places=9)
 
 
 if __name__ == "__main__":

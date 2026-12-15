@@ -40,7 +40,6 @@ from espresso_rl.domain.models import (
     ShotType,
 )
 from espresso_rl.domain.neubay_policy import STYLE_MODE_FLOW, BrewStylePrior
-from espresso_rl.optimizers.cpbo import ConsecutivePreferentialBayesianOptimizer
 from espresso_rl.optimizers.cpbo_config import (
     CPBOConfig,
     HydraulicPriorConfig,
@@ -48,9 +47,10 @@ from espresso_rl.optimizers.cpbo_config import (
     PreferenceGPConfig,
     TrustRegionConfig,
 )
-from espresso_rl.optimizers.cpbo_embedded_ref import suggest_embedded_cpbo
-from espresso_rl.optimizers.cpbo_trace import TRACE_FEATURE_NAMES
 from espresso_rl.optimizers.cpbo_trust_region import apply_per_shot_step_cap
+from espresso_rl.optimizers.stackelberg_outer_optimizer import StackelbergPriorMeanOptimizer
+
+TRACE_FEATURE_NAMES = ("mean_pressure_bar", "mean_beverage_flow_g_s")
 
 
 class _InMemoryShotRepo:
@@ -354,7 +354,7 @@ class TestCPBOHydraulicPriorAndWarmStart(unittest.TestCase):
             hydraulic_prior=HydraulicPriorConfig(enabled=True, prior_weight=1.0),
             recipe_domain=RecipeDomain.for_basket(18.0),
         )
-        opt = ConsecutivePreferentialBayesianOptimizer(cfg)
+        opt = StackelbergPriorMeanOptimizer(cfg)
 
         # A. SOUP profile starting way too fine (G_1 = 0.43 at dial 25.0):
         #    Both GPyTorch CPBO and Pure-NumPy Embedded CPBO MUST step COARSER (> 25.0) AND within <= +4.0 steps!
@@ -409,29 +409,7 @@ class TestCPBOHydraulicPriorAndWarmStart(unittest.TestCase):
         sug_grind_soup = out_soup.suggestion.recipe.grind_size
         self.assertGreater(sug_grind_soup, 25.0)                     # Strictly coarser!
         self.assertLessEqual(abs(sug_grind_soup - 25.0), 4.0 + 1e-6) # Strictly obeys safe +/- 4 step cap!
-        self.assertAlmostEqual(out_soup.suggestion.recipe.target_output_g, 36.0, places=5)  # 2D locked in NEUBAY_RL!
-
-        # Same exact check on pure-NumPy embedded CPBO!
-        emb_soup = suggest_embedded_cpbo(
-            run_id="run_soup",
-            recipe_space=space,
-            evaluated_recipes=[r1],
-            comparison_pairs=[],
-            comparison_labels=[],
-            anchor_index=0,
-            trust_region_state=st1.trust_region_state,
-            comparison_mode=ComparisonMode.BEST_INCUMBENT,
-            controller_mode=ControllerMode.NEUBAY_RL,
-            style_prior=BrewStylePrior.soup(),
-            observed_conductances=[compute_shot_conductance(1.30, 9.0)],
-            model_config=cfg.model,
-            mes_config=cfg.acquisition,
-            trust_config=cfg.trust_region,
-            hydraulic_prior_config=cfg.hydraulic_prior,
-            seed=17,
-        )
-        self.assertGreater(emb_soup.selected_recipe.grind_size, 25.0)
-        self.assertLessEqual(abs(emb_soup.selected_recipe.grind_size - 25.0), 4.0 + 1e-6)
+        self.assertAlmostEqual(out_soup.suggestion.recipe.target_output_g, 36.0, places=5)  # 2D locked!
 
         # B. Classic 9-Bar profile starting way too coarse (G_1 = 2.1 at dial 25.0) -> MUST step FINER (< 25.0)!
         ctx_c9 = OptimizationRunContext(
@@ -539,7 +517,7 @@ class TestCPBOHydraulicPriorAndWarmStart(unittest.TestCase):
             hydraulic_prior=HydraulicPriorConfig(enabled=True, prior_weight=1.0),
             recipe_domain=RecipeDomain.for_basket(18.0),
         )
-        opt = ConsecutivePreferentialBayesianOptimizer(cfg)
+        opt = StackelbergPriorMeanOptimizer(cfg)
         ctx = OptimizationRunContext(
             install_id="inst1",
             machine_id="gm1",

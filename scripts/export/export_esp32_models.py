@@ -21,13 +21,17 @@ from espresso_rl.domain.esp32_binary_codec import (
     ACTOR_QUANT_MODES,
     build_esp32_golden_parity_fixture,
     build_esp32_sequence_golden_parity_fixture,
+    build_esp32_stackelberg_outer_golden_fixture,
     decode_actor_bin,
+    decode_follower_value_bin,
     decode_h3_bin,
     decode_sequence_reward_bin,
     encode_actor_bin,
+    encode_follower_value_bin,
     encode_h3_bin,
     encode_sequence_reward_bin,
 )
+from espresso_rl.domain.stackelberg_follower_value import FollowerValueSurfaceArtifact
 from espresso_rl.domain.neubay_policy import HISTORY_ENCODER_H3_V2, HISTORY_ENCODER_SEQUENCE_A3
 from espresso_rl.domain.sequence_preference_reward import (
     SEQ_REWARD_ENSEMBLE_FORMAT,
@@ -80,6 +84,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         type=Path,
         default=Path("tests/fixtures/esp32_neubay_a3_golden_v1.json"),
         help="Output path for deterministic C++ parity fixture JSON.",
+    )
+    parser.add_argument(
+        "--follower-value-json",
+        type=Path,
+        default=None,
+        help="Optional distilled Stackelberg Follower Value Surface JSON (exports fv.bin FVS1 + outer golden fixture).",
+    )
+    parser.add_argument(
+        "--stackelberg-golden-out",
+        type=Path,
+        default=Path("tests/fixtures/esp32_stackelberg_outer_golden_v1.json"),
+        help="Output path for deterministic C++ Stackelberg outer-loop parity fixture JSON.",
     )
     parser.add_argument(
         "--signing-seed-hex",
@@ -157,6 +173,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     h3_out = args.out_dir / "h3.bin"
     actor_out.write_bytes(actor_bin)
     h3_out.write_bytes(encoder_bin)
+
+    fv_bytes_len = 0
+    if args.follower_value_json is not None:
+        if not args.follower_value_json.is_file():
+            raise FileNotFoundError(f"Follower value artifact not found: {args.follower_value_json}")
+        fv_art = FollowerValueSurfaceArtifact.from_dict(
+            json.loads(args.follower_value_json.read_text(encoding="utf-8"))
+        )
+        fv_bin = encode_follower_value_bin(fv_art, signing_seed=signing_seed)
+        decode_follower_value_bin(fv_bin, public_key=pub_key, require_signature=(signing_seed is not None))
+        fv_out = args.out_dir / "fv.bin"
+        fv_out.write_bytes(fv_bin)
+        fv_bytes_len = len(fv_bin)
+        stack_fixture = build_esp32_stackelberg_outer_golden_fixture(fv_art, signing_seed=signing_seed)
+        args.stackelberg_golden_out.parent.mkdir(parents=True, exist_ok=True)
+        args.stackelberg_golden_out.write_text(json.dumps(stack_fixture, indent=2), encoding="utf-8")
+        print(f"  fv.bin (FVS1): {fv_bytes_len:,} bytes ({fv_bytes_len / 1024.0:.1f} KB) -> {fv_out}")
+        print(f"  outer golden:  {args.stackelberg_golden_out}")
 
     args.golden_out.parent.mkdir(parents=True, exist_ok=True)
     args.golden_out.write_text(json.dumps(fixture, indent=2) + "\n", encoding="utf-8")

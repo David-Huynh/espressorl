@@ -19,9 +19,10 @@ from espresso_rl.domain.cpbo import (
     RecipeSpace,
 )
 from espresso_rl.domain.models import GrinderStepDirection, Recipe
-from espresso_rl.optimizers.cpbo import ConsecutivePreferentialBayesianOptimizer
 from espresso_rl.optimizers.cpbo_config import application_cpbo_config
-from espresso_rl.optimizers.cpbo_trace import TRACE_FEATURE_NAMES
+from espresso_rl.optimizers.stackelberg_outer_optimizer import StackelbergPriorMeanOptimizer
+
+TRACE_FEATURE_NAMES = ("mean_pressure_bar", "mean_beverage_flow_g_s")
 
 
 class RealCPBOEngineIntegrationTests(unittest.TestCase):
@@ -33,7 +34,7 @@ class RealCPBOEngineIntegrationTests(unittest.TestCase):
                 repository = SQLitePreferentialOptimizationRepository(store)
                 service = ConsecutivePreferenceOptimizationService(
                     repository,
-                    ConsecutivePreferentialBayesianOptimizer(config),
+                    StackelbergPriorMeanOptimizer(config),
                     recipe_space_factory,
                     random_seed=config.random_seed,
                     configuration_version=config.effective_configuration_version,
@@ -88,7 +89,7 @@ class RealCPBOEngineIntegrationTests(unittest.TestCase):
                 repository = SQLitePreferentialOptimizationRepository(store)
                 service = ConsecutivePreferenceOptimizationService(
                     repository,
-                    ConsecutivePreferentialBayesianOptimizer(config),
+                    StackelbergPriorMeanOptimizer(config),
                     recipe_space_factory,
                     random_seed=config.random_seed,
                     configuration_version=config.effective_configuration_version,
@@ -151,7 +152,7 @@ class RealCPBOEngineIntegrationTests(unittest.TestCase):
                     repository = SQLitePreferentialOptimizationRepository(store)
                     service = ConsecutivePreferenceOptimizationService(
                         repository,
-                        ConsecutivePreferentialBayesianOptimizer(config),
+                        StackelbergPriorMeanOptimizer(config),
                         corner_recipe_space_factory,
                         random_seed=config.random_seed,
                         configuration_version=config.effective_configuration_version,
@@ -213,7 +214,7 @@ class RealCPBOEngineIntegrationTests(unittest.TestCase):
                 repository = SQLitePreferentialOptimizationRepository(store)
                 service = ConsecutivePreferenceOptimizationService(
                     repository,
-                    ConsecutivePreferentialBayesianOptimizer(config),
+                    StackelbergPriorMeanOptimizer(config),
                     recipe_space_factory,
                     random_seed=config.random_seed,
                     configuration_version=config.effective_configuration_version,
@@ -278,7 +279,7 @@ class RealCPBOEngineIntegrationTests(unittest.TestCase):
                 repository = SQLitePreferentialOptimizationRepository(store)
                 service = ConsecutivePreferenceOptimizationService(
                     repository,
-                    ConsecutivePreferentialBayesianOptimizer(config),
+                    StackelbergPriorMeanOptimizer(config),
                     recipe_space_factory,
                     random_seed=config.random_seed,
                     configuration_version=config.effective_configuration_version,

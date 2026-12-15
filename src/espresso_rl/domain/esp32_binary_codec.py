@@ -73,10 +73,29 @@ from espresso_rl.domain.sequence_preference_reward import (
     extract_sequence_reward_observation,
     extract_shot_physical_summary_8d_from_sequence,
 )
+from espresso_rl.domain.cpbo import PreferenceLabel
+from espresso_rl.domain.models import GrinderStepDirection
+from espresso_rl.domain.puck_hydraulics_kalman import (
+    GrinderHydraulicsPrior,
+    HydraulicsObservation,
+    KalmanHydraulicsConfig,
+    PuckHydraulicsKalmanFilter,
+)
+from espresso_rl.domain.stackelberg_follower_value import (
+    FOLLOWER_VALUE_BASE_FEAT_DIM,
+    FollowerValueSurfaceArtifact,
+)
+from espresso_rl.domain.stackelberg_outer_core import (
+    StackelbergComparison,
+    StackelbergShotPoint,
+    StackelbergStepConfig,
+    run_stackelberg_2d_bo_step,
+)
 
 ACTOR_BIN_MAGIC = 0x31544341  # "ACT1" little-endian
 H3_BIN_MAGIC = 0x31523348     # "H3R1" little-endian
 A3_BIN_MAGIC = 0x31453341     # "A3E1" little-endian
+FV_BIN_MAGIC = 0x31535646     # "FVS1" little-endian (Stackelberg Follower Value Surface V^{pi*})
 BIN_FORMAT_VERSION = 1
 
 HEADER_STRUCT = struct.Struct("<5I")  # magic, version, flags, payload_bytes, payload_crc32
@@ -105,10 +124,12 @@ H3_META_STRUCT = struct.Struct("<4I5f")        # 36 bytes
 H3_INT_META_STRUCT = struct.Struct("<I")       # 4 bytes: interaction_hidden_dim
 A3_META_STRUCT = struct.Struct("<6I5f")        # 44 bytes: in_dim, term_dim, step_h, emb_d, phi_h, max_hist + 5 floats
 A3_TCN_META_STRUCT = struct.Struct("<2I")      # 8 bytes: tcn_kernel_size, tcn_dilation2 (when A3_FLAG_TCN_V2 set)
+FV_META_STRUCT = struct.Struct("<3I")          # 12 bytes: input_dim, hidden_dim, history_dim
 
 MAX_ACTOR_BIN_BYTES = 2 * 1024 * 1024  # 2 MiB hard zero-trust ceiling
 MAX_H3_BIN_BYTES = 512 * 1024          # 512 KiB hard zero-trust ceiling
 MAX_A3_BIN_BYTES = 512 * 1024          # 512 KiB hard zero-trust ceiling
+MAX_FV_BIN_BYTES = 128 * 1024          # 128 KiB hard zero-trust ceiling
 
 ACTOR_WEIGHT_ORDER: tuple[str, ...] = (
     "enc_in_w",
@@ -1530,3 +1551,310 @@ def build_esp32_sequence_golden_parity_fixture(
         out["actor_bin_b64"] = base64.b64encode(actor_bytes).decode("ascii")
         out["a3_bin_b64"] = base64.b64encode(a3_bytes).decode("ascii")
     return out
+
+
+# ---------------------------------------------------------------------------
+# FVS1 Binary Codec (`fv.bin`: Stackelberg Follower Value Surface V^{pi*})
+# ---------------------------------------------------------------------------
+
+
+def encode_follower_value_bin(
+    artifact: FollowerValueSurfaceArtifact,
+    *,
+    signing_seed: bytes | None = None,
+) -> bytes:
+    """Serialize `FollowerValueSurfaceArtifact` into zero-trust little-endian `FVS1` binary (~20.5 KiB)."""
+    d = int(artifact.input_dim)
+    h = int(artifact.hidden_dim)
+    hd = int(artifact.history_dim)
+    if d != FOLLOWER_VALUE_BASE_FEAT_DIM + hd:
+        raise ValueError(f"FVS1 input_dim mismatch: {d} != {FOLLOWER_VALUE_BASE_FEAT_DIM} + {hd}")
+    if not (8 <= h <= 256) or not (0 <= hd <= 64):
+        raise ValueError(f"FVS1 dims out of bounds: hidden={h}, history={hd}")
+
+    chunks = [
+        FV_META_STRUCT.pack(d, h, hd),
+        _pack_f32(artifact.fc1_weight, (h, d), "fc1_weight"),
+        _pack_f32(artifact.fc1_bias, (h,), "fc1_bias"),
+        _pack_f32(artifact.ln1_weight, (h,), "ln1_weight"),
+        _pack_f32(artifact.ln1_bias, (h,), "ln1_bias"),
+        _pack_f32(artifact.fc2_weight, (h, h), "fc2_weight"),
+        _pack_f32(artifact.fc2_bias, (h,), "fc2_bias"),
+        _pack_f32(artifact.ln2_weight, (h,), "ln2_weight"),
+        _pack_f32(artifact.ln2_bias, (h,), "ln2_bias"),
+        _pack_f32(artifact.head_weight, (4, h), "head_weight"),
+        _pack_f32(artifact.head_bias, (4,), "head_bias"),
+    ]
+    payload = b"".join(chunks)
+    if HEADER_SIZE + len(payload) + ED25519_SIGNATURE_BYTES > MAX_FV_BIN_BYTES:
+        raise ValueError("FVS1 binary exceeds ESP32 size budget")
+    return _wrap_envelope(magic=FV_BIN_MAGIC, flags=0, payload=payload, signing_seed=signing_seed)
+
+
+def decode_follower_value_bin(
+    raw: bytes | bytearray | memoryview,
+    *,
+    public_key: bytes | None = None,
+    require_signature: bool = False,
+) -> FollowerValueSurfaceArtifact:
+    """Parse and verify an `FVS1` binary artifact into a validated `FollowerValueSurfaceArtifact`."""
+    flags, payload = _unwrap_envelope(
+        raw,
+        expected_magic=FV_BIN_MAGIC,
+        max_bytes=MAX_FV_BIN_BYTES,
+        public_key=public_key,
+        require_signature=require_signature,
+    )
+    if flags & ~FLAG_SIGNED:
+        raise ValueError(f"unsupported FVS1 flags: 0x{flags:x}")
+    if len(payload) < FV_META_STRUCT.size:
+        raise ValueError("FVS1 payload shorter than metadata header")
+    d, h, hd = FV_META_STRUCT.unpack_from(payload, 0)
+    if int(d) != FOLLOWER_VALUE_BASE_FEAT_DIM + int(hd):
+        raise ValueError(f"FVS1 input_dim mismatch: {d} vs history_dim {hd}")
+    if not (8 <= int(h) <= 256) or not (0 <= int(hd) <= 64):
+        raise ValueError(f"FVS1 dims out of bounds: ({d}, {h}, {hd})")
+
+    offset = FV_META_STRUCT.size
+    fc1_w, offset = _unpack_f32(payload, offset, (int(h), int(d)), "fc1_weight")
+    fc1_b, offset = _unpack_f32(payload, offset, (int(h),), "fc1_bias")
+    ln1_w, offset = _unpack_f32(payload, offset, (int(h),), "ln1_weight")
+    ln1_b, offset = _unpack_f32(payload, offset, (int(h),), "ln1_bias")
+    fc2_w, offset = _unpack_f32(payload, offset, (int(h), int(h)), "fc2_weight")
+    fc2_b, offset = _unpack_f32(payload, offset, (int(h),), "fc2_bias")
+    ln2_w, offset = _unpack_f32(payload, offset, (int(h),), "ln2_weight")
+    ln2_b, offset = _unpack_f32(payload, offset, (int(h),), "ln2_bias")
+    head_w, offset = _unpack_f32(payload, offset, (4, int(h)), "head_weight")
+    head_b, offset = _unpack_f32(payload, offset, (4,), "head_bias")
+    if offset != len(payload):
+        raise ValueError("FVS1 payload has trailing unread bytes")
+
+    return FollowerValueSurfaceArtifact(
+        input_dim=int(d),
+        hidden_dim=int(h),
+        history_dim=int(hd),
+        fc1_weight=fc1_w,
+        fc1_bias=fc1_b,
+        ln1_weight=ln1_w,
+        ln1_bias=ln1_b,
+        fc2_weight=fc2_w,
+        fc2_bias=fc2_b,
+        ln2_weight=ln2_w,
+        ln2_bias=ln2_b,
+        head_weight=head_w,
+        head_bias=head_b,
+        metadata={"decoded_from": "FVS1"},
+    )
+
+
+def build_esp32_stackelberg_outer_golden_fixture(
+    follower_value: FollowerValueSurfaceArtifact,
+    *,
+    signing_seed: bytes | None = None,
+) -> dict[str, Any]:
+    """Generate deterministic Python-vs-C++ bit-parity vectors for `FVS1`, Kalman filter, and Candidate A BO."""
+    fv_bytes = encode_follower_value_bin(follower_value, signing_seed=signing_seed)
+    fv_f32 = decode_follower_value_bin(
+        fv_bytes,
+        public_key=(public_key_from_seed(signing_seed) if signing_seed is not None else None),
+        require_signature=(signing_seed is not None),
+    )
+
+    # 1. FVS1 point + 5-point Gauss-Hermite expectation checks across canonical styles.
+    fv_cases = []
+    for name, style, lg, std_lg, dose in (
+        ("classic_nominal", BrewStylePrior.classic_9bar(), -0.40, 0.22, 18.0),
+        ("soup_coarse", BrewStylePrior.soup(), 1.15, 0.30, 17.5),
+        ("open_adaptive_choked", BrewStylePrior.open_adaptive(), -1.10, 0.18, 19.0),
+    ):
+        pt = fv_f32.predict(log_g0=lg, dose_g=dose, style_prior=style)
+        gh = fv_f32.expected_value_under_gaussian_log_g0(
+            mean_log_g0=lg, std_log_g0=std_lg, dose_g=dose, style_prior=style
+        )
+        fv_cases.append(
+            {
+                "name": name,
+                "style_prior": style.to_dict(),
+                "log_g0": lg,
+                "std_log_g0": std_lg,
+                "dose_g": dose,
+                "point": {
+                    "expected_reward": pt.expected_reward,
+                    "reward_std": pt.reward_std,
+                    "timeout_prob": pt.timeout_prob,
+                    "expected_duration_s": pt.expected_duration_s,
+                },
+                "gauss_hermite": {
+                    "expected_reward": gh.expected_reward,
+                    "reward_std": gh.reward_std,
+                    "timeout_prob": gh.timeout_prob,
+                    "expected_duration_s": gh.expected_duration_s,
+                },
+            }
+        )
+
+    # 2. Candidate A end-to-end 2D BO parity scenarios (Shot 1 probe, multi-shot + prep outlier + aging drift).
+    t0 = 1_700_000_000.0
+    scenarios = []
+    # Scenario A: Shot 1 choked on SOUP -> should jump coarser immediately!
+    pts_a = [
+        StackelbergShotPoint(0.0, 18.0, 54.0, t0, True, -0.30),
+    ]
+    cfg_a = StackelbergStepConfig(
+        grind_min=-12.0,
+        grind_max=12.0,
+        grind_resolution=0.5,
+        dose_min_g=16.0,
+        dose_max_g=20.0,
+        dose_resolution_g=0.1,
+        step_direction=GrinderStepDirection.HIGHER_IS_COARSER,
+        max_grind_step_uncalibrated=4.0,
+        max_grind_step_calibrated=8.0,
+    )
+    res_a = run_stackelberg_2d_bo_step(
+        points=pts_a,
+        comparisons=(),
+        anchor_index=0,
+        config=cfg_a,
+        style_prior=BrewStylePrior.soup(),
+        follower_value=fv_f32,
+        grinder_prior=GrinderHydraulicsPrior(),
+        kalman_config=KalmanHydraulicsConfig(reference_dose_g=18.0),
+        query_timestamp_s=t0 + 60.0,
+    )
+    scenarios.append(
+        {
+            "name": "soup_shot1_choked_probe",
+            "style_prior": BrewStylePrior.soup().to_dict(),
+            "higher_is_coarser": True,
+            "anchor_index": 0,
+            "query_timestamp_s": t0 + 60.0,
+            "config": {
+                "grind_min": cfg_a.grind_min,
+                "grind_max": cfg_a.grind_max,
+                "grind_resolution": cfg_a.grind_resolution,
+                "dose_min_g": cfg_a.dose_min_g,
+                "dose_max_g": cfg_a.dose_max_g,
+                "dose_resolution_g": cfg_a.dose_resolution_g,
+                "max_grind_step_uncalibrated": cfg_a.max_grind_step_uncalibrated,
+                "max_grind_step_calibrated": cfg_a.max_grind_step_calibrated,
+            },
+            "points": [
+                {
+                    "grind_step": p.grind_step,
+                    "dose_g": p.dose_g,
+                    "target_yield_g": p.target_yield_g,
+                    "timestamp_s": p.timestamp_s,
+                    "has_observed_log_g0": p.has_observed_log_g0,
+                    "observed_log_g0": p.observed_log_g0,
+                }
+                for p in pts_a
+            ],
+            "comparisons": [],
+            "expected": {
+                "next_grind_step": res_a.next_grind_step,
+                "next_dose_g": res_a.next_dose_g,
+                "next_target_yield_g": res_a.next_target_yield_g,
+                "kalman_theta0": res_a.kalman_theta0,
+                "kalman_beta_g": res_a.kalman_beta_g,
+                "kalman_beta_d": res_a.kalman_beta_d,
+                "predicted_log_g0": res_a.predicted_log_g0,
+                "prior_mean": res_a.prior_mean,
+                "residual_mean": res_a.residual_mean,
+                "prep_outlier_count": res_a.prep_outlier_count,
+            },
+        }
+    )
+
+    # Scenario B: Classic 9-bar multi-shot with local user taste override + channeling outlier + 3-day aging!
+    pts_b = [
+        StackelbergShotPoint(0.0, 18.0, 36.0, t0, True, -0.55),
+        StackelbergShotPoint(-3.0, 18.0, 36.0, t0 + 600.0, True, -0.15),       # coarser (higher_is_finer!)
+        StackelbergShotPoint(-3.0, 18.0, 36.0, t0 + 1200.0, True, 0.72),       # sudden +0.87 channeling outlier!
+        StackelbergShotPoint(-4.5, 18.5, 36.0, t0 + 3.0 * 86400.0, True, 0.15),  # 3 days later + coarser!
+    ]
+    comps_b = [
+        StackelbergComparison(1, 0, PreferenceLabel.NEW_BETTER),
+        StackelbergComparison(2, 1, PreferenceLabel.ANCHOR_BETTER),
+        StackelbergComparison(3, 1, PreferenceLabel.NEW_BETTER),
+    ]
+    cfg_b = StackelbergStepConfig(
+        grind_min=-12.0,
+        grind_max=12.0,
+        grind_resolution=0.25,
+        dose_min_g=16.5,
+        dose_max_g=19.5,
+        dose_resolution_g=0.1,
+        step_direction=GrinderStepDirection.HIGHER_IS_FINER,
+        max_grind_step_uncalibrated=4.0,
+        max_grind_step_calibrated=8.0,
+    )
+    res_b = run_stackelberg_2d_bo_step(
+        points=pts_b,
+        comparisons=comps_b,
+        anchor_index=3,
+        config=cfg_b,
+        style_prior=BrewStylePrior.classic_9bar(),
+        follower_value=fv_f32,
+        grinder_prior=GrinderHydraulicsPrior(),
+        kalman_config=KalmanHydraulicsConfig(reference_dose_g=18.0),
+        query_timestamp_s=t0 + 3.0 * 86400.0 + 300.0,
+    )
+    scenarios.append(
+        {
+            "name": "classic_multishot_outlier_aging_override",
+            "style_prior": BrewStylePrior.classic_9bar().to_dict(),
+            "higher_is_coarser": False,
+            "anchor_index": 3,
+            "query_timestamp_s": t0 + 3.0 * 86400.0 + 300.0,
+            "config": {
+                "grind_min": cfg_b.grind_min,
+                "grind_max": cfg_b.grind_max,
+                "grind_resolution": cfg_b.grind_resolution,
+                "dose_min_g": cfg_b.dose_min_g,
+                "dose_max_g": cfg_b.dose_max_g,
+                "dose_resolution_g": cfg_b.dose_resolution_g,
+                "max_grind_step_uncalibrated": cfg_b.max_grind_step_uncalibrated,
+                "max_grind_step_calibrated": cfg_b.max_grind_step_calibrated,
+            },
+            "points": [
+                {
+                    "grind_step": p.grind_step,
+                    "dose_g": p.dose_g,
+                    "target_yield_g": p.target_yield_g,
+                    "timestamp_s": p.timestamp_s,
+                    "has_observed_log_g0": p.has_observed_log_g0,
+                    "observed_log_g0": p.observed_log_g0,
+                }
+                for p in pts_b
+            ],
+            "comparisons": [
+                {"new_idx": c.new_idx, "anchor_idx": c.anchor_idx, "label": c.label.value}
+                for c in comps_b
+            ],
+            "expected": {
+                "next_grind_step": res_b.next_grind_step,
+                "next_dose_g": res_b.next_dose_g,
+                "next_target_yield_g": res_b.next_target_yield_g,
+                "kalman_theta0": res_b.kalman_theta0,
+                "kalman_beta_g": res_b.kalman_beta_g,
+                "kalman_beta_d": res_b.kalman_beta_d,
+                "predicted_log_g0": res_b.predicted_log_g0,
+                "prior_mean": res_b.prior_mean,
+                "residual_mean": res_b.residual_mean,
+                "prep_outlier_count": res_b.prep_outlier_count,
+            },
+        }
+    )
+
+    return {
+        "format": "esp32_stackelberg_outer_golden_v1",
+        "fv_bin_bytes": len(fv_bytes),
+        "fv_meta": {
+            "input_dim": fv_f32.input_dim,
+            "hidden_dim": fv_f32.hidden_dim,
+            "history_dim": fv_f32.history_dim,
+        },
+        "fv_cases": fv_cases,
+        "scenarios": scenarios,
+    }

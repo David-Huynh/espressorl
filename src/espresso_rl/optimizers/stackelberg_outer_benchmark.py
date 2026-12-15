@@ -85,7 +85,7 @@ from espresso_rl.domain.stackelberg_follower_value import (
     FollowerValueSurfaceArtifact,
     build_follower_value_features,
 )
-from espresso_rl.optimizers.cpbo import ConsecutivePreferentialBayesianOptimizer
+from espresso_rl.optimizers.stackelberg_outer_optimizer import StackelbergPriorMeanOptimizer
 from espresso_rl.optimizers.cpbo_config import CPBOConfig, MESConfig, PreferenceGPConfig, TrustRegionConfig
 from espresso_rl.optimizers.hydraulic_world_model_trainer import (
     VectorizedHydraulicGRUEnsemble,
@@ -890,7 +890,7 @@ class Baseline2DCPBOController:
             created_at=1_700_000_000,
             configuration_version=self.config_version,
         )
-        self.cpbo = ConsecutivePreferentialBayesianOptimizer(cfg)
+        self.cpbo = StackelbergPriorMeanOptimizer(cfg, follower_value=None)
         self.recipes: list[RecipePoint] = []
         self.shots: list[PreferenceShot] = []
         self.comparisons: list[PreferenceComparison] = []

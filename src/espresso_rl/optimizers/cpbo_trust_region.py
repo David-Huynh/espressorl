@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-import torch
-from torch import Tensor
+import math
+from typing import Sequence
 
 from espresso_rl.domain.cpbo import (
     PreferenceLabel,
@@ -125,29 +125,30 @@ def resume_trust_region(
 
 def trust_region_bounds(
     state: TrustRegionState,
-    raw_lengthscales: Tensor | tuple[float, float, float],
+    raw_lengthscales: Sequence[float],
     config: TrustRegionConfig,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    lengthscales = torch.as_tensor(raw_lengthscales, dtype=torch.float64).reshape(-1)
-    if lengthscales.shape != (CPBO_DIMENSION,) or torch.any(~torch.isfinite(lengthscales)):
+    ls = [float(v) for v in raw_lengthscales]
+    if len(ls) != CPBO_DIMENSION or any(not math.isfinite(v) for v in ls):
         raise ValueError("trust-region lengthscales must contain three finite values")
-    if torch.any(lengthscales <= 0):
+    if any(v <= 0.0 for v in ls):
         raise ValueError("trust-region lengthscales must be positive")
-    geometric_mean = torch.exp(torch.mean(torch.log(lengthscales)))
-    shape = lengthscales / geometric_mean
-    shape = shape.clamp(config.shape_factor_min, config.shape_factor_max)
-    shape = shape / torch.exp(torch.mean(torch.log(shape)))
-    shape = shape.clamp(config.shape_factor_min, config.shape_factor_max)
-    center = torch.tensor(state.center, dtype=torch.float64)
-    half_width = 0.5 * state.length * shape
-    lower = torch.clamp(center - half_width, 0.0, 1.0)
-    upper = torch.clamp(center + half_width, 0.0, 1.0)
-    if torch.any(lower > upper) or torch.any(~torch.isfinite(lower)) or torch.any(~torch.isfinite(upper)):
-        raise FloatingPointError("trust-region bounds are invalid")
-    return (
-        tuple(float(value) for value in lower),
-        tuple(float(value) for value in upper),
-    )
+    geom = math.exp(sum(math.log(v) for v in ls) / float(CPBO_DIMENSION))
+    shape = [min(config.shape_factor_max, max(config.shape_factor_min, v / geom)) for v in ls]
+    shape_geom = math.exp(sum(math.log(v) for v in shape) / float(CPBO_DIMENSION))
+    shape = [min(config.shape_factor_max, max(config.shape_factor_min, v / shape_geom)) for v in shape]
+
+    lower: list[float] = []
+    upper: list[float] = []
+    for c, s in zip(state.center, shape):
+        half = 0.5 * float(state.length) * s
+        lo = min(1.0, max(0.0, float(c) - half))
+        hi = min(1.0, max(0.0, float(c) + half))
+        if not (math.isfinite(lo) and math.isfinite(hi)) or lo > hi:
+            raise FloatingPointError("trust-region bounds are invalid")
+        lower.append(lo)
+        upper.append(hi)
+    return (lower[0], lower[1], lower[2]), (upper[0], upper[1], upper[2])
 
 
 def apply_per_shot_step_cap(
@@ -159,12 +160,7 @@ def apply_per_shot_step_cap(
     config: TrustRegionConfig,
     grinder_slope_calibrated: bool = False,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    """Intersect normalized `[lower, upper]` bounds with safe physical per-shot grind/dose caps.
-
-    Prevents blind wild jumps on wide grind search domains before observing the user's grinder
-    sensitivity (`grinder_slope_calibrated=False`), then permits a controlled bounded expansion
-    once >= 2 distinct grind settings have been observed.
-    """
+    """Intersect normalized `[lower, upper]` bounds with safe physical per-shot grind/dose caps."""
     lo = [float(v) for v in lower_bounds]
     hi = [float(v) for v in upper_bounds]
     ax = [float(min(1.0, max(0.0, v))) for v in anchor_normalized_x]
@@ -172,7 +168,6 @@ def apply_per_shot_step_cap(
 
     if config.max_grind_step_per_shot is not None:
         grind_span = max(recipe_space.grind.physical_max - recipe_space.grind.physical_min, 1e-6)
-        # Ensure at least one quantization step remains reachable so candidates never collapse.
         min_step = max(recipe_space.grind.resolution, 1e-6)
         max_step_phys = max(min_step, float(config.max_grind_step_per_shot) * mult)
         cap_norm = min(1.0, max_step_phys / grind_span)

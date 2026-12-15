@@ -9,7 +9,11 @@ from dataclasses import replace
 from espresso_rl.adapters.delivery_receipts import DatabaseDeliveryReceipts
 from espresso_rl.adapters.gaggimate_mqtt import GaggimateMQTTClient
 from espresso_rl.adapters.json_grinder_catalog import JsonGrinderCatalog
-from espresso_rl.adapters.neubay_model_loader import LoadedNeubayModels, load_verified_neubay_models
+from espresso_rl.adapters.neubay_model_loader import (
+    LoadedNeubayModels,
+    load_verified_follower_value,
+    load_verified_neubay_models,
+)
 from espresso_rl.adapters.sqlite_repositories import (
     SQLiteActorTasteHistoryRepository,
     SQLiteLocalDataRepository,
@@ -60,13 +64,12 @@ from espresso_rl.domain.models import (
 )
 from espresso_rl.domain.optimization import OPTIMIZER_MODE_CPBO
 from espresso_rl.domain.taste_goal import TasteGoal
-from espresso_rl.optimizers.cpbo import ConsecutivePreferentialBayesianOptimizer
+from espresso_rl.optimizers.stackelberg_outer_optimizer import StackelbergPriorMeanOptimizer
 from espresso_rl.optimizers.cpbo_config import (
     CPBOConfig,
     application_cpbo_config,
     paper_fidelity_cpbo_config,
 )
-from espresso_rl.optimizers.cpbo_trace import TRACE_FEATURE_NAMES, extract_trace_features
 from espresso_rl.ports.grinder_catalog import GrinderCatalogPort
 from espresso_rl.ports.live_telemetry import ActorTasteHistoryRepository, LiveShotSessionRepository
 from espresso_rl.ports.preference_optimization import PreferentialOptimizationRepository
@@ -115,10 +118,17 @@ def run_public(config: Config) -> None:
     }
     cpbo_profiles[config.cpbo.profile_name] = config.cpbo
 
+    follower_value = (
+        loaded_models.follower_value
+        if loaded_models is not None and loaded_models.follower_value is not None
+        else load_verified_follower_value()[0]
+    )
+
     def make_cpbo_service(cpbo_config: CPBOConfig) -> ConsecutivePreferenceOptimizationService:
+        engine = StackelbergPriorMeanOptimizer(cpbo_config, follower_value=follower_value)
         return ConsecutivePreferenceOptimizationService(
             repository=preference_optimization_repo,
-            optimizer=ConsecutivePreferentialBayesianOptimizer(cpbo_config),
+            optimizer=engine,
             recipe_space_factory=lambda baseline, recipe_domain: build_cpbo_recipe_space(
                 baseline,
                 cpbo_config=cpbo_config,
@@ -128,10 +138,6 @@ def run_public(config: Config) -> None:
             configuration_version=cpbo_config.effective_configuration_version,
             recipe_domain=cpbo_config.recipe_domain,
             initial_trust_region_length=cpbo_config.trust_region.initial_length,
-            trace_feature_extractor=lambda sequence: (
-                TRACE_FEATURE_NAMES,
-                extract_trace_features(sequence, cpbo_config.trace).values,
-            ),
             clock=config.now,
         )
 
