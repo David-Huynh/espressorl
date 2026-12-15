@@ -38,7 +38,6 @@ from espresso_rl.application.runtime_coordinator import (
 from espresso_rl.application.services import EspressoRLService
 from espresso_rl.config import Config
 from espresso_rl.domain.cpbo import (
-    CPBOProfile,
     ControllerMode,
     OptimizerControlAction,
     RecipeDomain,
@@ -65,11 +64,7 @@ from espresso_rl.domain.models import (
 from espresso_rl.domain.optimization import OPTIMIZER_MODE_CPBO
 from espresso_rl.domain.taste_goal import TasteGoal
 from espresso_rl.optimizers.stackelberg_outer_optimizer import StackelbergPriorMeanOptimizer
-from espresso_rl.optimizers.cpbo_config import (
-    CPBOConfig,
-    application_cpbo_config,
-    paper_fidelity_cpbo_config,
-)
+from espresso_rl.optimizers.cpbo_config import CPBOConfig
 from espresso_rl.ports.grinder_catalog import GrinderCatalogPort
 from espresso_rl.ports.live_telemetry import ActorTasteHistoryRepository, LiveShotSessionRepository
 from espresso_rl.ports.preference_optimization import PreferentialOptimizationRepository
@@ -112,11 +107,7 @@ def run_public(config: Config) -> None:
         shots=shot_repo,
         grinder_catalog=grinder_catalog,
     )
-    cpbo_profiles = {
-        CPBOProfile.APPLICATION.value: application_cpbo_config(),
-        CPBOProfile.PAPER_FIDELITY.value: paper_fidelity_cpbo_config(),
-    }
-    cpbo_profiles[config.cpbo.profile_name] = config.cpbo
+    base_cpbo_profile = config.cpbo
 
     follower_value = (
         loaded_models.follower_value
@@ -501,9 +492,9 @@ def run_public(config: Config) -> None:
                 live_assist_flags["local_optimization_enabled"] = event.local_optimization_enabled
             cpbo_runtime.set_emit_recommendations(live_assist_flags["local_optimization_enabled"])
         recipe_domain = event.recipe_domain or config.cpbo.recipe_domain
-        base_profile = cpbo_profiles[event.cpbo_profile_name.value]
         next_cpbo = replace(
-            base_profile,
+            base_cpbo_profile,
+            profile_name=event.cpbo_profile_name.value,
             comparison_mode=event.cpbo_comparison_mode,
             recipe_domain=recipe_domain,
         )
@@ -879,11 +870,7 @@ def build_status_payload(
         "live_assist_models_loaded": bool(loaded_models is not None),
         "live_assist_actor_bytes": int(loaded_models.actor_bytes) if loaded_models is not None else 0,
         "live_assist_h3_bytes": int(loaded_models.h3_bytes) if loaded_models is not None else 0,
-        "live_assist_control_mode": (
-            "neubay_rl_2d"
-            if (loaded_models is not None and live_assist_enabled)
-            else "static_profile_3d"
-        ),
+        "live_assist_control_mode": "neubay_rl_2d",
         "live_assist_actor_history_pairs": (
             live_assist.count_bean_taste_comparisons(config.install_id, machine_id, bean_context_id)
             if live_assist is not None

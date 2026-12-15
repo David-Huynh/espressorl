@@ -345,31 +345,28 @@ CPBO is selected with:
 }
 ~~~
 
-Application defaults use sigma_pref=0.20, initial_gamma=0.20, 300 GP fit steps,
-192 Sobol candidates, 10 maximum bins, 256 truncated samples per bin, an 80/20
-raw-to-physics initial kernel mixture, and trace activation after eight valid
-telemetry shots. These values prioritize bounded container latency and are
-application assumptions, not claimed espresso psychophysics.
+Application defaults use `sigma_pref=0.20` and `initial_gamma=0.20` inside the
+deterministic 2D `[grind, dose]` Stackelberg Prior-Mean BO engine
+(`PuckHydraulicsKalman` + 5-pt Gauss-Hermite `V^{pi*}` prior mean + exact
+Newton-Laplace local residual preference GP, with heavy-tailed Student-t Darcy
+fallback when `fv.bin` is unavailable). Legacy VI-GP, Gumbel-MES, physics proxy,
+trace-surrogate, and `paper_fidelity` configuration blocks have been removed;
+unknown keys are rejected on startup under zero-trust config parsing.
 
 The application trust region starts at normalized length 0.1 so the wider
-physical recipe domain still begins with local exploration. The
-paper-fidelity profile retains the reference 0.8 initial length.
+physical recipe domain still begins with local exploration while enforcing
+per-shot physical step caps.
 
-The paper_fidelity profile defaults to global-previous mode, 2,000 GP steps,
-25,000 Gumbel samples, 20 bins, and 1,000 truncated samples per bin. It is
-intended for reproduction and offline analysis, not low-latency operation.
-The runtime comparison policy is independent and may override that profile
-default.
-
-Gaggimate publishes the selected `cpbo_profile_name` and
-`cpbo_comparison_mode` in its `optimizer_settings` event. Both fields are
-strict enums. The display defaults to `application` and `best_incumbent`.
-Changing either field clears an outstanding, unconsumed recommendation and
-forces a model refit, but it does not change the bean/grinder context or delete
-physical shots and pairwise comparisons. When the physical recipe domain is
-unchanged, the active run retains compatible evidence across configuration
-changes, including comparisons collected with the other anchor policy. Each
-stored comparison retains the policy under which its anchor was selected.
+Gaggimate publishes `cpbo_profile_name` (`application`) and
+`cpbo_comparison_mode` (`best_incumbent` or `global_previous`) in its
+`optimizer_settings` event. Both fields are strict enums. Changing the
+comparison policy or recipe domain clears an outstanding, unconsumed
+recommendation and forces a model refit, without changing the bean/grinder
+context or deleting physical shots and pairwise comparisons. When the physical
+recipe domain is unchanged, the active run retains compatible evidence across
+configuration changes, including comparisons collected with the other anchor
+policy. Each stored comparison retains the policy under which its anchor was
+selected.
 Switching away from a bean/grinder context and later returning to the same
 context resumes its active run and current recommendation. A different stable
 recipe-profile identity or taste goal is a different optimization context and

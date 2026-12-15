@@ -21,7 +21,6 @@ from espresso_rl.domain.taste_goal import TasteGoal
 from espresso_rl.optimizers.cpbo_config import (
     TrustRegionConfig,
     cpbo_config_from_dict,
-    paper_fidelity_cpbo_config,
 )
 from espresso_rl.optimizers.cpbo_trust_region import (
     resume_trust_region,
@@ -31,18 +30,36 @@ from espresso_rl.optimizers.cpbo_trust_region import (
 
 
 class RecipeSpaceTests(unittest.TestCase):
-    def test_paper_and_application_profiles_keep_mes_but_expose_scale_assumptions(self) -> None:
-        paper = paper_fidelity_cpbo_config()
-        application = cpbo_config_from_dict({"model": {"sigma_pref": 0.35}})
-        self.assertEqual(paper.acquisition.maximum_strategy, "paper_gumbel")
-        self.assertEqual(paper.acquisition.gumbel_maximum_samples, 25_000)
-        self.assertEqual(paper.acquisition.maximum_value_bins, 20)
-        self.assertEqual(paper.acquisition.truncated_samples_per_bin, 1_000)
+    def test_cpbo_config_allows_stackelberg_fields_and_rejects_removed_legacy_keys(self) -> None:
+        application = cpbo_config_from_dict(
+            {
+                "model": {"sigma_pref": 0.35, "initial_gamma": 0.12},
+                "hydraulic_prior": {"prior_weight": 0.8},
+            }
+        )
+        self.assertEqual(application.profile_name, "application")
         self.assertEqual(application.model.sigma_pref, 0.35)
-        with self.assertRaisesRegex(ValueError, "unknown CPBO"):
-            cpbo_config_from_dict({"ordinary_acquisition": "EI"})
-        with self.assertRaisesRegex(ValueError, "profile_name"):
-            cpbo_config_from_dict({"profile_name": "typo"})
+        self.assertEqual(application.model.initial_gamma, 0.12)
+        self.assertEqual(application.hydraulic_prior.prior_weight, 0.8)
+        for legacy_payload in (
+            {"ordinary_acquisition": "EI"},
+            {"acquisition": {"gumbel_maximum_samples": 25_000}},
+            {"physics": {"bulk_density_g_cm3": 0.35}},
+            {"trace": {"fit_steps": 150}},
+            {"feature_version": "espresso_physics_trace_v1"},
+        ):
+            with self.subTest(payload=legacy_payload), self.assertRaisesRegex(ValueError, "unknown CPBO"):
+                cpbo_config_from_dict(legacy_payload)
+        for legacy_model_key in ("fit_steps", "likelihood_samples", "learn_gamma", "initial_raw_kernel_weight"):
+            with self.subTest(model_key=legacy_model_key), self.assertRaisesRegex(ValueError, "unknown cpbo.model"):
+                cpbo_config_from_dict({"model": {legacy_model_key: 1}})
+        for bad_profile in ("paper_fidelity", "typo"):
+            with self.subTest(profile_name=bad_profile), self.assertRaisesRegex(ValueError, "profile_name"):
+                cpbo_config_from_dict({"profile_name": bad_profile})
+        with self.assertRaisesRegex(ValueError, "sigma_pref"):
+            cpbo_config_from_dict({"model": {"sigma_pref": 0.0}})
+        with self.assertRaisesRegex(ValueError, "initial_gamma"):
+            cpbo_config_from_dict({"model": {"initial_gamma": -0.1}})
 
     def test_effective_configuration_version_tracks_every_runtime_setting(self) -> None:
         first = cpbo_config_from_dict({"model": {"sigma_pref": 0.20}})

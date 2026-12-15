@@ -207,7 +207,7 @@ class RealCPBOEngineIntegrationTests(unittest.TestCase):
                     )
 
     def test_insufficient_validation_recipes_keep_raw_physics_fallback_without_schema_change(self) -> None:
-        config = fast_cpbo_config(trace_minimum=2)
+        config = fast_cpbo_config()
         clock = CounterClock()
         with tempfile.TemporaryDirectory() as tmp:
             with SQLiteStore(Path(tmp) / "cpbo.db") as store:
@@ -411,36 +411,11 @@ def synthetic_jnd_oracle(
     return PreferenceLabel.TIE
 
 
-def fast_cpbo_config(*, seed: int = 1, trace_minimum: int = 8):
+def fast_cpbo_config(*, seed: int = 1):
     base = application_cpbo_config()
     return replace(
         base,
         random_seed=seed,
-        model=replace(
-            base.model,
-            fit_steps=8,
-            likelihood_samples=12,
-            early_stopping_patience=4,
-        ),
-        acquisition=replace(
-            base.acquisition,
-            sobol_candidate_count=24,
-            local_candidate_count=8,
-            posterior_max_function_samples=128,
-            gumbel_maximum_samples=300,
-            maximum_value_bins=5,
-            truncated_samples_per_bin=96,
-            candidate_chunk_size=4,
-            rejection_batch_size=512,
-            rejection_max_batches=4,
-            gibbs_burn_in=30,
-        ),
-        trace=replace(
-            base.trace,
-            minimum_valid_telemetry_shots=trace_minimum,
-            fit_steps=3,
-            early_stopping_patience=2,
-        ),
     )
 
 

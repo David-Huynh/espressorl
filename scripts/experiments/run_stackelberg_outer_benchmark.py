@@ -7,7 +7,7 @@ Pipeline:
   2. Trains Candidate B (`MetaRLOuterPolicyArtifact`, `data/models/meta_rl_outer_v1.json`) via PPO+GAE
      over randomized 8-shot bags across all 5 stress regimes (strictly disjoint seeds from eval!).
   3. Runs identical frozen unseen 8-shot bags across all 5 stress regimes through:
-       - Baseline: Production 2D `ConsecutivePreferentialBayesianOptimizer`
+       - Baseline: 2D `StackelbergPriorMeanOptimizer` Darcy-fallback ablation (`follower_value=None`)
        - Candidate A: Time-Aware Robust Kalman + `V^{pi*}` Prior-Mean + Local Residual Preference GP
        - Candidate B: Time-Aware Robust Kalman + Frozen-Follower Meta-RL Outer GRU
   4. Saves the markdown benchmark report + JSON summary.

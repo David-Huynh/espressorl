@@ -24,9 +24,8 @@ if TYPE_CHECKING:
     from espresso_rl.domain.neubay_policy import BrewStylePrior
 
 
-CPBO_MODEL_VERSION = "cpbo_jnd_mes_v1"
-CPBO_CONFIGURATION_VERSION = "cpbo_config_v1"
-CPBO_FEATURE_VERSION = "espresso_physics_trace_v1"
+CPBO_MODEL_VERSION = "stackelberg_prior_mean_2d_v1"
+CPBO_CONFIGURATION_VERSION = "stackelberg_config_v2"
 RECIPE_DOMAIN_VERSION = "recipe_domain_v1"
 _NORMALIZED_DIMENSION = 3
 _FLOAT_TOLERANCE = 1e-9
@@ -62,7 +61,6 @@ class OptimizerControlAction(str, Enum):
 
 class CPBOProfile(str, Enum):
     APPLICATION = "application"
-    PAPER_FIDELITY = "paper_fidelity"
 
 
 class PhysicalShotStatus(str, Enum):

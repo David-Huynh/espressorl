@@ -43,7 +43,6 @@ from espresso_rl.domain.neubay_policy import STYLE_MODE_FLOW, BrewStylePrior
 from espresso_rl.optimizers.cpbo_config import (
     CPBOConfig,
     HydraulicPriorConfig,
-    MESConfig,
     PreferenceGPConfig,
     TrustRegionConfig,
 )
@@ -348,8 +347,7 @@ class TestCPBOHydraulicPriorAndWarmStart(unittest.TestCase):
             grinder_step_direction=GrinderStepDirection.HIGHER_IS_COARSER,
         )
         cfg = CPBOConfig(
-            model=PreferenceGPConfig(fit_steps=40, likelihood_samples=32),
-            acquisition=MESConfig(sobol_candidate_count=64, local_candidate_count=16, posterior_max_function_samples=64, gumbel_maximum_samples=256),
+            model=PreferenceGPConfig(),
             trust_region=TrustRegionConfig.safe_wide_search(max_grind_step_per_shot=4.0, max_dose_step_per_shot_g=1.0),
             hydraulic_prior=HydraulicPriorConfig(enabled=True, prior_weight=1.0),
             recipe_domain=RecipeDomain.for_basket(18.0),
@@ -511,8 +509,7 @@ class TestCPBOHydraulicPriorAndWarmStart(unittest.TestCase):
             grinder_step_direction=GrinderStepDirection.HIGHER_IS_COARSER,
         )
         cfg = CPBOConfig(
-            model=PreferenceGPConfig(fit_steps=35, likelihood_samples=24),
-            acquisition=MESConfig(sobol_candidate_count=64, local_candidate_count=16, posterior_max_function_samples=64, gumbel_maximum_samples=256),
+            model=PreferenceGPConfig(),
             trust_region=TrustRegionConfig.safe_wide_search(max_grind_step_per_shot=4.0, max_dose_step_per_shot_g=1.0),
             hydraulic_prior=HydraulicPriorConfig(enabled=True, prior_weight=1.0),
             recipe_domain=RecipeDomain.for_basket(18.0),

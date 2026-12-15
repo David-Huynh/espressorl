@@ -14,7 +14,7 @@ Architecture (Hexagonal — Optimizers Layer; imports domain & optimizers only, 
      random-walk bean aging, heavy-tailed puck-prep outliers, diverse equipped styles, and mismatched
      user tastes). Outputs physical `(target_log_g0, dose_g)` inverted via Kalman filter + safety bounds.
   4. `Baseline2DCPBOController`:
-     Wraps production `ConsecutivePreferentialBayesianOptimizer` in `ControllerMode.NEUBAY_RL` (2D mode).
+     Wraps `StackelbergPriorMeanOptimizer` with `follower_value=None` (Darcy-fallback ablation in 2D mode).
   5. `run_stackelberg_bag_benchmark(...)`:
      Head-to-head 8-shot bag evaluation across 5 realistic stress regimes + optional live GPU WM verification.
 """
@@ -86,7 +86,7 @@ from espresso_rl.domain.stackelberg_follower_value import (
     build_follower_value_features,
 )
 from espresso_rl.optimizers.stackelberg_outer_optimizer import StackelbergPriorMeanOptimizer
-from espresso_rl.optimizers.cpbo_config import CPBOConfig, MESConfig, PreferenceGPConfig, TrustRegionConfig
+from espresso_rl.optimizers.cpbo_config import CPBOConfig, PreferenceGPConfig, TrustRegionConfig
 from espresso_rl.optimizers.hydraulic_world_model_trainer import (
     VectorizedHydraulicGRUEnsemble,
     load_world_model_checkpoint,
@@ -838,12 +838,12 @@ def generate_bag_scenarios(
 
 
 # ---------------------------------------------------------------------------
-# 3. Baseline Controller: Production 2D CPBO (`ZeroMean` + `MonotonicConductanceModel`)
+# 3. Baseline Controller: 2D Stackelberg Darcy-Fallback Ablation (`follower_value=None`)
 # ---------------------------------------------------------------------------
 
 
 class Baseline2DCPBOController:
-    """Production 2D `ConsecutivePreferentialBayesianOptimizer` (`ControllerMode.NEUBAY_RL`)."""
+    """2D `StackelbergPriorMeanOptimizer` without `V^{pi*}` prior (`follower_value=None`)."""
 
     def __init__(self, scenario: BagScenario) -> None:
         self.sc = scenario
@@ -858,15 +858,7 @@ class Baseline2DCPBOController:
             np.clip(scenario.style_prior.suggested_yield_g(scenario.start_dose), 20.0, 80.0)
         )
         cfg = CPBOConfig(
-            model=PreferenceGPConfig(fit_steps=60, likelihood_samples=256, early_stopping_patience=25),
-            acquisition=MESConfig(
-                sobol_candidate_count=128,
-                local_candidate_count=32,
-                posterior_max_function_samples=256,
-                gumbel_maximum_samples=2048,
-                maximum_value_bins=16,
-                truncated_samples_per_bin=256,
-            ),
+            model=PreferenceGPConfig(),
             trust_region=TrustRegionConfig.safe_wide_search(
                 max_grind_step_per_shot=max(3.0, 0.25 * (scenario.grind_max - scenario.grind_min)),
                 max_dose_step_per_shot_g=1.0,

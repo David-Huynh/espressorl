@@ -13,8 +13,6 @@ dependencies = [
     "numpy>=1.26",
     "scipy>=1.12",
     "torch>=2.2",
-    "botorch>=0.10",
-    "gpytorch>=1.11",
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
 ]
