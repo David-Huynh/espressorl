@@ -145,6 +145,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.all:
         wm_path = wm_path or _first_existing(
             (
+                repo_root / "data/models/hydraulic_world_model_k100_v4.json",
                 repo_root / "data/models/hydraulic_world_model_k100_v3.json",
                 repo_root / "data/models/hydraulic_world_model_k100_v2.json",
             )
@@ -273,6 +274,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Policy audit requires world model and H3 reward model (default to standard production paths if not passed).
         wm_for_pol_path = wm_path or _first_existing(
             (
+                repo_root / "data/models/hydraulic_world_model_k100_v4.json",
                 repo_root / "data/models/hydraulic_world_model_k100_v3.json",
                 repo_root / "data/models/hydraulic_world_model_k100_v2.json",
             )
@@ -357,6 +359,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.unified_benchmark:
         wm_u_path = wm_path or _first_existing(
             (
+                repo_root / "data/models/hydraulic_world_model_k100_v4.json",
                 repo_root / "data/models/hydraulic_world_model_k100_v3.json",
                 repo_root / "data/models/hydraulic_world_model_k100_v2.json",
             )

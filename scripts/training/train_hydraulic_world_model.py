@@ -251,6 +251,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Disable causal G_0-pinned puck-permeability sub-network (legacy v1 behavior).",
     )
     parser.add_argument(
+        "--legacy-no-poroelastic-flow",
+        action="store_true",
+        help="Disable v4 poroelastic compaction & Flow-Mode Darcy backpressure physics (legacy v3 behavior).",
+    )
+    parser.add_argument(
         "--puck-hidden-dim",
         type=int,
         default=16,
@@ -344,6 +349,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_episode_steps=args.max_episode_steps,
         dual_limit_physics=not args.legacy_single_limit,
         causal_puck_permeability=not args.legacy_uncausal_puck,
+        poroelastic_flow_physics=not args.legacy_no_poroelastic_flow,
         puck_hidden_dim=args.puck_hidden_dim,
         low_pressure_loss_boost=args.low_pressure_loss_boost,
         device=args.device,

@@ -1109,6 +1109,320 @@ class HydraulicWorldModelTrainingTests(unittest.TestCase):
             self.assertGreater(float(roll_unc.pressure_bar[:, :, -1].mean().item()), 8.0)
             self.assertGreater(float(roll_unc.beverage_flow_g_s[:, :, -1].mean().item()), qb_end + 1.0)
 
+    def test_poroelastic_flow_physics_backpressure_compaction_parity_and_legacy_v3_compat(self) -> None:
+        import base64
+        import torch
+        from espresso_rl.domain.neubay_policy import (
+            BrewStylePrior,
+            PolicySafetyConfig,
+            build_bean_taste_context,
+            policy_obs_dim,
+        )
+        from espresso_rl.domain.preference_reward import BeanPreferenceHistory
+        from espresso_rl.optimizers.neubay_actor_critic import (
+            NeubayClosedLoopSimulator,
+            PolicyShotContext,
+            RecurrentTanhGaussianActor,
+        )
+        from test_neubay_actor_critic import _make_dummy_reward_artifact
+
+        # 1. Construct a deterministic v4 ensemble with clean known conductance & compaction params.
+        wm = VectorizedHydraulicGRUEnsemble(
+            ensemble_size=3,
+            hidden_dim=16,
+            num_layers=1,
+            dual_limit_physics=True,
+            causal_puck_permeability=True,
+            puck_hidden_dim=8,
+            poroelastic_flow_physics=True,
+        ).eval()
+        self.assertTrue(wm.poroelastic_flow_physics)
+        self.assertEqual(tuple(wm.puck_comp_raw.shape), (3, 2))
+        gamma_k, p_knee_k = wm._poroelastic_params()
+        self.assertTrue(bool(torch.all((gamma_k > 0.0) & (gamma_k < 0.065)).item()))
+        self.assertTrue(bool(torch.all((p_knee_k > 3.0) & (p_knee_k < 7.0)).item()))
+
+        with torch.no_grad():
+            wm.head_weight.zero_()
+            wm.head_bias.zero_()
+            wm.head_bias[:, 0] = 0.0    # neutral pressure residual
+            wm.head_bias[:, 1] = 0.5    # moderate alpha_ctrl (~0.62), alpha_q (~0.82)
+            wm.head_bias[:, 7] = -6.0   # tiny q_fill
+            wm.head_bias[:, 8] = 0.0    # neutral flow residual
+            wm.head_bias[:, 9] = -4.0   # small c_pass so Darcy dominates
+            wm.puck_w1_weight.zero_()
+            wm.puck_b1.zero_()
+            wm.puck_w2_weight.zero_()
+            wm.puck_b2.zero_()
+            wm.puck_b2[:, 0] = 4.0      # sigmoid(4) ~ 0.982 -> g_bev ~ base_g
+            wm.puck_b2[:, 2] = 4.0      # sigmoid(4) ~ 0.982 -> g_pump ~ base_g
+            wm.puck_comp_raw[:, 0] = 2.0  # strong compaction gamma ~ 0.057 / bar
+            wm.puck_comp_raw[:, 1] = 0.0  # P_knee = 5.0 bar
+
+            g0_med = torch.tensor([0.0], dtype=torch.float32)  # base_g = 1.0
+
+            # 2. Flow-Mode tracking & positive Darcy backpressure (1.5 vs 3.5 mL/s at open 10.5 bar ceiling)
+            #    on a medium-coarse puck (base_g = 1.35) where 3.5 mL/s is physically reachable below 10.5 bar.
+            g0_fm = torch.tensor([0.30], dtype=torch.float32)  # base_g ~ 1.35
+            def _make_fm(q_cmd: float, p_cap: float, steps: int = 36) -> torch.Tensor:
+                x = torch.zeros((1, steps, 14), dtype=torch.float32)
+                x[:, :, 0] = 0.10
+                x[:, :, 1] = p_cap / 10.0
+                x[:, :, 2] = q_cmd / 6.0
+                x[:, :, 3] = q_cmd / 6.0
+                x[:, :, 4] = 1.2   # 72 ml saturated
+                x[:, :, 6] = 1.0   # valve open
+                x[:, :, 8] = 1.0   # flow mode
+                return x
+
+            r_fm_lo = wm.rollout_autoregressive(_make_fm(1.5, 10.5), dt_s=0.25, prefix_steps=1, puck_log_g0=g0_fm)
+            r_fm_hi = wm.rollout_autoregressive(_make_fm(3.5, 10.5), dt_s=0.25, prefix_steps=1, puck_log_g0=g0_fm)
+            q_lo = float(r_fm_lo.pump_flow_ml_s[:, :, -12:].mean().item())
+            q_hi = float(r_fm_hi.pump_flow_ml_s[:, :, -12:].mean().item())
+            p_lo = float(r_fm_lo.pressure_bar[:, :, -12:].mean().item())
+            p_hi = float(r_fm_hi.pressure_bar[:, :, -12:].mean().item())
+            self.assertAlmostEqual(q_lo, 1.5, delta=0.35)
+            self.assertGreater(q_hi, q_lo + 1.2)
+            self.assertGreater(p_hi, p_lo + 3.5)
+
+            # 3. Flow-Mode active pressure ceiling caps BOTH pressure AND pump flow on a fine puck!
+            g0_fine = torch.tensor([-0.6], dtype=torch.float32)  # base_g ~ 0.55
+            r_fm_cap = wm.rollout_autoregressive(_make_fm(5.0, 4.5), dt_s=0.25, prefix_steps=1, puck_log_g0=g0_fine)
+            self.assertLess(float(r_fm_cap.pressure_bar.max().item()), 5.1)
+            self.assertLess(float(r_fm_cap.pump_flow_ml_s[:, :, -12:].mean().item()), 2.5)
+
+            # 4. Pressure-Mode low-P ceiling prevents upward overshoot even under hostile +3.0 raw dp_res,
+            #    while downward step-downs (9.0 -> 3.0 bar) decay smoothly without 1-tick teleportation.
+            wm.head_bias[:, 0] = 3.0    # max positive residual (+0.65 bar/tick)
+            x_pm_low = torch.zeros((1, 20, 14), dtype=torch.float32)
+            x_pm_low[:, :, 0] = 0.05
+            x_pm_low[:, :, 1] = 0.25    # 2.5 bar target
+            x_pm_low[:, :, 4] = 1.2
+            x_pm_low[:, :, 6] = 1.0
+            x_pm_low[:, :, 7] = 1.0
+            r_pm_low = wm.rollout_autoregressive(x_pm_low, dt_s=0.25, prefix_steps=1, puck_log_g0=g0_med)
+            self.assertLess(float(r_pm_low.pressure_bar.max().item()), 3.1)
+
+            wm.head_bias[:, 0] = 0.0
+            wm.head_bias[:, 1] = -2.0   # slow alpha_ctrl ~ 0.12
+            x_step_dn = torch.zeros((1, 16, 14), dtype=torch.float32)
+            x_step_dn[:, :, 0] = 0.90   # starts at 9.0 bar
+            x_step_dn[:, :, 1] = 0.30   # steps down to 3.0 bar
+            x_step_dn[:, :, 4] = 1.2
+            x_step_dn[:, :, 6] = 1.0
+            x_step_dn[:, :, 7] = 1.0
+            r_step_dn = wm.rollout_autoregressive(x_step_dn, dt_s=0.25, prefix_steps=1, puck_log_g0=g0_med)
+            # Tick 0 decays smoothly from 9.0 bar (does NOT teleport instantaneously to 3.35 bar!).
+            self.assertGreater(float(r_step_dn.pressure_bar[:, :, 0].mean().item()), 6.5)
+            self.assertLess(float(r_step_dn.pressure_bar[:, :, -1].mean().item()), float(r_step_dn.pressure_bar[:, :, 0].mean().item()))
+
+            # 4b. Unset Pressure-Mode target (Ptgt = 0.0, Qtgt = 2.5 mL/s, as logged in some Visualizer exports)
+            #     must NEVER collapse pressure to 0 bar; instead it follows Darcy p_eq_q!
+            wm.head_bias[:, 0] = 0.0
+            wm.head_bias[:, 1] = 0.5
+            x_unset_p = torch.zeros((1, 20, 14), dtype=torch.float32)
+            x_unset_p[:, :, 0] = 0.50   # starts at 5.0 bar
+            x_unset_p[:, :, 1] = 0.0    # Ptgt unset (0.0)
+            x_unset_p[:, :, 2] = 2.5 / 6.0
+            x_unset_p[:, :, 3] = 2.5 / 6.0
+            x_unset_p[:, :, 4] = 1.2
+            x_unset_p[:, :, 6] = 1.0
+            x_unset_p[:, :, 7] = 1.0
+            r_unset_p = wm.rollout_autoregressive(x_unset_p, dt_s=0.25, prefix_steps=1, puck_log_g0=g0_med)
+            self.assertGreater(float(r_unset_p.pressure_bar[:, :, -1].mean().item()), 4.0)
+
+            # 5. Poroelastic compaction hysteresis: same puck at 3.0 bar flows less after a 9.5 bar peak
+            #    than an uncompacted 3.0 bar shot, while worst-case gamma still keeps 3/6/9 bar monotonic!
+            wm.head_bias[:, 1] = 1.0
+            x_uncomp = torch.zeros((1, 24, 14), dtype=torch.float32)
+            x_uncomp[:, :, 0] = 0.30
+            x_uncomp[:, :, 1] = 0.30
+            x_uncomp[:, :, 4] = 1.2
+            x_uncomp[:, :, 6] = 1.0
+            x_uncomp[:, :, 7] = 1.0
+            x_comp = x_uncomp.clone()
+            x_comp[:, :8, 0] = 0.95
+            x_comp[:, :8, 1] = 0.95
+            r_uncomp = wm.rollout_autoregressive(x_uncomp, dt_s=0.25, prefix_steps=1, puck_log_g0=g0_med)
+            r_comp = wm.rollout_autoregressive(x_comp, dt_s=0.25, prefix_steps=1, puck_log_g0=g0_med)
+            self.assertLess(
+                float(r_comp.beverage_flow_g_s[:, :, -4:].mean().item()),
+                float(r_uncomp.beverage_flow_g_s[:, :, -4:].mean().item()) - 0.15,
+            )
+
+            wm.puck_comp_raw[:, 0] = 10.0   # worst-case upper bound gamma -> 0.065
+            wm.puck_comp_raw[:, 1] = -10.0  # worst-case lower bound P_knee -> 3.0 bar
+            sweep_q: list[float] = []
+            for p_bar in (3.0, 6.0, 9.0):
+                xs = x_uncomp.clone()
+                xs[:, :, 0] = p_bar / 10.0
+                xs[:, :, 1] = p_bar / 10.0
+                rs = wm.rollout_autoregressive(xs, dt_s=0.25, prefix_steps=1, puck_log_g0=g0_med)
+                sweep_q.append(float(rs.beverage_flow_g_s[:, :, -4:].mean().item()))
+            self.assertGreater(sweep_q[1], sweep_q[0])
+            self.assertGreater(sweep_q[2], sweep_q[1])
+
+        # 6. Exact bit-for-bit parity (< 1e-4) across forward(), rollout_autoregressive(), AND NeubayClosedLoopSimulator!
+        torch.manual_seed(42)
+        wm_rand = VectorizedHydraulicGRUEnsemble(
+            ensemble_size=3,
+            hidden_dim=16,
+            num_layers=1,
+            dual_limit_physics=True,
+            causal_puck_permeability=True,
+            puck_hidden_dim=8,
+            poroelastic_flow_physics=True,
+        ).eval()
+        ep_probe = parse_gaggimate_export_payload(
+            _make_gaggimate_v8_export(shot_id="v4_parity", with_scale=True, puck_conductance=0.95, steady_pressure_bar=7.5),
+            trust_weight=1.0,
+        )
+        t_probe = build_episode_tensors(ep_probe, mask_scale_inputs=True)
+        x_pr = torch.from_numpy(t_probe.inputs[:32]).unsqueeze(0)
+        g0_pr = torch.tensor([t_probe.puck_log_g0], dtype=torch.float32)
+        with torch.no_grad():
+            roll_pr = wm_rand.rollout_autoregressive(x_pr, dt_s=0.25, prefix_steps=4, mask_scale_inputs=True, puck_log_g0=g0_pr)
+            x_pf = x_pr.unsqueeze(0).expand(3, 1, 32, 14).clone()
+            x_pf[:, :, 4:, 0] = roll_pr.pressure_bar[:, :, 3:-1] / 10.0
+            x_pf[:, :, 4:, 2] = roll_pr.pump_flow_ml_s[:, :, 3:-1] / 6.0
+            wp_base = x_pr[:, 3, 4].view(1, 1, 1) * 60.0
+            wp_inc = torch.cumsum(roll_pr.pump_flow_ml_s[:, :, 3:-1] * 0.25, dim=2)
+            x_pf[:, :, 4:, 4] = torch.clamp((wp_base + wp_inc) / 60.0, 0.0, 8.5)
+            fp, fqp, fqb, *_ = wm_rand.forward(x_pf, dt_s=0.25, puck_log_g0=g0_pr)
+            self.assertLess(float(torch.max(torch.abs(fp - roll_pr.pressure_bar)).item()), 1e-5)
+            self.assertLess(float(torch.max(torch.abs(fqp - roll_pr.pump_flow_ml_s)).item()), 1e-5)
+            self.assertLess(float(torch.max(torch.abs(fqb - roll_pr.beverage_flow_g_s)).item()), 1e-5)
+
+        rew_art = _make_dummy_reward_artifact(emb_dim=8)
+        safety = PolicySafetyConfig()
+        obs_d = policy_obs_dim(8, dual_limit=True)
+        actor = RecurrentTanhGaussianActor(obs_d, rnn_hidden_dim=16, mlp_hidden_dim=16, dual_limit=True).eval()
+        sim = NeubayClosedLoopSimulator(wm_rand, rew_art, safety, device=torch.device("cpu"))
+        sp = BrewStylePrior.classic_9bar()
+        b_ctx = build_bean_taste_context(
+            rew_art, BeanPreferenceHistory.empty(), dose_in_g=18.0, target_yield_hint_g=36.0, style_prior=sp
+        )
+        ctx = PolicyShotContext("s_v4", "u1", ep_probe, BeanPreferenceHistory.empty(), 0.0, 36.0, b_ctx, 0.0, sp)
+        sim_out = sim.rollout_batch(
+            actor,
+            [ctx],
+            rng=np.random.default_rng(11),
+            deterministic=True,
+            seed_prefix_prob=0.0,
+            max_seed_prefix_steps=0,
+            fixed_member_indices=[1],
+            return_executed_actions=True,
+        )
+        # Replay exact commands emitted by NeubayClosedLoopSimulator through wm_rand.forward(x_sim) for member 1!
+        assert sim_out.commanded_pressures_bar is not None
+        assert sim_out.commanded_flows_ml_s is not None
+        assert sim_out.commanded_flow_modes is not None
+        obs0 = sim_out.episodes[0].obs
+        sim_steps = int(obs0.shape[0])
+        self.assertGreater(sim_steps, 4)
+        x_sim = torch.zeros((1, sim_steps, 14), dtype=torch.float32)
+        dose_norm = (float(ep_probe.dose_in_g or 18.0) - 18.0) / 4.0
+        for t_i in range(sim_steps):
+            mf_i = float(sim_out.commanded_flow_modes[0, t_i])
+            x_sim[0, t_i, 0] = float(obs0[t_i, 0])
+            x_sim[0, t_i, 1] = float(sim_out.commanded_pressures_bar[0, t_i]) / 10.0
+            x_sim[0, t_i, 2] = float(obs0[t_i, 1])
+            x_sim[0, t_i, 3] = float(sim_out.commanded_flows_ml_s[0, t_i]) / 6.0
+            x_sim[0, t_i, 4] = float(obs0[t_i, 4])
+            x_sim[0, t_i, 5] = float(obs0[t_i, 5])
+            x_sim[0, t_i, 6] = 1.0
+            x_sim[0, t_i, 7] = 1.0 - mf_i
+            x_sim[0, t_i, 8] = mf_i
+            x_sim[0, t_i, 12] = 1.0
+            x_sim[0, t_i, 13] = dose_norm
+        with torch.no_grad():
+            sp_all, sqp_all, sqb_all, *_ = wm_rand.forward(x_sim, dt_s=0.25, puck_log_g0=g0_pr)
+            # obs0[t + 1, {0, 1, 2}] holds the exact (P/10, Qp/6, Qb/4) produced by tick t!
+            sim_p = torch.from_numpy(obs0[1:, 0] * 10.0)
+            sim_qp = torch.from_numpy(obs0[1:, 1] * 6.0)
+            sim_qb = torch.from_numpy(obs0[1:, 2] * 4.0)
+            self.assertLess(float(torch.max(torch.abs(sp_all[1, 0, :-1] - sim_p)).item()), 1e-4)
+            self.assertLess(float(torch.max(torch.abs(sqp_all[1, 0, :-1] - sim_qp)).item()), 1e-4)
+            self.assertLess(float(torch.max(torch.abs(sqb_all[1, 0, :-1] - sim_qb)).item()), 1e-4)
+
+        # 7. select_members, checkpoint round-trip, zero-trust NaN rejection, and legacy v3 backward compatibility!
+        sliced = wm_rand.select_members([2, 0])
+        self.assertTrue(sliced.poroelastic_flow_physics)
+        self.assertLess(float(torch.max(torch.abs(sliced.puck_comp_raw[0] - wm_rand.puck_comp_raw[2])).item()), 1e-7)
+
+        v4_cfg = HydraulicWorldModelConfig(
+            hidden_dim=16,
+            ensemble_size=3,
+            dual_limit_physics=True,
+            causal_puck_permeability=True,
+            puck_hidden_dim=8,
+            poroelastic_flow_physics=True,
+            device="cpu",
+        )
+        ckpt_v4 = export_world_model_checkpoint(wm_rand, v4_cfg)
+        self.assertIn("puck_comp_raw", ckpt_v4["weights"])
+        reloaded_v4, reloaded_v4_cfg = load_world_model_checkpoint(ckpt_v4)
+        self.assertIsInstance(reloaded_v4, VectorizedHydraulicGRUEnsemble)
+        assert isinstance(reloaded_v4, VectorizedHydraulicGRUEnsemble)
+        self.assertTrue(reloaded_v4.poroelastic_flow_physics)
+        self.assertTrue(reloaded_v4_cfg.poroelastic_flow_physics)
+        self.assertLess(float(torch.max(torch.abs(reloaded_v4.puck_comp_raw - wm_rand.puck_comp_raw)).item()), 1e-7)
+
+        # Zero-trust: corrupt puck_comp_raw (NaN or bad shape) must raise ValueError!
+        bad_nan = dict(ckpt_v4)
+        bad_nan["weights"] = dict(ckpt_v4["weights"])
+        nan_arr = np.full((3, 2), np.nan, dtype="<f4")
+        bad_nan["weights"]["puck_comp_raw"] = {
+            "shape": [3, 2],
+            "dtype": "float32",
+            "b64": base64.b64encode(nan_arr.tobytes()).decode("ascii"),
+        }
+        with self.assertRaises(ValueError):
+            load_world_model_checkpoint(bad_nan)
+
+        bad_shape = dict(ckpt_v4)
+        bad_shape["weights"] = dict(ckpt_v4["weights"])
+        bad_shape["weights"]["puck_comp_raw"] = {
+            "shape": [3, 3],
+            "dtype": "float32",
+            "b64": base64.b64encode(np.zeros((3, 3), dtype="<f4").tobytes()).decode("ascii"),
+        }
+        with self.assertRaises(ValueError):
+            load_world_model_checkpoint(bad_shape)
+
+        # Legacy v3 checkpoint (no puck_comp_raw & no poroelastic_flow_physics in config) loads cleanly!
+        v3_cfg = HydraulicWorldModelConfig(
+            hidden_dim=16,
+            ensemble_size=2,
+            dual_limit_physics=True,
+            causal_puck_permeability=True,
+            puck_hidden_dim=8,
+            poroelastic_flow_physics=False,
+            device="cpu",
+        )
+        wm_v3 = VectorizedHydraulicGRUEnsemble(
+            ensemble_size=2,
+            hidden_dim=16,
+            num_layers=1,
+            dual_limit_physics=True,
+            causal_puck_permeability=True,
+            puck_hidden_dim=8,
+            poroelastic_flow_physics=False,
+        ).eval()
+        ckpt_v3 = export_world_model_checkpoint(wm_v3, v3_cfg)
+        self.assertNotIn("puck_comp_raw", ckpt_v3["weights"])
+        ckpt_v3["config"].pop("poroelastic_flow_physics", None)
+        reloaded_v3, reloaded_v3_cfg = load_world_model_checkpoint(ckpt_v3)
+        self.assertIsInstance(reloaded_v3, VectorizedHydraulicGRUEnsemble)
+        assert isinstance(reloaded_v3, VectorizedHydraulicGRUEnsemble)
+        self.assertFalse(reloaded_v3.poroelastic_flow_physics)
+        self.assertFalse(reloaded_v3_cfg.poroelastic_flow_physics)
+        self.assertFalse(hasattr(reloaded_v3, "puck_comp_raw"))
+        with torch.no_grad():
+            r_orig = wm_v3.rollout_autoregressive(x_pr, dt_s=0.25, prefix_steps=2, puck_log_g0=g0_pr)
+            r_rel = reloaded_v3.rollout_autoregressive(x_pr, dt_s=0.25, prefix_steps=2, puck_log_g0=g0_pr)
+            self.assertLess(float(torch.max(torch.abs(r_orig.pressure_bar - r_rel.pressure_bar)).item()), 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

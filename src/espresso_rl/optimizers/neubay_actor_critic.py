@@ -827,6 +827,14 @@ class NeubayClosedLoopSimulator:
         head_w = wm.head_weight.index_select(0, k_idx)    # (B, H_wm, 9 or 10)
         head_b = wm.head_bias.index_select(0, k_idx)      # (B, 9 or 10)
         use_causal_puck = bool(getattr(wm, "causal_puck_permeability", False))
+        use_poroelastic = bool(getattr(wm, "poroelastic_flow_physics", False))
+        if use_poroelastic:
+            gamma_all, p_knee_all = wm._poroelastic_params()
+            comp_gamma_b = gamma_all.index_select(0, k_idx)  # (B,)
+            comp_knee_b = p_knee_all.index_select(0, k_idx)  # (B,)
+        else:
+            comp_gamma_b = None
+            comp_knee_b = None
         if use_causal_puck:
             puck_w1 = wm.puck_w1_weight.index_select(0, k_idx)  # (B, 4, P_h)
             puck_b1 = wm.puck_b1.index_select(0, k_idx)         # (B, P_h)
@@ -970,6 +978,7 @@ class NeubayClosedLoopSimulator:
             pref_modes_t = torch.full((b,), STYLE_MODE_PRESSURE, device=dev, dtype=torch.int64)
 
         cur_p = seed_p_t[:, 0].clone()
+        cur_p_comp = torch.clamp(cur_p, min=0.0).clone()
         cur_qp = seed_qp_t[:, 0].clone()
         cur_qb = seed_qb_t[:, 0].clone()
         cur_w = seed_w_t[:, 0].clone()
@@ -1234,7 +1243,7 @@ class NeubayClosedLoopSimulator:
 
             raw_wm = torch.bmm(cur_h_wm.unsqueeze(1), head_w).squeeze(1) + head_b  # (B, 9 or 10)
             alpha_ctrl = torch.sigmoid(raw_wm[:, 1])
-            hs_gate = torch.exp(-wp_clamped * 0.05)
+            hs_gate = torch.exp(-wp_clamped * (0.08 if use_poroelastic else 0.05))
             if use_causal_puck:
                 assert puck_w1 is not None and puck_b1 is not None and puck_w2 is not None and puck_b2 is not None
                 assert g0_step_t is not None and base_g_t is not None
@@ -1249,44 +1258,74 @@ class NeubayClosedLoopSimulator:
                 g_pump = F.softplus(raw_wm[:, 2]) * g_scale
                 g_bev = F.softplus(raw_wm[:, 3]) * g_scale
             q_fill = F.softplus(raw_wm[:, 7]) * hs_gate
-            q_flow_ctrl = torch.clamp(cur_qp + alpha_ctrl * (cmd_q_wm - cur_qp) + raw_wm[:, 8] * 1.5, 0.0, 15.0)
             sat_gate = 1.0 - hs_gate
-            if wm.dual_limit_physics:
+            if use_poroelastic:
+                assert comp_gamma_b is not None and comp_knee_b is not None
+                if t > 0:
+                    cur_p_comp = torch.where(active, torch.maximum(0.992 * cur_p_comp, torch.clamp(cur_p, min=0.0)), cur_p_comp)
+                else:
+                    cur_p_comp = torch.clamp(cur_p, min=0.0)
+                comp_factor = torch.exp(-comp_gamma_b * F.softplus(cur_p_comp - comp_knee_b))
+                g_pump_eff = g_pump * comp_factor
+                g_bev_eff = g_bev * comp_factor
+
                 has_q_cap = (cmd_q_wm > 0.1).to(raw_wm.dtype)
-                has_p_cap = (cmd_p_wm > 0.1).to(raw_wm.dtype)
-                # Saturated Darcy flow-cap equilibrium pressure P_eq where g_pump * phi(P_eq) == Q_cap
-                y_cap = torch.clamp((cmd_q_wm + 0.25) / torch.clamp(g_pump, min=0.05), min=0.0, max=6.0)
-                p_eq_cap = torch.clamp(0.5 * (y_cap * y_cap + y_cap * torch.sqrt(y_cap * y_cap + 4.0)), 0.0, 15.0)
-                p_cap_eff = (1.0 - has_q_cap * sat_gate) * cmd_p_wm + (
-                    has_q_cap * sat_gate
-                ) * torch.minimum(cmd_p_wm, p_eq_cap)
-                p_free = torch.clamp(cur_p + (alpha_ctrl * mode_p_wm) * (p_cap_eff - cur_p) + raw_wm[:, 0] * 2.0, 0.0, 15.0)
-                next_p = torch.clamp(
-                    p_free - (mode_f_wm * has_p_cap) * F.softplus((p_free - cmd_p_wm) * 2.0) * 0.5,
+                has_p_cap_bool = cmd_p_wm > 0.1
+                has_p_cap = has_p_cap_bool.to(raw_wm.dtype)
+                q_puck_req = torch.clamp(cmd_q_wm - q_fill * 0.8, min=0.0)
+                y_q = torch.clamp(q_puck_req / torch.clamp(g_pump_eff, min=0.15), min=0.0, max=6.0)
+                p_eq_q = torch.clamp(0.5 * (y_q * y_q + y_q * torch.sqrt(y_q * y_q + 4.0)), 0.0, 15.0)
+
+                pm_ctrl = mode_p_wm * torch.clamp(has_p_cap + has_q_cap, 0.0, 1.0)
+                fm_ctrl = mode_f_wm
+                active_ctrl = torch.clamp(pm_ctrl + fm_ctrl, 0.0, 1.0)
+
+                q_cap_sat = has_q_cap * sat_gate
+                p_tgt_pm_with_p = (1.0 - q_cap_sat) * cmd_p_wm + q_cap_sat * torch.minimum(cmd_p_wm, p_eq_q)
+                p_flow_raw = sat_gate * p_eq_q
+                p_tgt_pm = torch.where(has_p_cap_bool, p_tgt_pm_with_p, p_flow_raw)
+                p_tgt_fm = torch.where(has_p_cap_bool, torch.minimum(p_flow_raw, cmd_p_wm), p_flow_raw)
+
+                raw_p_tanh = torch.tanh(raw_wm[:, 0])
+                p_tgt_fm_biased = torch.clamp(p_tgt_fm + 2.5 * raw_p_tanh, 0.0, 15.0)
+                p_step_pm = alpha_ctrl * (p_tgt_pm - cur_p) + 0.65 * raw_p_tanh
+                p_step_fm = (0.08 + 0.65 * alpha_ctrl) * (p_tgt_fm_biased - cur_p)
+                p_free = torch.clamp(
+                    cur_p + pm_ctrl * p_step_pm + fm_ctrl * p_step_fm + (1.0 - active_ctrl) * (2.0 * raw_p_tanh),
                     0.0,
                     15.0,
                 )
-            else:
-                next_p = torch.clamp(cur_p + (alpha_ctrl * mode_p_wm) * (cmd_p_wm - cur_p) + raw_wm[:, 0] * 2.0, 0.0, 15.0)
-            p_drive = next_p * torch.rsqrt(next_p + 1.0)
-            q_darcy_pump = g_pump * p_drive + q_fill
-            if wm.dual_limit_physics:
-                has_q_cap = (cmd_q_wm > 0.1).to(raw_wm.dtype)
+                ceil_gate = active_ctrl * has_p_cap
+                p_ceil = torch.maximum(cur_p, cmd_p_wm + 0.35)
+                next_p = torch.clamp(
+                    p_free - ceil_gate * F.softplus((p_free - p_ceil) * 3.0) * (1.0 / 3.0),
+                    0.0,
+                    15.0,
+                )
+
+                p_drive = next_p * torch.rsqrt(next_p + 1.0)
+                q_darcy_pump = g_pump_eff * p_drive + q_fill
                 q_darcy_pump = torch.clamp(
                     q_darcy_pump - has_q_cap * F.softplus((q_darcy_pump - cmd_q_wm) * 2.0) * 0.5,
                     0.0,
                     15.0,
                 )
-            else:
-                q_darcy_pump = torch.clamp(q_darcy_pump, 0.0, 15.0)
-            next_qp = (1.0 - mode_f_wm) * q_darcy_pump + mode_f_wm * q_flow_ctrl
-            if wm.dual_limit_physics:
+                alpha_q = 0.25 + 0.60 * torch.sigmoid(raw_wm[:, 1] + 1.0)
+                q_target_eff = torch.clamp(cmd_q_wm + 0.35 * torch.tanh(raw_wm[:, 8]), 0.0, 15.0)
+                q_flow_track = cur_qp + alpha_q * (q_target_eff - cur_qp)
+                p_ceil_drive = (cmd_p_wm + 0.5) * torch.rsqrt(cmd_p_wm + 1.5)
+                q_max_pceil = g_pump_eff * p_ceil_drive + q_fill + 0.15
+                q_flow_ctrl = torch.clamp(
+                    q_flow_track - (has_p_cap * sat_gate) * F.softplus((q_flow_track - q_max_pceil) * 2.5) * 0.4,
+                    0.0,
+                    15.0,
+                )
+                next_qp = (1.0 - mode_f_wm) * q_darcy_pump + mode_f_wm * q_flow_ctrl
+
                 non_p_mode = 1.0 - mode_p_wm
                 c_pass = torch.sigmoid(raw_wm[:, 9] - 1.5)
-                raw_qb = torch.clamp(g_bev * p_drive + non_p_mode * (c_pass * sat_gate * next_qp), 0.0, 15.0)
-                # Incompressible mass continuity: scale Darcy beverage flow when Pressure-Mode flow cap throttles
-                # pump flow, and cap saturated Q_bev <= 1.10 * Q_pump + transient decompression vent.
-                q_darcy_only = torch.clamp(torch.clamp(g_pump * p_drive, 0.0, 15.0), min=0.05)
+                raw_qb = torch.clamp(g_bev_eff * p_drive + non_p_mode * (c_pass * sat_gate * next_qp), 0.0, 15.0)
+                q_darcy_only = torch.clamp(torch.clamp(g_pump_eff * p_drive, 0.0, 15.0), min=0.05)
                 q_p_for_puck = torch.clamp(next_qp - q_fill * 0.5, min=0.0)
                 cap_scale = torch.clamp(q_p_for_puck / q_darcy_only, 0.0, 1.0)
                 pm_cap_gate = mode_p_wm * has_q_cap * sat_gate
@@ -1295,9 +1334,54 @@ class NeubayClosedLoopSimulator:
                 sat_max_qb = next_qp * 1.10 + 0.15 * dp_neg + 0.05
                 next_qb = torch.minimum(raw_qb * pm_scale, sat_max_qb)
             else:
-                next_qb = g_bev * p_drive
-                if use_causal_puck:
-                    next_qb = torch.clamp(next_qb, 0.0, 15.0)
+                q_flow_ctrl = torch.clamp(cur_qp + alpha_ctrl * (cmd_q_wm - cur_qp) + raw_wm[:, 8] * 1.5, 0.0, 15.0)
+                if wm.dual_limit_physics:
+                    has_q_cap = (cmd_q_wm > 0.1).to(raw_wm.dtype)
+                    has_p_cap = (cmd_p_wm > 0.1).to(raw_wm.dtype)
+                    # Saturated Darcy flow-cap equilibrium pressure P_eq where g_pump * phi(P_eq) == Q_cap
+                    y_cap = torch.clamp((cmd_q_wm + 0.25) / torch.clamp(g_pump, min=0.05), min=0.0, max=6.0)
+                    p_eq_cap = torch.clamp(0.5 * (y_cap * y_cap + y_cap * torch.sqrt(y_cap * y_cap + 4.0)), 0.0, 15.0)
+                    p_cap_eff = (1.0 - has_q_cap * sat_gate) * cmd_p_wm + (
+                        has_q_cap * sat_gate
+                    ) * torch.minimum(cmd_p_wm, p_eq_cap)
+                    p_free = torch.clamp(cur_p + (alpha_ctrl * mode_p_wm) * (p_cap_eff - cur_p) + raw_wm[:, 0] * 2.0, 0.0, 15.0)
+                    next_p = torch.clamp(
+                        p_free - (mode_f_wm * has_p_cap) * F.softplus((p_free - cmd_p_wm) * 2.0) * 0.5,
+                        0.0,
+                        15.0,
+                    )
+                else:
+                    next_p = torch.clamp(cur_p + (alpha_ctrl * mode_p_wm) * (cmd_p_wm - cur_p) + raw_wm[:, 0] * 2.0, 0.0, 15.0)
+                p_drive = next_p * torch.rsqrt(next_p + 1.0)
+                q_darcy_pump = g_pump * p_drive + q_fill
+                if wm.dual_limit_physics:
+                    has_q_cap = (cmd_q_wm > 0.1).to(raw_wm.dtype)
+                    q_darcy_pump = torch.clamp(
+                        q_darcy_pump - has_q_cap * F.softplus((q_darcy_pump - cmd_q_wm) * 2.0) * 0.5,
+                        0.0,
+                        15.0,
+                    )
+                else:
+                    q_darcy_pump = torch.clamp(q_darcy_pump, 0.0, 15.0)
+                next_qp = (1.0 - mode_f_wm) * q_darcy_pump + mode_f_wm * q_flow_ctrl
+                if wm.dual_limit_physics:
+                    non_p_mode = 1.0 - mode_p_wm
+                    c_pass = torch.sigmoid(raw_wm[:, 9] - 1.5)
+                    raw_qb = torch.clamp(g_bev * p_drive + non_p_mode * (c_pass * sat_gate * next_qp), 0.0, 15.0)
+                    # Incompressible mass continuity: scale Darcy beverage flow when Pressure-Mode flow cap throttles
+                    # pump flow, and cap saturated Q_bev <= 1.10 * Q_pump + transient decompression vent.
+                    q_darcy_only = torch.clamp(torch.clamp(g_pump * p_drive, 0.0, 15.0), min=0.05)
+                    q_p_for_puck = torch.clamp(next_qp - q_fill * 0.5, min=0.0)
+                    cap_scale = torch.clamp(q_p_for_puck / q_darcy_only, 0.0, 1.0)
+                    pm_cap_gate = mode_p_wm * has_q_cap * sat_gate
+                    pm_scale = (1.0 - pm_cap_gate) + pm_cap_gate * cap_scale
+                    dp_neg = torch.clamp(cur_p - next_p, min=0.0)
+                    sat_max_qb = next_qp * 1.10 + 0.15 * dp_neg + 0.05
+                    next_qb = torch.minimum(raw_qb * pm_scale, sat_max_qb)
+                else:
+                    next_qb = g_bev * p_drive
+                    if use_causal_puck:
+                        next_qb = torch.clamp(next_qb, 0.0, 15.0)
             next_w = cur_w + next_qb * dt_s
             next_wp = cur_wp + next_qp * dt_s
 
