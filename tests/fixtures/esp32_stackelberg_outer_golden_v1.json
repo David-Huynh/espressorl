@@ -23,16 +23,16 @@
       "std_log_g0": 0.22,
       "dose_g": 18.0,
       "point": {
-        "expected_reward": 0.39092719554901123,
-        "reward_std": 0.129983589053154,
-        "timeout_prob": 0.0038632971700280905,
-        "expected_duration_s": 33.05214309692383
+        "expected_reward": 0.3302420377731323,
+        "reward_std": 0.1453074812889099,
+        "timeout_prob": 0.002230438869446516,
+        "expected_duration_s": 33.19700622558594
       },
       "gauss_hermite": {
-        "expected_reward": 0.3046310481206539,
-        "reward_std": 0.1698326210424156,
-        "timeout_prob": 0.023049877440784385,
-        "expected_duration_s": 34.51226803357175
+        "expected_reward": 0.27097383421497245,
+        "reward_std": 0.17802678197710348,
+        "timeout_prob": 0.015221763247142247,
+        "expected_duration_s": 34.44988679842986
       }
     },
     {
@@ -51,16 +51,16 @@
       "std_log_g0": 0.3,
       "dose_g": 17.5,
       "point": {
-        "expected_reward": -1.0958963632583618,
-        "reward_std": 0.12439864873886108,
-        "timeout_prob": 0.0070281485095620155,
-        "expected_duration_s": 23.533794403076172
+        "expected_reward": -1.1925771236419678,
+        "reward_std": 0.12621314823627472,
+        "timeout_prob": 0.020794134587049484,
+        "expected_duration_s": 38.07146072387695
       },
       "gauss_hermite": {
-        "expected_reward": -1.0947805290981103,
-        "reward_std": 0.1252947456797775,
-        "timeout_prob": 0.007253520762293329,
-        "expected_duration_s": 23.71391239879347
+        "expected_reward": -1.1897250531671415,
+        "reward_std": 0.1273293537629779,
+        "timeout_prob": 0.021525976772832144,
+        "expected_duration_s": 38.143468362269935
       }
     },
     {
@@ -79,16 +79,16 @@
       "std_log_g0": 0.18,
       "dose_g": 19.0,
       "point": {
-        "expected_reward": -0.5659420490264893,
-        "reward_std": 0.22731059789657593,
-        "timeout_prob": 0.9388136863708496,
-        "expected_duration_s": 60.825103759765625
+        "expected_reward": -0.6986764669418335,
+        "reward_std": 0.2195836752653122,
+        "timeout_prob": 0.9633135795593262,
+        "expected_duration_s": 60.89704513549805
       },
       "gauss_hermite": {
-        "expected_reward": -0.559134876362345,
-        "reward_std": 0.30189104008958473,
-        "timeout_prob": 0.9042782116141672,
-        "expected_duration_s": 60.24092079164128
+        "expected_reward": -0.6870878486299858,
+        "reward_std": 0.3071431324082668,
+        "timeout_prob": 0.9214228841644584,
+        "expected_duration_s": 60.35095444083477
       }
     }
   ],
@@ -130,14 +130,14 @@
       ],
       "comparisons": [],
       "expected": {
-        "next_grind_step": 2.5,
+        "next_grind_step": 4.0,
         "next_dose_g": 17.0,
         "next_target_yield_g": 54.0,
         "kalman_theta0": -0.29881870781099323,
         "kalman_beta_g": 0.08,
         "kalman_beta_d": 0.075,
-        "predicted_log_g0": -0.023818707810993225,
-        "prior_mean": -1.0967118514132053,
+        "predicted_log_g0": 0.07618129218900675,
+        "prior_mean": -1.1085966766579898,
         "residual_mean": 0.0,
         "prep_outlier_count": 0
       }
@@ -226,8 +226,8 @@
         "kalman_beta_g": 0.1458716042955109,
         "kalman_beta_d": 0.07483783706167957,
         "predicted_log_g0": 0.12287106543424686,
-        "prior_mean": -0.195993146043153,
-        "residual_mean": 0.48394294027525303,
+        "prior_mean": -0.03308388477789588,
+        "residual_mean": 0.39848001730251675,
         "prep_outlier_count": 1
       }
     }
