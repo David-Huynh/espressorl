@@ -1226,6 +1226,82 @@ class NeubayActorCriticTests(unittest.TestCase):
         np.testing.assert_allclose(rb.commanded_pressures_bar[1, :t1], 10.5, atol=1e-5)
         np.testing.assert_allclose(rb.commanded_flow_modes[1, :t1], 1.0, atol=1e-5)
 
+    def test_fast_gru_td_lambda_and_critic_head_slicing_exact_parity(self) -> None:
+        from espresso_rl.optimizers.neubay_actor_critic import (
+            RecurrentPolicyEncoder,
+            VectorizedRedqCriticEnsemble,
+            compute_redq_td_lambda_targets,
+        )
+
+        torch.manual_seed(13)
+        # 1. RecurrentPolicyEncoder.forward_sequence (_VF.gru on CPU) matches step-by-step .step() & gradients!
+        enc = RecurrentPolicyEncoder(obs_dim=20, hidden_dim=16)
+        x = torch.randn((3, 18, 20), dtype=torch.float32, requires_grad=True)
+        h0 = torch.randn((3, 16), dtype=torch.float32)
+
+        enc.eval()
+        with torch.no_grad():
+            z_seq, h_last = enc.forward_sequence(x, h0)
+            h_cur = h0.clone()
+            step_outs = []
+            for t in range(x.shape[1]):
+                h_cur = enc.step(x[:, t, :], h_cur)
+                step_outs.append(h_cur)
+            z_step = torch.stack(step_outs, dim=1)
+            self.assertLess(float((z_seq - z_step).abs().max().item()), 1e-5)
+            self.assertLess(float((h_last - h_cur).abs().max().item()), 1e-5)
+
+        # Gradients match between forward_sequence and step-by-step recurrence.
+        enc.train()
+        x1 = x.detach().clone().requires_grad_(True)
+        z1, _ = enc.forward_sequence(x1, h0)
+        z1.sum().backward()
+        g_seq = x1.grad.detach().clone()  # type: ignore[union-attr]
+        enc.zero_grad(set_to_none=True)
+        x2 = x.detach().clone().requires_grad_(True)
+        h_cur = h0.clone()
+        outs_g = []
+        for t in range(x2.shape[1]):
+            h_cur = enc.step(x2[:, t, :], h_cur)
+            outs_g.append(h_cur)
+        torch.stack(outs_g, dim=1).sum().backward()
+        g_step = x2.grad.detach().clone()  # type: ignore[union-attr]
+        self.assertLess(float((g_seq - g_step).abs().max().item()), 1e-4)
+
+        # 2. Vectorized compute_redq_td_lambda_targets matches scalar backward recurrence on multi-done,
+        #    td_lambda=0.0, and terminal_bootstrap inputs!
+        rew = torch.randn((4, 25), dtype=torch.float32)
+        done = torch.zeros((4, 25), dtype=torch.float32)
+        done[:, 8] = 1.0
+        done[:, 17] = 1.0
+        done[:, 24] = 1.0
+        v_next = torch.randn((4, 25), dtype=torch.float32)
+        t_boot = torch.randn((4, 25), dtype=torch.float32)
+
+        for lam in (0.95, 0.0):
+            for tb in (None, t_boot):
+                got = compute_redq_td_lambda_targets(rew, done, v_next, gamma=0.995, td_lambda=lam, terminal_bootstrap=tb)
+                ref = torch.zeros_like(rew)
+                g_next = torch.zeros(4, dtype=torch.float32)
+                for t in range(24, -1, -1):
+                    nd = 1.0 - done[:, t]
+                    tv = done[:, t] * tb[:, t] if tb is not None else 0.0
+                    g_cur = rew[:, t] + tv + 0.995 * nd * ((1.0 - lam) * v_next[:, t] + lam * g_next)
+                    ref[:, t] = g_cur
+                    g_next = g_cur
+                self.assertLess(float((got - ref).abs().max().item()), 1e-5)
+
+        # 3. VectorizedRedqCriticEnsemble head_indices slicing matches full ensemble indexing!
+        critic = VectorizedRedqCriticEnsemble(obs_dim=20, rnn_hidden_dim=16, mlp_hidden_dim=16, ensemble_size=6).eval()
+        act = torch.randn((3, 18, 2), dtype=torch.float32)
+        sub_idx = torch.tensor([4, 1], dtype=torch.long)
+        with torch.no_grad():
+            q_full, z_full = critic.forward_sequence(x.detach(), act)
+            q_sub, z_sub = critic.forward_sequence(x.detach(), act, head_indices=sub_idx)
+            self.assertEqual(tuple(q_sub.shape), (2, 3, 18))
+            self.assertLess(float((q_sub - q_full.index_select(0, sub_idx)).abs().max().item()), 1e-5)
+            self.assertLess(float((z_sub - z_full).abs().max().item()), 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

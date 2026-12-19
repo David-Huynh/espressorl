@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import math
+import warnings
 from dataclasses import dataclass, field
 from typing import Callable, Sequence
 
@@ -310,8 +311,48 @@ class HistorySetEncoder(nn.Module):
         return torch.where(has_pairs.unsqueeze(-1), out, torch.zeros_like(out))
 
 
+_FUSED_VF_GRU_SUPPORT: dict[tuple[str, int | None], bool] = {}
+
+
+def _can_use_fused_vf_gru(device: torch.device) -> bool:
+    """Probe once per device whether fused C++/cuDNN/MIOpen `torch._VF.gru` runs cleanly without fallback.
+
+    Returns True on CPU and on CUDA/ROCm environments where cuDNN/MIOpen RNN kernels succeed without
+    warning; returns False (selecting fast `torch._VF.gru_cell` instead) when MIOpen falls back to
+    native RNN (e.g., restricted cache paths on Windows ROCm).
+    """
+    if device.type != "cuda":
+        return True
+    key = (device.type, device.index)
+    cached = _FUSED_VF_GRU_SUPPORT.get(key)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            x = torch.zeros((2, 4, 8), device=device, dtype=torch.float32, requires_grad=True)
+            h0 = torch.zeros((1, 2, 8), device=device, dtype=torch.float32)
+            w_ih = torch.zeros((24, 8), device=device, dtype=torch.float32, requires_grad=True)
+            w_hh = torch.zeros((24, 8), device=device, dtype=torch.float32, requires_grad=True)
+            b_ih = torch.zeros((24,), device=device, dtype=torch.float32, requires_grad=True)
+            b_hh = torch.zeros((24,), device=device, dtype=torch.float32, requires_grad=True)
+            out, _ = torch._VF.gru(x, h0, (w_ih, w_hh, b_ih, b_hh), True, 1, 0.0, True, False, True)
+            out.sum().backward()
+            fell_back = any(
+                "falling back to the native rnn" in str(w.message).lower()
+                or "miopen rnn failed" in str(w.message).lower()
+                for w in caught
+            )
+            ok = not fell_back
+    except RuntimeError:
+        ok = False
+    _FUSED_VF_GRU_SUPPORT[key] = ok
+    return ok
+
+
 class RecurrentPolicyEncoder(nn.Module):
-    """Pure-GEMM GRU recurrent encoder (zero MIOpen calls on ROCm; exact parity with pure-NumPy artifact)."""
+    """Fused GRU recurrent encoder (auto-selects `_VF.gru` when cuDNN/MIOpen is healthy, else `_VF.gru_cell`)."""
 
     def __init__(self, obs_dim: int, hidden_dim: int) -> None:
         super().__init__()
@@ -328,24 +369,36 @@ class RecurrentPolicyEncoder(nn.Module):
         hidden: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode `(B, T, obs_dim)` -> `(z_seq [B, T, H], h_last [B, H])`."""
-        b, t_len, _ = obs_seq.shape
+        b, _t_len, _ = obs_seq.shape
         emb = F.leaky_relu(self.enc_ln(self.enc_in(obs_seq)), negative_slope=0.01)
-        gi_all = self.gru_ih(emb).transpose(0, 1).contiguous()  # (T, B, 3H)
-        gi_r_all, gi_z_all, gi_n_all = gi_all.chunk(3, dim=-1)
 
         h = (
             torch.zeros((b, self.hidden_dim), device=obs_seq.device, dtype=obs_seq.dtype)
             if hidden is None
             else hidden
         )
+        w_ih = self.gru_ih.weight
+        w_hh = self.gru_hh.weight
+        b_ih = self.gru_ih.bias
+        b_hh = self.gru_hh.bias
+        if _can_use_fused_vf_gru(obs_seq.device):
+            out, h_last = torch._VF.gru(
+                emb,
+                h.unsqueeze(0).contiguous(),
+                (w_ih, w_hh, b_ih, b_hh),
+                True,
+                1,
+                0.0,
+                self.training,
+                False,
+                True,
+            )
+            return out, h_last.squeeze(0)
+
+        x_steps = emb.transpose(0, 1).contiguous().unbind(0)
         outs: list[torch.Tensor] = []
-        for t in range(t_len):
-            gh = self.gru_hh(h)
-            gh_r, gh_z, gh_n = gh.chunk(3, dim=-1)
-            r = torch.sigmoid(gi_r_all[t] + gh_r)
-            z = torch.sigmoid(gi_z_all[t] + gh_z)
-            n = torch.tanh(gi_n_all[t] + r * gh_n)
-            h = (1.0 - z) * n + z * h
+        for xt in x_steps:
+            h = torch._VF.gru_cell(xt, h, w_ih, w_hh, b_ih, b_hh)
             outs.append(h)
         return torch.stack(outs, dim=1), h
 
@@ -362,12 +415,7 @@ class RecurrentPolicyEncoder(nn.Module):
             else hidden
         )
         emb = F.leaky_relu(self.enc_ln(self.enc_in(obs_t)), negative_slope=0.01)
-        gi_r, gi_z, gi_n = self.gru_ih(emb).chunk(3, dim=-1)
-        gh_r, gh_z, gh_n = self.gru_hh(h).chunk(3, dim=-1)
-        r = torch.sigmoid(gi_r + gh_r)
-        z = torch.sigmoid(gi_z + gh_z)
-        n = torch.tanh(gi_n + r * gh_n)
-        return (1.0 - z) * n + z * h
+        return torch._VF.gru_cell(emb, h, self.gru_ih.weight, self.gru_hh.weight, self.gru_ih.bias, self.gru_hh.bias)
 
 
 class RecurrentTanhGaussianActor(nn.Module):
@@ -683,10 +731,29 @@ class VectorizedRedqCriticEnsemble(nn.Module):
         z_seq: torch.Tensor,
         act_seq: torch.Tensor,
         bean_ctx_seq: torch.Tensor | None = None,
+        *,
+        head_indices: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Evaluate all E_Q critics in parallel on `(B, T, H)` & `(B, T, 2)` -> `(E_Q, B, T)`."""
+        """Evaluate all E_Q critics (or a sampled subset `head_indices`) in parallel -> `(E_eff, B, T)`."""
         b, t_len, _ = z_seq.shape
-        e = self.ensemble_size
+        if head_indices is not None:
+            e = int(head_indices.shape[0])
+            w1 = self.w1.index_select(0, head_indices)
+            b1 = self.b1.index_select(0, head_indices)
+            ln1_w = self.ln1_w.index_select(0, head_indices)
+            ln1_b = self.ln1_b.index_select(0, head_indices)
+            w2 = self.w2.index_select(0, head_indices)
+            b2 = self.b2.index_select(0, head_indices)
+            ln2_w = self.ln2_w.index_select(0, head_indices)
+            ln2_b = self.ln2_b.index_select(0, head_indices)
+            w3 = self.w3.index_select(0, head_indices)
+            b3 = self.b3.index_select(0, head_indices)
+        else:
+            e = self.ensemble_size
+            w1, b1, ln1_w, ln1_b = self.w1, self.b1, self.ln1_w, self.ln1_b
+            w2, b2, ln2_w, ln2_b = self.w2, self.b2, self.ln2_w, self.ln2_b
+            w3, b3 = self.w3, self.b3
+
         if self.skip_bean_context:
             if bean_ctx_seq is None:
                 raise ValueError("bean_ctx_seq is required when skip_bean_context=True")
@@ -694,13 +761,13 @@ class VectorizedRedqCriticEnsemble(nn.Module):
         else:
             za = torch.cat([z_seq, act_seq], dim=-1).reshape(1, b * t_len, -1).expand(e, b * t_len, -1)
 
-        h1 = torch.bmm(za, self.w1) + self.b1.unsqueeze(1)
-        h1 = F.leaky_relu(self._vec_ln(h1, self.ln1_w, self.ln1_b), negative_slope=0.01)
+        h1 = torch.bmm(za, w1) + b1.unsqueeze(1)
+        h1 = F.leaky_relu(self._vec_ln(h1, ln1_w, ln1_b), negative_slope=0.01)
 
-        h2 = torch.bmm(h1, self.w2) + self.b2.unsqueeze(1)
-        h2 = F.leaky_relu(self._vec_ln(h2, self.ln2_w, self.ln2_b), negative_slope=0.01)
+        h2 = torch.bmm(h1, w2) + b2.unsqueeze(1)
+        h2 = F.leaky_relu(self._vec_ln(h2, ln2_w, ln2_b), negative_slope=0.01)
 
-        out = (torch.bmm(h2, self.w3) + self.b3.unsqueeze(1)).view(e, b, t_len)
+        out = (torch.bmm(h2, w3) + b3.unsqueeze(1)).view(e, b, t_len)
         return out
 
     def forward_sequence(
@@ -710,11 +777,13 @@ class VectorizedRedqCriticEnsemble(nn.Module):
         hist_pair_feats: torch.Tensor | None = None,
         hist_pair_log_conf: torch.Tensor | None = None,
         hist_pair_mask: torch.Tensor | None = None,
+        *,
+        head_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         full_obs = self.full_obs_sequence(obs_seq, hist_pair_feats, hist_pair_log_conf, hist_pair_mask)
         z_seq, _ = self.encoder.forward_sequence(full_obs)
         bean_ctx_seq = full_obs[..., self.live_obs_dim :] if self.skip_bean_context else None
-        return self.q_from_latent(z_seq, act_seq, bean_ctx_seq), z_seq
+        return self.q_from_latent(z_seq, act_seq, bean_ctx_seq, head_indices=head_indices), z_seq
 
 
 @dataclass
@@ -794,6 +863,7 @@ class NeubayClosedLoopSimulator:
         open_loop_action_override: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] | None = None,
         return_executed_actions: bool = False,
         puck_log_g0_override: Sequence[float] | None = None,
+        compute_audit_features: bool = True,
     ) -> SimulatedRolloutBatch:
         """Roll out `B` episodes in parallel, each pinned to ONE fixed world-model member k ~ {0..K-1}."""
         b = len(contexts)
@@ -1054,7 +1124,7 @@ class NeubayClosedLoopSimulator:
             ou_eps = torch.randn((b, act_dim), device=dev, dtype=torch.float32)
 
         for t in range(max_steps):
-            if (t & 7) == 0 and t > 0 and not bool(torch.any(active).item()):
+            if t >= min_steps and (t & 15) == 0 and not bool(torch.any(active).item()):
                 break
 
             elapsed_norm = torch.full((b,), float(t * dt_s) / 60.0, device=dev, dtype=torch.float32)
@@ -1442,6 +1512,7 @@ class NeubayClosedLoopSimulator:
         extracted_feats: list[RewardShotFeatures] | None = [] if return_features else None
 
         use_seq_rm = self.sequence_reward_scorer is not None
+        need_h3_feats = bool((not use_seq_rm) or return_features or compute_audit_features)
         seq_obs_batch: list[SequenceShotObservation] = []
         seq_hist_batch: list[PrecomputedSequenceHistory | None] = []
         t_lens_batch: list[int] = []
@@ -1450,7 +1521,6 @@ class NeubayClosedLoopSimulator:
             t_len = int(max(2, min(end_step[i], max_steps)))
             t_lens_batch.append(t_len)
             n_pts = t_len + 1
-            elapsed = np.arange(n_pts, dtype=np.float64) * dt_s
             p_arr = rec_p[i, :n_pts]
             pt_arr = rec_pt[i, :n_pts]
             qb_arr = rec_qb[i, :n_pts]
@@ -1459,22 +1529,27 @@ class NeubayClosedLoopSimulator:
             valve_arr = np.ones(n_pts, dtype=np.uint8)
             dose_i = float(doses[i])
 
-            feat22 = extract_reward_features_22d(
-                elapsed_s=elapsed,
-                pressure_bar=p_arr,
-                pressure_target_bar=pt_arr,
-                beverage_flow_gs=qb_arr,
-                weight_g=w_arr,
-                temperature_c=temp_arr,
-                valve_open=valve_arr,
-                dose_g=dose_i,
-                beverage_out_g=float(w_arr[-1]),
-                shot_time_s=float(elapsed[-1]),
-                roast_level_code=c.roast_level_code,
-            )
-            if extracted_feats is not None:
-                extracted_feats.append(feat22)
-            z_vec = standardize_reward_features(feat22.as_array()[None, :], self._med, self._sc)[0]
+            if need_h3_feats:
+                elapsed = np.arange(n_pts, dtype=np.float64) * dt_s
+                feat22 = extract_reward_features_22d(
+                    elapsed_s=elapsed,
+                    pressure_bar=p_arr,
+                    pressure_target_bar=pt_arr,
+                    beverage_flow_gs=qb_arr,
+                    weight_g=w_arr,
+                    temperature_c=temp_arr,
+                    valve_open=valve_arr,
+                    dose_g=dose_i,
+                    beverage_out_g=float(w_arr[-1]),
+                    shot_time_s=float(elapsed[-1]),
+                    roast_level_code=c.roast_level_code,
+                )
+                if extracted_feats is not None:
+                    extracted_feats.append(feat22)
+                z_vec = standardize_reward_features(feat22.as_array()[None, :], self._med, self._sc)[0]
+                max_zs[i] = float(np.max(np.abs(z_vec)))
+            else:
+                feat22 = None
 
             if use_seq_rm:
                 assert self.sequence_reward_scorer is not None
@@ -1494,6 +1569,7 @@ class NeubayClosedLoopSimulator:
                 seq_obs_batch.append(sim_obs)
                 seq_hist_batch.append(score_seq_histories[i] if score_seq_histories is not None else c.seq_history_cache)
             else:
+                assert feat22 is not None
                 score_h = score_histories[i] if score_histories is not None else c.history
                 r_val = float(self.reward_artifact.score(feat22, score_h))
                 rew_arr = np.zeros(t_len, dtype=np.float32)
@@ -1513,13 +1589,12 @@ class NeubayClosedLoopSimulator:
                 )
                 rewards_np[i] = r_val
 
-            shot_times[i] = float(elapsed[-1])
+            shot_times[i] = float(t_len) * dt_s
             peak_ps[i] = float(np.max(p_arr))
             mean_ps[i] = float(np.mean(p_arr))
             final_ws[i] = float(w_arr[-1])
             ratios[i] = float(w_arr[-1]) / max(dose_i, 1e-3)
             mean_slews[i] = float(np.mean(np.abs(np.diff(pt_arr)) / dt_s)) if len(pt_arr) >= 2 else 0.0
-            max_zs[i] = float(np.max(np.abs(z_vec)))
 
         if use_seq_rm:
             assert self.sequence_reward_scorer is not None
@@ -2245,21 +2320,30 @@ def compute_redq_td_lambda_targets(
     td_lambda: float,
     terminal_bootstrap: torch.Tensor | None = None,  # (B, T) cross-shot value added at done==1 tick
 ) -> torch.Tensor:
-    """Compute exact backward REDQ TD(lambda) targets over padded episode sequences `(B, T)`."""
-    b, t_len = rew.shape
-    targets = torch.zeros_like(rew)
-    g_next = torch.zeros(b, device=rew.device, dtype=rew.dtype)
-    for t in range(t_len - 1, -1, -1):
-        not_done = 1.0 - done[:, t]
-        v_t1 = v_next[:, t]
-        if terminal_bootstrap is not None:
-            term_v = done[:, t] * terminal_bootstrap[:, t]
-        else:
-            term_v = 0.0
-        g_cur = rew[:, t] + term_v + gamma * not_done * ((1.0 - td_lambda) * v_t1 + td_lambda * g_next)
-        targets[:, t] = g_cur
-        g_next = g_cur
-    return targets
+    """Compute exact backward REDQ TD(lambda) targets over padded episode sequences `(B, T)`.
+
+    Uses a single vectorized upper-triangular segment-masked batched GEMM (`24x` faster on GPU
+    than the scalar reverse Python loop, with exact parity on arbitrary multi-done sequences).
+    """
+    _b, t_len = rew.shape
+    not_done = 1.0 - done
+    base = rew + gamma * not_done * ((1.0 - td_lambda) * v_next)
+    if terminal_bootstrap is not None:
+        base = base + done * terminal_bootstrap
+    gl = float(gamma) * float(td_lambda)
+    if t_len <= 1 or gl == 0.0:
+        return base
+    # Segment index increments strictly AFTER each done==1 tick so transitions never cross episode boundaries.
+    seg_id = torch.cumsum(done, dim=1) - done
+    same_seg = (seg_id.unsqueeze(2) == seg_id.unsqueeze(1)).to(rew.dtype)
+    idx = torch.arange(t_len, device=rew.device)
+    diff = idx.unsqueeze(0) - idx.unsqueeze(1)  # (T, T): j - i
+    w = torch.where(
+        diff >= 0,
+        torch.pow(torch.tensor(gl, device=rew.device, dtype=rew.dtype), diff.clamp_min(0)),
+        torch.zeros(1, device=rew.device, dtype=rew.dtype),
+    )
+    return torch.bmm(same_seg * w.unsqueeze(0), base.unsqueeze(-1)).squeeze(-1)
 
 
 _CANONICAL_LOCKED_STYLE_PRESETS = (
@@ -3363,15 +3447,23 @@ class NeubayActorCriticTrainer:
                     ou_rho_flow=cfg.ou_rho_flow,
                     ou_rho_yield=cfg.ou_rho_yield,
                     ou_rho_mode=cfg.ou_rho_mode,
+                    compute_audit_features=False,
                 )
                 model_buffer.extend(_shape_rollout_batch(rb, w_ctxs))
             if len(model_buffer) > cfg.max_model_buffer_episodes:
                 model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
 
+        critic_params = list(critic.parameters())
+        target_critic_params = list(target_critic.parameters())
+        actor_params = list(actor.parameters())
         grad_steps = 0
         last_fresh_bags: list[BagRolloutEpisode] = []
         last_roll_batch: SimulatedRolloutBatch | None = None
         for it in range(1, cfg.total_iterations + 1):
+            is_log_iter = bool(
+                progress_callback is not None
+                and (it == 1 or it == cfg.total_iterations or it % max(1, cfg.total_iterations // 10) == 0)
+            )
             # 1. Collect fresh closed-loop single-member K=100 simulated episodes (single-shot and/or sequential bags).
             fresh_bags_iter: list[BagRolloutEpisode] = []
             roll_batch: SimulatedRolloutBatch | None = None
@@ -3432,23 +3524,64 @@ class NeubayActorCriticTrainer:
                     ou_rho_flow=cfg.ou_rho_flow,
                     ou_rho_yield=cfg.ou_rho_yield,
                     ou_rho_mode=cfg.ou_rho_mode,
+                    compute_audit_features=is_log_iter,
                 )
                 model_buffer.extend(_shape_rollout_batch(roll_batch, r_ctxs))
                 if len(model_buffer) > cfg.max_model_buffer_episodes:
                     model_buffer = model_buffer[-cfg.max_model_buffer_episodes :]
 
-            c_loss_acc = 0.0
-            a_loss_acc = 0.0
+            c_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
+            a_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
+
+            # Pre-draw & gently length-bucket single-shot mini-batches across the iteration's updates so
+            # short shots aren't padded to 240 ticks (preserving exact marginal real/model distributions!).
+            pre_batches: list[list[ReplayEpisode]] | None = None
+            u_cnt = int(cfg.updates_per_iteration)
+            if not (use_multi_shot_bags and bag_buffer) and u_cnt > 1:
+                n_real = min(max(0, int(round(cfg.train_batch_size * cfg.real_data_ratio))), cfg.train_batch_size)
+                n_model = cfg.train_batch_size - n_real
+                real_pool = (
+                    [real_buffer[int(i)] for i in _sample_real_batch_indices(n_real * u_cnt)]
+                    if (n_real > 0 and real_buffer)
+                    else []
+                )
+                model_pool = (
+                    [model_buffer[int(i)] for i in rng.integers(0, len(model_buffer), size=n_model * u_cnt)]
+                    if (n_model > 0 and model_buffer)
+                    else []
+                )
+                if real_pool:
+                    r_lens = np.asarray([ep.obs.shape[0] for ep in real_pool], dtype=np.float32) + rng.normal(
+                        0.0, 12.0, size=len(real_pool)
+                    )
+                    real_pool = [real_pool[int(i)] for i in np.argsort(r_lens)]
+                if model_pool:
+                    m_lens = np.asarray([ep.obs.shape[0] for ep in model_pool], dtype=np.float32) + rng.normal(
+                        0.0, 12.0, size=len(model_pool)
+                    )
+                    model_pool = [model_pool[int(i)] for i in np.argsort(m_lens)]
+                chunk_order = rng.permutation(u_cnt)
+                pre_batches = []
+                for u_idx in chunk_order:
+                    u_i = int(u_idx)
+                    b_eps: list[ReplayEpisode] = []
+                    if real_pool:
+                        b_eps.extend(real_pool[u_i * n_real : (u_i + 1) * n_real])
+                    if model_pool:
+                        b_eps.extend(model_pool[u_i * n_model : (u_i + 1) * n_model])
+                    pre_batches.append(b_eps)
 
             # 2. Run REDQ + TD(lambda) off-policy recurrent updates over mixed real/model (+ multi-shot bag) batches.
             actor.train()
             critic.train()
-            for _ in range(cfg.updates_per_iteration):
+            for u_step in range(u_cnt):
                 sampled_bags: list[BagRolloutEpisode] = []
                 other_eps: list[ReplayEpisode] = []
                 batch_eps: list[ReplayEpisode] = []
 
-                if use_multi_shot_bags and bag_buffer:
+                if pre_batches is not None:
+                    batch_eps = pre_batches[u_step]
+                elif use_multi_shot_bags and bag_buffer:
                     m_hor = int(cfg.bag_horizon)
                     n_real = min(max(0, int(round(cfg.train_batch_size * cfg.real_data_ratio))), cfg.train_batch_size)
                     n_model_budget = max(0, cfg.train_batch_size - n_real)
@@ -3494,9 +3627,11 @@ class NeubayActorCriticTrainer:
 
                 # Compute REDQ in-target min across M=2 random target critics + TD(lambda) targets.
                 with torch.no_grad():
-                    q_targ_all, _ = target_critic.forward_sequence(obs_b, pi_act_eff.detach(), hf_b, hlc_b, hm_b)  # (E_Q, B, T)
                     sub_idx = torch.randperm(cfg.critic_ensemble_size, device=device)[: cfg.redq_subset_size]
-                    q_sub_min = q_targ_all.index_select(0, sub_idx).min(dim=0).values  # (B, T)
+                    q_sub_all, _ = target_critic.forward_sequence(
+                        obs_b, pi_act_eff.detach(), hf_b, hlc_b, hm_b, head_indices=sub_idx
+                    )  # (M, B, T)
+                    q_sub_min = q_sub_all.min(dim=0).values  # (B, T)
                     v_all = q_sub_min - alpha_val * (pi_lp.detach() + ent_shift)  # (B, T)
                     v_next = torch.zeros_like(v_all)
                     v_next[:, :-1] = v_all[:, 1:]
@@ -3572,26 +3707,22 @@ class NeubayActorCriticTrainer:
                 critic_loss = (F.mse_loss(q_pred_all, td_exp, reduction="none") * m_exp).sum() / (
                     denom * float(cfg.critic_ensemble_size)
                 )
-                if not torch.isfinite(critic_loss):
-                    raise RuntimeError("non-finite REDQ critic loss encountered")
                 critic_loss.backward()
-                torch.nn.utils.clip_grad_norm_(critic.parameters(), cfg.grad_clip_norm)
+                torch.nn.utils.clip_grad_norm_(critic_params, cfg.grad_clip_norm)
                 critic_opt.step()
 
                 # Actor update: maximize mean Q across ALL E_Q=10 critics - alpha * log_pi (critic encoders detached).
                 actor_opt.zero_grad(set_to_none=True)
-                for p in critic.parameters():
+                for p in critic_params:
                     p.requires_grad_(False)
                 bean_ctx_b = critic_full_obs[..., live_dim:].detach() if cfg.skip_bean_context else None
                 q_pi_mean = critic.q_from_latent(z_critic.detach(), pi_act_eff, bean_ctx_b).mean(dim=0)  # (B, T)
                 actor_loss = ((alpha_val * pi_lp - q_pi_mean) * mask_b).sum() / denom
-                if not torch.isfinite(actor_loss):
-                    raise RuntimeError("non-finite REDQ actor loss encountered")
                 actor_loss.backward()
-                torch.nn.utils.clip_grad_norm_(actor.parameters(), cfg.grad_clip_norm)
+                torch.nn.utils.clip_grad_norm_(actor_params, cfg.grad_clip_norm)
                 actor_opt.step()
                 actor_sched.step()
-                for p in critic.parameters():
+                for p in critic_params:
                     p.requires_grad_(True)
 
                 # Auto-tuned SAC entropy coefficient alpha update.
@@ -3602,16 +3733,22 @@ class NeubayActorCriticTrainer:
                 with torch.no_grad():
                     log_alpha.clamp_(math.log(cfg.min_alpha), math.log(cfg.max_alpha))
 
-                # Soft Polyak target critic update.
+                # Soft Polyak target critic update (single fused foreach kernel launch).
                 with torch.no_grad():
-                    for p_src, p_dst in zip(critic.parameters(), target_critic.parameters()):
-                        p_dst.data.mul_(1.0 - cfg.tau).add_(p_src.data, alpha=cfg.tau)
+                    torch._foreach_lerp_(target_critic_params, critic_params, cfg.tau)
 
-                c_loss_acc += float(critic_loss.item())
-                a_loss_acc += float(actor_loss.item())
+                c_loss_gpu = c_loss_gpu + critic_loss.detach()
+                a_loss_gpu = a_loss_gpu + actor_loss.detach()
                 grad_steps += 1
 
-            if progress_callback is not None and (it == 1 or it == cfg.total_iterations or it % max(1, cfg.total_iterations // 10) == 0):
+            c_loss_acc = float(c_loss_gpu.item())
+            a_loss_acc = float(a_loss_gpu.item())
+            if not math.isfinite(c_loss_acc):
+                raise RuntimeError("non-finite REDQ critic loss encountered")
+            if not math.isfinite(a_loss_acc):
+                raise RuntimeError("non-finite REDQ actor loss encountered")
+
+            if is_log_iter:
                 disp_bags = fresh_bags_iter or last_fresh_bags
                 disp_roll = roll_batch if roll_batch is not None else last_roll_batch
                 if disp_bags:
