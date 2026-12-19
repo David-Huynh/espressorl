@@ -230,6 +230,11 @@ class WorldModelAuditReport:
     cf_flow_3bar_gs: float | None = None
     cf_flow_6bar_gs: float | None = None
     cf_flow_9bar_gs: float | None = None
+    flow_mode_cf_q_1_5_actual_ml_s: float | None = None
+    flow_mode_cf_q_3_5_actual_ml_s: float | None = None
+    flow_mode_cf_p_1_5_bar: float | None = None
+    flow_mode_cf_p_3_5_bar: float | None = None
+    flow_mode_cf_track_mae_ml_s: float | None = None
 
     @property
     def all_gates_passed(self) -> bool:
@@ -258,6 +263,11 @@ class WorldModelAuditReport:
             "cf_flow_3bar_gs": self.cf_flow_3bar_gs,
             "cf_flow_6bar_gs": self.cf_flow_6bar_gs,
             "cf_flow_9bar_gs": self.cf_flow_9bar_gs,
+            "flow_mode_cf_q_1_5_actual_ml_s": self.flow_mode_cf_q_1_5_actual_ml_s,
+            "flow_mode_cf_q_3_5_actual_ml_s": self.flow_mode_cf_q_3_5_actual_ml_s,
+            "flow_mode_cf_p_1_5_bar": self.flow_mode_cf_p_1_5_bar,
+            "flow_mode_cf_p_3_5_bar": self.flow_mode_cf_p_3_5_bar,
+            "flow_mode_cf_track_mae_ml_s": self.flow_mode_cf_track_mae_ml_s,
             "cpu_parity": self.cpu_parity.to_dict(),
             "gates": [g.to_dict() for g in self.gates],
         }
@@ -920,6 +930,13 @@ def evaluate_world_model_gates(
     cf_flow_3bar_gs: float | None = None,
     cf_flow_6bar_gs: float | None = None,
     cf_flow_9bar_gs: float | None = None,
+    low_pressure_command_peak_bar: float | None = None,
+    low_pressure_command_mean_bar: float | None = None,
+    flow_mode_cf_q_1_5_actual_ml_s: float | None = None,
+    flow_mode_cf_q_3_5_actual_ml_s: float | None = None,
+    flow_mode_cf_p_1_5_bar: float | None = None,
+    flow_mode_cf_p_3_5_bar: float | None = None,
+    flow_mode_cf_track_mae_ml_s: float | None = None,
 ) -> tuple[AuditGateResult, ...]:
     gates = [
         AuditGateResult("zero_nans", nan_count == 0, f"Non-finite rollout predictions = {nan_count} (must be 0)"),
@@ -984,7 +1001,281 @@ def evaluate_world_model_gates(
                 f"Worst SOUP pressure bias = {worst.pressure_bias_bar:+.3f} bar in {worst.regime_name} (target abs bias <= 0.75 bar)",
             )
         )
+    if low_pressure_command_peak_bar is not None and low_pressure_command_mean_bar is not None:
+        lp_pk = float(low_pressure_command_peak_bar)
+        lp_mn = float(low_pressure_command_mean_bar)
+        pm_ceil_ok = math.isfinite(lp_pk) and math.isfinite(lp_mn) and lp_pk <= 4.0 and lp_mn <= 3.3
+        gates.append(
+            AuditGateResult(
+                "pressure_mode_ceiling_tracking",
+                pm_ceil_ok,
+                f"Constant 2.5 bar Pressure-Mode tracking: peak = {lp_pk:.2f} bar (must be <= 4.00 bar), "
+                f"mean = {lp_mn:.2f} bar (must be <= 3.30 bar)",
+            )
+        )
+    if (
+        flow_mode_cf_q_1_5_actual_ml_s is not None
+        and flow_mode_cf_q_3_5_actual_ml_s is not None
+        and flow_mode_cf_p_1_5_bar is not None
+        and flow_mode_cf_p_3_5_bar is not None
+        and flow_mode_cf_track_mae_ml_s is not None
+    ):
+        q15 = float(flow_mode_cf_q_1_5_actual_ml_s)
+        q35 = float(flow_mode_cf_q_3_5_actual_ml_s)
+        p15 = float(flow_mode_cf_p_1_5_bar)
+        p35 = float(flow_mode_cf_p_3_5_bar)
+        tmae = float(flow_mode_cf_track_mae_ml_s)
+        fm_ok = (
+            all(math.isfinite(x) for x in (q15, q35, p15, p35, tmae))
+            and (q35 - q15 >= 0.75)
+            and (tmae <= 0.65)
+            and (p35 - p15 >= 0.75)
+        )
+        gates.append(
+            AuditGateResult(
+                "flow_mode_tracking_and_backpressure",
+                fm_ok,
+                f"Flow-Mode CF sweep (open 10.5b ceiling): 1.5 mL/s -> Q={q15:.2f} mL/s, P={p15:.2f}b; "
+                f"3.5 mL/s -> Q={q35:.2f} mL/s, P={p35:.2f}b | track MAE={tmae:.2f} mL/s "
+                f"(must satisfy dQ>=0.75, dP>=0.75b, MAE<=0.65)",
+            )
+        )
     return tuple(gates)
+
+
+@dataclass(frozen=True)
+class UnifiedStackelbergModeAudit:
+    """Single pump-mode result + deterministic release gates for the 7-journey Unified Stackelberg audit."""
+
+    control_mode: str
+    n_bags_per_journey: int
+    horizon: int
+    journeys: tuple[str, ...]
+    overall: dict[str, dict[str, float | int]]
+    metrics: tuple[dict[str, Any], ...]
+    journey_titles: dict[str, str]
+    gates: tuple[AuditGateResult, ...]
+
+    @property
+    def all_gates_passed(self) -> bool:
+        return all(g.passed for g in self.gates)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "control_mode": self.control_mode,
+            "all_gates_passed": self.all_gates_passed,
+            "n_bags_per_journey": int(self.n_bags_per_journey),
+            "horizon": int(self.horizon),
+            "journeys": list(self.journeys),
+            "journey_titles": dict(self.journey_titles),
+            "overall": self.overall,
+            "metrics": list(self.metrics),
+            "gates": [g.to_dict() for g in self.gates],
+        }
+
+
+@dataclass(frozen=True)
+class UnifiedStackelbergAuditReport:
+    """Multi-mode zero-history closed-loop audit report for UnifiedStackelbergController."""
+
+    modes: tuple[UnifiedStackelbergModeAudit, ...]
+    elapsed_s: float = 0.0
+
+    @property
+    def all_gates_passed(self) -> bool:
+        return bool(self.modes) and all(m.all_gates_passed for m in self.modes)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "kind": "unified_stackelberg_audit_v1",
+            "all_gates_passed": self.all_gates_passed,
+            "elapsed_s": float(self.elapsed_s),
+            "modes": [m.to_dict() for m in self.modes],
+        }
+
+
+def evaluate_unified_stackelberg_gates(
+    benchmark_report: dict[str, Any],
+    *,
+    control_mode: str = "adaptive",
+) -> tuple[AuditGateResult, ...]:
+    """Evaluate zero-trust closed-loop release gates on a 7-journey Unified Stackelberg benchmark report."""
+    mode_key = str(control_mode or "adaptive").strip().lower()
+    if mode_key not in ("adaptive", "pressure_only", "flow_only"):
+        raise ValueError(f"unsupported control_mode: {control_mode!r}")
+
+    overall_uni = benchmark_report.get("overall", {}).get("unified_stackelberg")
+    if not isinstance(overall_uni, dict):
+        raise ValueError("benchmark_report missing overall.unified_stackelberg")
+
+    uni_by_j: dict[str, dict[str, Any]] = {}
+    for row in benchmark_report.get("metrics", ()):
+        if isinstance(row, dict) and row.get("controller_id") == "unified_stackelberg":
+            uni_by_j[str(row["journey_id"])] = row
+
+    safety_v = int(overall_uni.get("total_safety_violations", 0))
+    conf_m = int(overall_uni.get("total_confounded_moves", 0))
+    to_rate = float(overall_uni.get("mean_timeout_rate", 100.0))
+    hw_moves = float(overall_uni.get("mean_hw_moves_per_bag", 99.0))
+    vs_cold = float(overall_uni.get("mean_cum12_gain_vs_cold", -99.0))
+    vs_curr = float(overall_uni.get("mean_cum12_gain_vs_current", -99.0))
+    h3_gain = float(overall_uni.get("mean_h3_v2_gain_vs_cold", -99.0))
+
+    gates: list[AuditGateResult] = [
+        AuditGateResult(
+            "zero_safety_violations",
+            safety_v == 0,
+            f"Hard safety & slew violations = {safety_v} (must be 0)",
+        ),
+        AuditGateResult(
+            "zero_confounded_moves",
+            conf_m == 0,
+            f"Confounded multi-axis moves = {conf_m} (must be 0)",
+        ),
+    ]
+
+    if mode_key == "adaptive":
+        gates.append(
+            AuditGateResult(
+                "beats_cold_and_current",
+                math.isfinite(vs_cold) and math.isfinite(vs_curr) and vs_cold >= 0.25 and vs_curr >= 0.20,
+                f"Overall Cum-12 gain vs Cold = {vs_cold:+.3f} (>= +0.25), vs Current = {vs_curr:+.3f} (>= +0.20)",
+            )
+        )
+        j_f2s = uni_by_j.get("fine_classic_to_soup")
+        j_s2c = uni_by_j.get("coarse_soup_to_classic9")
+        j_pl = uni_by_j.get("profile_locked_soup")
+        if j_f2s is not None and j_s2c is not None and j_pl is not None:
+            f2s_gain = float(j_f2s["cum12_gain_vs_cold"])
+            s2c_gain = float(j_s2c["cum12_gain_vs_cold"])
+            s2c_lg = float(j_s2c["mean_final_log_g0"])
+            s2c_p = float(j_s2c["mean_final_peak_p"])
+            pl_hit = float(j_pl["pct_target_shots_9_12"])
+            bi_ok = (
+                f2s_gain >= 0.50
+                and s2c_gain >= 0.50
+                and s2c_lg < 0.0
+                and s2c_p >= 6.0
+                and pl_hit >= 80.0
+            )
+            gates.append(
+                AuditGateResult(
+                    "bidirectional_soup_classic_reach",
+                    bi_ok,
+                    f"Fine->SOUP vsCold={f2s_gain:+.2f} (>=+0.50) | CoarseSOUP->Classic9 vsCold={s2c_gain:+.2f} (>=+0.50), "
+                    f"final lg={s2c_lg:+.2f} (<0), P={s2c_p:.1f}b (>=6.0b) | ProfileLocked SOUP S9-12 hit={pl_hit:.1f}% (>=80%)",
+                )
+            )
+        gates.append(
+            AuditGateResult(
+                "low_timeout_and_hw_efficiency",
+                to_rate <= 5.0 and hw_moves <= 4.0,
+                f"Mean timeout rate = {to_rate:.1f}% (<= 5.0%), HW moves/bag = {hw_moves:.2f} (<= 4.00)",
+            )
+        )
+        gates.append(
+            AuditGateResult(
+                "cross_family_h3_non_negative",
+                math.isfinite(h3_gain) and h3_gain >= -0.05,
+                f"Cross-family H3-v2 S9-12 gain vs Cold = {h3_gain:+.4f} (must be >= -0.0500)",
+            )
+        )
+    elif mode_key == "pressure_only":
+        gates.append(
+            AuditGateResult(
+                "low_timeout_and_hw_efficiency",
+                to_rate <= 8.0 and hw_moves <= 4.5,
+                f"Mean timeout rate = {to_rate:.1f}% (<= 8.0%), HW moves/bag = {hw_moves:.2f} (<= 4.50)",
+            )
+        )
+        j_c9 = uni_by_j.get("too_coarse_to_classic9")
+        j_rist = uni_by_j.get("fine_classic_to_ristretto")
+        if j_c9 is not None and j_rist is not None:
+            c9_gain = float(j_c9["cum12_gain_vs_cold"])
+            rist_hit = float(j_rist["pct_target_shots_9_12"])
+            gates.append(
+                AuditGateResult(
+                    "pressure_only_high_pressure_reach",
+                    c9_gain >= 0.80 and rist_hit >= 30.0,
+                    f"Too-Coarse->Classic9 vsCold={c9_gain:+.2f} (>=+0.80) | Fine->Ristretto S9-12 hit={rist_hit:.1f}% (>=30%)",
+                )
+            )
+    else:  # flow_only
+        gates.append(
+            AuditGateResult(
+                "low_timeout_and_hw_efficiency",
+                to_rate <= 8.0 and hw_moves <= 4.5,
+                f"Mean timeout rate = {to_rate:.1f}% (<= 8.0%), HW moves/bag = {hw_moves:.2f} (<= 4.50)",
+            )
+        )
+        j_f2s = uni_by_j.get("fine_classic_to_soup")
+        j_pl = uni_by_j.get("profile_locked_soup")
+        if j_f2s is not None and j_pl is not None:
+            f2s_hit = float(j_f2s["pct_target_shots_9_12"])
+            pl_hit = float(j_pl["pct_target_shots_9_12"])
+            gates.append(
+                AuditGateResult(
+                    "flow_only_soup_reach",
+                    f2s_hit >= 30.0 and pl_hit >= 80.0,
+                    f"Fine->SOUP S9-12 hit={f2s_hit:.1f}% (>=30%) | ProfileLocked SOUP S9-12 hit={pl_hit:.1f}% (>=80%)",
+                )
+            )
+        j_c9 = uni_by_j.get("too_coarse_to_classic9")
+        if j_c9 is not None:
+            c9_p = float(j_c9["mean_final_peak_p"])
+            gates.append(
+                AuditGateResult(
+                    "flow_only_high_pressure_capability",
+                    c9_p >= 6.0,
+                    f"Flow-Only Too-Coarse->Classic9 final peak P = {c9_p:.1f} bar (must reach >= 6.0 bar; catches WM Flow-Mode under-commanding)",
+                )
+            )
+    return tuple(gates)
+
+
+def format_unified_stackelberg_audit_markdown(report: UnifiedStackelbergAuditReport) -> str:
+    """Format multi-mode Unified Stackelberg closed-loop audit results into Markdown."""
+    status = "PASS" if report.all_gates_passed else "FAIL"
+    lines = [
+        f"# Unified Stackelberg 7-Journey Zero-History Audit — **{status}**",
+        "",
+        f"- Modes audited: **{', '.join(m.control_mode for m in report.modes)}** | Runtime: `{report.elapsed_s:.1f}s`",
+    ]
+    for mode_rep in report.modes:
+        m_status = "PASS" if mode_rep.all_gates_passed else "FAIL"
+        u = mode_rep.overall["unified_stackelberg"]
+        c = mode_rep.overall["cold_static"]
+        lines.extend(
+            [
+                "",
+                f"## Pump Mode `{mode_rep.control_mode}` — **{m_status}** (`{len(mode_rep.journeys)}` journeys x `{mode_rep.n_bags_per_journey}` bags x `{mode_rep.horizon}` shots, `H_0 = empty`)",
+                "",
+                "| Controller | Cum-12 | vs Cold | vs Current | S9-12 | Best-12 | H3-v2 Δ | % Hit (S9-12) | HW Moves | TO % | Safety | Confounded |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+                f"| `cold_static` | {c['mean_cum12_utility']:+.4f} | +0.0000 | {c['mean_cum12_gain_vs_current']:+.4f} | {c['mean_shots_9_12_utility']:+.4f} | {c['mean_best12_utility']:+.4f} | +0.0000 | {c['mean_pct_target_shots_9_12']:5.1f}% | {c['mean_hw_moves_per_bag']:4.2f} | {c['mean_timeout_rate']:4.1f}% | {c['total_safety_violations']} | {c['total_confounded_moves']} |",
+                f"| `unified_stackelberg` | **{u['mean_cum12_utility']:+.4f}** | **{u['mean_cum12_gain_vs_cold']:+.4f}** | **{u['mean_cum12_gain_vs_current']:+.4f}** | **{u['mean_shots_9_12_utility']:+.4f}** | {u['mean_best12_utility']:+.4f} | {u['mean_h3_v2_gain_vs_cold']:+.4f} | **{u['mean_pct_target_shots_9_12']:5.1f}%** | {u['mean_hw_moves_per_bag']:4.2f} | {u['mean_timeout_rate']:4.1f}% | {u['total_safety_violations']} | {u['total_confounded_moves']} |",
+                "",
+                "| Journey (`unified_stackelberg`) | Cum-12 (vs Cold) | S9-12 | % Hit S9-12 (Any) | Final `lg / P / R / FM` | HW Moves | TO % |",
+                "| :--- | ---: | ---: | ---: | :--- | ---: | ---: |",
+            ]
+        )
+        for jid in mode_rep.journeys:
+            title = mode_rep.journey_titles.get(jid, jid)
+            row = next(
+                (r for r in mode_rep.metrics if r["journey_id"] == jid and r["controller_id"] == "unified_stackelberg"),
+                None,
+            )
+            if row is None:
+                continue
+            fstr = f"{row['mean_final_log_g0']:+.2f} / {row['mean_final_peak_p']:.1f}b / {row['mean_final_ratio']:.2f}x / {100.0 * row['mean_final_flow_frac']:.0f}%"
+            lines.append(
+                f"| {title} | {row['cum12_mean_utility']:+.3f} ({row['cum12_gain_vs_cold']:+.3f}) | "
+                f"{row['shots_9_12_utility']:+.3f} | {row['pct_target_shots_9_12']:4.1f}% ({row['pct_target_any']:4.1f}%) | "
+                f"`{fstr}` | {row['mean_hw_moves_per_bag']:.2f} | {row['timeout_rate']:.1f}% |"
+            )
+        lines.append("")
+        lines.extend(_fmt_gates(mode_rep.gates))
+    return "\n".join(lines)
 
 
 def _append_archetype_reward_gates(
@@ -1437,6 +1728,22 @@ def format_world_model_audit_markdown(report: WorldModelAuditReport) -> str:
                 f"`Simulated Peak = {report.low_pressure_command_peak_bar:.2f} bar`, `Simulated Mean = {report.low_pressure_command_mean_bar:.2f} bar`"
             ]
             if report.low_pressure_command_peak_bar is not None and report.low_pressure_command_mean_bar is not None
+            else []
+        ),
+        *(
+            [
+                f"- Flow-Mode counterfactual sweep (open `10.5 bar` ceiling): "
+                f"`1.5 mL/s -> Q={report.flow_mode_cf_q_1_5_actual_ml_s:.2f} mL/s, P={report.flow_mode_cf_p_1_5_bar:.2f} bar` -> "
+                f"`3.5 mL/s -> Q={report.flow_mode_cf_q_3_5_actual_ml_s:.2f} mL/s, P={report.flow_mode_cf_p_3_5_bar:.2f} bar` "
+                f"(unconstrained tracking `MAE = {report.flow_mode_cf_track_mae_ml_s:.2f} mL/s`)"
+            ]
+            if (
+                report.flow_mode_cf_q_1_5_actual_ml_s is not None
+                and report.flow_mode_cf_q_3_5_actual_ml_s is not None
+                and report.flow_mode_cf_p_1_5_bar is not None
+                and report.flow_mode_cf_p_3_5_bar is not None
+                and report.flow_mode_cf_track_mae_ml_s is not None
+            )
             else []
         ),
         f"- CPU Deployment Parity: `{cp.artifact_bytes / 1e6:.2f} MB` file | `{cp.load_ms:.1f} ms` load time | `{cp.inference_ms:.1f} ms` ({cp.inference_unit})",

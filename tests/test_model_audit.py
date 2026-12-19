@@ -34,16 +34,20 @@ from espresso_rl.domain.model_audit import (
     LatentManifoldAuditReport,
     LocalPreferenceOverrideCheck,
     StyleResponseRow,
+    UnifiedStackelbergAuditReport,
+    UnifiedStackelbergModeAudit,
     WarmCausalAblation,
     WorldModelRegimeBucket,
     classify_latent_manifold_verdict,
     classify_shot_archetype,
     evaluate_neubay_policy_gates,
     evaluate_preference_reward_gates,
+    evaluate_unified_stackelberg_gates,
     evaluate_world_model_gates,
     format_neubay_policy_audit_markdown,
     format_preference_reward_audit_markdown,
     format_sequence_reward_audit_markdown,
+    format_unified_stackelberg_audit_markdown,
     format_world_model_audit_markdown,
 )
 from espresso_rl.domain.neubay_policy import (
@@ -894,6 +898,221 @@ class ModelAuditTests(unittest.TestCase):
                     node.module.startswith(forbidden_prefixes),
                     f"Forbidden import from {node.module!r} in domain/model_audit.py",
                 )
+
+    def test_wm_mode_fidelity_gates_catch_shot200_and_pressure_overshoot(self) -> None:
+        cp_ok = CpuParityAudit(
+            artifact_bytes=100_000,
+            load_ms=5.0,
+            inference_ms=25.0,
+            inference_unit="100-model rollout",
+            max_abs_diff_vs_pytorch=1e-6,
+        )
+        # 1. Shot-200 Flow-Mode bug (Q ignores tf=1.5 vs 3.5; P stays flat ~6.5 bar) + Pressure-Mode 2.5 bar overshoot (peak=5.9b) MUST FAIL!
+        gates_buggy = {
+            g.name: g
+            for g in evaluate_world_model_gates(
+                nan_count=0,
+                rollout_pressure_rmse_bar=1.1,
+                rollout_ci95_coverage=0.95,
+                counterfactual_dp_bar=-2.6,
+                cpu_parity=cp_ok,
+                low_pressure_command_peak_bar=5.95,
+                low_pressure_command_mean_bar=4.05,
+                flow_mode_cf_q_1_5_actual_ml_s=2.40,
+                flow_mode_cf_q_3_5_actual_ml_s=2.75,
+                flow_mode_cf_p_1_5_bar=6.40,
+                flow_mode_cf_p_3_5_bar=6.70,
+                flow_mode_cf_track_mae_ml_s=0.92,
+            )
+        }
+        self.assertFalse(gates_buggy["pressure_mode_ceiling_tracking"].passed)
+        self.assertFalse(gates_buggy["flow_mode_tracking_and_backpressure"].passed)
+
+        # 2. Physically faithful WM (2.5b holds <= 3.1b; Flow Mode tracks 1.5 -> 3.5 mL/s and raises P by +3.0b) MUST PASS!
+        gates_clean = {
+            g.name: g
+            for g in evaluate_world_model_gates(
+                nan_count=0,
+                rollout_pressure_rmse_bar=1.1,
+                rollout_ci95_coverage=0.95,
+                counterfactual_dp_bar=-2.6,
+                cpu_parity=cp_ok,
+                low_pressure_command_peak_bar=3.10,
+                low_pressure_command_mean_bar=2.45,
+                flow_mode_cf_q_1_5_actual_ml_s=1.55,
+                flow_mode_cf_q_3_5_actual_ml_s=3.35,
+                flow_mode_cf_p_1_5_bar=2.30,
+                flow_mode_cf_p_3_5_bar=6.10,
+                flow_mode_cf_track_mae_ml_s=0.22,
+            )
+        }
+        self.assertTrue(gates_clean["pressure_mode_ceiling_tracking"].passed)
+        self.assertTrue(gates_clean["flow_mode_tracking_and_backpressure"].passed)
+
+    def test_unified_stackelberg_audit_gates_and_markdown(self) -> None:
+        def _mk_report(*, s2c_gain: float, s2c_lg: float, s2c_p: float, safety_v: int = 0, conf_m: int = 0, c9_p: float = 7.2) -> dict:
+            return {
+                "n_bags_per_journey": 16,
+                "horizon": 12,
+                "journeys": [
+                    "fine_classic_to_soup",
+                    "coarse_soup_to_classic9",
+                    "fine_classic_to_ristretto",
+                    "too_coarse_to_classic9",
+                    "profile_locked_soup",
+                ],
+                "journey_titles": {
+                    "fine_classic_to_soup": "1. Fine Classic -> SOUP",
+                    "coarse_soup_to_classic9": "7. Coarse SOUP -> Classic 9-Bar",
+                    "fine_classic_to_ristretto": "2. Fine Classic -> Ristretto",
+                    "too_coarse_to_classic9": "4. Too-Coarse -> Classic 9-Bar",
+                    "profile_locked_soup": "5. Profile-Locked SOUP",
+                },
+                "overall": {
+                    "cold_static": {
+                        "mean_cum12_utility": -0.93,
+                        "mean_cum12_gain_vs_cold": 0.0,
+                        "mean_cum12_gain_vs_current": -0.04,
+                        "mean_shots_9_12_utility": -0.97,
+                        "mean_best12_utility": -0.77,
+                        "mean_h3_v2_gain_vs_cold": 0.0,
+                        "mean_pct_target_shots_9_12": 7.6,
+                        "mean_hw_moves_per_bag": 0.0,
+                        "mean_timeout_rate": 7.1,
+                        "total_safety_violations": 0,
+                        "total_confounded_moves": 0,
+                    },
+                    "unified_stackelberg": {
+                        "mean_cum12_utility": -0.38,
+                        "mean_cum12_gain_vs_cold": 0.55,
+                        "mean_cum12_gain_vs_current": 0.51,
+                        "mean_shots_9_12_utility": -0.17,
+                        "mean_best12_utility": 0.14,
+                        "mean_h3_v2_gain_vs_cold": 0.056,
+                        "mean_pct_target_shots_9_12": 37.5,
+                        "mean_hw_moves_per_bag": 2.11,
+                        "mean_timeout_rate": 0.6,
+                        "total_safety_violations": safety_v,
+                        "total_confounded_moves": conf_m,
+                    },
+                },
+                "metrics": [
+                    {
+                        "journey_id": "fine_classic_to_soup",
+                        "controller_id": "unified_stackelberg",
+                        "cum12_mean_utility": -0.95,
+                        "cum12_gain_vs_cold": 1.05,
+                        "shots_9_12_utility": -0.58,
+                        "pct_target_shots_9_12": 35.0,
+                        "pct_target_any": 50.0,
+                        "mean_final_log_g0": 0.10,
+                        "mean_final_peak_p": 4.8,
+                        "mean_final_ratio": 2.95,
+                        "mean_final_flow_frac": 0.40,
+                        "mean_hw_moves_per_bag": 1.6,
+                        "timeout_rate": 0.0,
+                    },
+                    {
+                        "journey_id": "coarse_soup_to_classic9",
+                        "controller_id": "unified_stackelberg",
+                        "cum12_mean_utility": -0.72,
+                        "cum12_gain_vs_cold": s2c_gain,
+                        "shots_9_12_utility": -0.28,
+                        "pct_target_shots_9_12": 28.1,
+                        "pct_target_any": 43.8,
+                        "mean_final_log_g0": s2c_lg,
+                        "mean_final_peak_p": s2c_p,
+                        "mean_final_ratio": 2.15,
+                        "mean_final_flow_frac": 0.13,
+                        "mean_hw_moves_per_bag": 3.06,
+                        "timeout_rate": 1.6,
+                    },
+                    {
+                        "journey_id": "fine_classic_to_ristretto",
+                        "controller_id": "unified_stackelberg",
+                        "cum12_mean_utility": -0.23,
+                        "cum12_gain_vs_cold": 0.07,
+                        "shots_9_12_utility": 0.05,
+                        "pct_target_shots_9_12": 52.0,
+                        "pct_target_any": 87.5,
+                        "mean_final_log_g0": -0.39,
+                        "mean_final_peak_p": 7.7,
+                        "mean_final_ratio": 1.61,
+                        "mean_final_flow_frac": 0.0,
+                        "mean_hw_moves_per_bag": 0.62,
+                        "timeout_rate": 0.5,
+                    },
+                    {
+                        "journey_id": "too_coarse_to_classic9",
+                        "controller_id": "unified_stackelberg",
+                        "cum12_mean_utility": -0.20,
+                        "cum12_gain_vs_cold": 1.65,
+                        "shots_9_12_utility": -0.02,
+                        "pct_target_shots_9_12": 18.8,
+                        "pct_target_any": 87.5,
+                        "mean_final_log_g0": -0.18,
+                        "mean_final_peak_p": c9_p,
+                        "mean_final_ratio": 2.12,
+                        "mean_final_flow_frac": 0.12,
+                        "mean_hw_moves_per_bag": 2.62,
+                        "timeout_rate": 0.0,
+                    },
+                    {
+                        "journey_id": "profile_locked_soup",
+                        "controller_id": "unified_stackelberg",
+                        "cum12_mean_utility": 0.31,
+                        "cum12_gain_vs_cold": 0.50,
+                        "shots_9_12_utility": 0.35,
+                        "pct_target_shots_9_12": 100.0,
+                        "pct_target_any": 100.0,
+                        "mean_final_log_g0": 0.74,
+                        "mean_final_peak_p": 2.4,
+                        "mean_final_ratio": 3.16,
+                        "mean_final_flow_frac": 1.0,
+                        "mean_hw_moves_per_bag": 3.19,
+                        "timeout_rate": 2.1,
+                    },
+                ],
+            }
+
+        # 1. Healthy 7-journey adaptive report passes all gates and renders clean Markdown!
+        rep_ok = _mk_report(s2c_gain=1.12, s2c_lg=-0.33, s2c_p=7.1)
+        g_ok = evaluate_unified_stackelberg_gates(rep_ok, control_mode="adaptive")
+        self.assertTrue(all(g.passed for g in g_ok), [g for g in g_ok if not g.passed])
+        mode_aud = UnifiedStackelbergModeAudit(
+            control_mode="adaptive",
+            n_bags_per_journey=16,
+            horizon=12,
+            journeys=tuple(rep_ok["journeys"]),
+            overall=rep_ok["overall"],
+            metrics=tuple(rep_ok["metrics"]),
+            journey_titles=rep_ok["journey_titles"],
+            gates=g_ok,
+        )
+        full_rep = UnifiedStackelbergAuditReport(modes=(mode_aud,), elapsed_s=12.5)
+        self.assertTrue(full_rep.all_gates_passed)
+        md = format_unified_stackelberg_audit_markdown(full_rep)
+        self.assertIn("Unified Stackelberg 7-Journey Zero-History Audit", md)
+        self.assertIn("bidirectional_soup_classic_reach", md)
+
+        # 2. One-way broken Coarse SOUP -> Classic regression + safety/confounding violations MUST FAIL!
+        rep_bad = _mk_report(s2c_gain=0.04, s2c_lg=+0.67, s2c_p=2.3, safety_v=1, conf_m=2)
+        g_bad = {g.name: g for g in evaluate_unified_stackelberg_gates(rep_bad, control_mode="adaptive")}
+        self.assertFalse(g_bad["bidirectional_soup_classic_reach"].passed)
+        self.assertFalse(g_bad["zero_safety_violations"].passed)
+        self.assertFalse(g_bad["zero_confounded_moves"].passed)
+
+        # 3. Flow-Only high-pressure collapse (2.9 bar < 6.0 bar) caught by flow_only_high_pressure_capability!
+        rep_flow_lowp = _mk_report(s2c_gain=1.12, s2c_lg=-0.33, s2c_p=7.1, c9_p=2.9)
+        g_fl = {g.name: g for g in evaluate_unified_stackelberg_gates(rep_flow_lowp, control_mode="flow_only")}
+        self.assertTrue(g_fl["flow_only_soup_reach"].passed)
+        self.assertFalse(g_fl["flow_only_high_pressure_capability"].passed)
+
+        # 4. Invalid mode / missing keys rejected cleanly.
+        with self.assertRaises(ValueError):
+            evaluate_unified_stackelberg_gates(rep_ok, control_mode="bogus_mode")
+        with self.assertRaises(ValueError):
+            evaluate_unified_stackelberg_gates({}, control_mode="adaptive")
 
 
 if __name__ == "__main__":

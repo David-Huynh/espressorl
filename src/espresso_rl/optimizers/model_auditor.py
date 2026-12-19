@@ -30,6 +30,8 @@ from espresso_rl.domain.model_audit import (
     SequencePreferenceRewardAuditReport,
     SequentialBagRow,
     StyleResponseRow,
+    UnifiedStackelbergAuditReport,
+    UnifiedStackelbergModeAudit,
     WarmCausalAblation,
     WorldModelAuditReport,
     WorldModelHorizonBucket,
@@ -39,6 +41,7 @@ from espresso_rl.domain.model_audit import (
     evaluate_neubay_policy_gates,
     evaluate_preference_reward_gates,
     evaluate_sequence_reward_gates,
+    evaluate_unified_stackelberg_gates,
     evaluate_world_model_gates,
 )
 from espresso_rl.domain.neubay_policy import (
@@ -395,12 +398,17 @@ def audit_world_model(
                 )
             )
 
-    # Constant 2.5 bar Pressure-Mode command tracking & fixed-puck 3/6/9 bar Darcy sweep (from shot start).
+    # Constant 2.5 bar Pressure-Mode command tracking, 3/6/9 bar Darcy sweep, and Flow-Mode 1.5/3.5 mL/s sweep.
     low_cmd_peak: float | None = None
     low_cmd_mean: float | None = None
     cf_flow_3bar: float | None = None
     cf_flow_6bar: float | None = None
     cf_flow_9bar: float | None = None
+    fm_cf_q_1_5: float | None = None
+    fm_cf_q_3_5: float | None = None
+    fm_cf_p_1_5: float | None = None
+    fm_cf_p_3_5: float | None = None
+    fm_cf_track_mae: float | None = None
     probe_tensors = tensors[: min(64, len(tensors))]
     if probe_tensors:
         x_lp, _y_lp, _sm_lp, vm_lp, _l_lp, _tw_lp, _ty_lp, _to_lp, g0_lp = _collate_padded_batch(
@@ -438,6 +446,33 @@ def audit_world_model(
                 qb_sw = roll_sw.beverage_flow_g_s.mean(dim=0)
                 sweep_flows.append(float(qb_sw[steady_sw].mean().item()))
             cf_flow_3bar, cf_flow_6bar, cf_flow_9bar = sweep_flows
+
+            # Fixed-puck Flow-Mode counterfactual sweep at 1.5 vs 3.5 mL/s (open 10.5 bar pressure ceiling):
+            # verifies pump flow actually tracks Q_cmd AND higher flow develops higher Darcy backpressure!
+            x_base_fm = x_lp.clone()
+            x_base_fm[..., 1] = 1.05   # open 10.5 bar pressure safety ceiling
+            x_base_fm[..., 6] = 1.0    # valve open
+            x_base_fm[..., 7] = 0.0    # not pressure mode
+            x_base_fm[..., 8] = 1.0    # flow mode
+            fm_q_means: list[float] = []
+            fm_p_means: list[float] = []
+            fm_err_terms: list[float] = []
+            for q_cmd in (1.5, 3.5):
+                x_fm = x_base_fm.clone()
+                x_fm[..., 3] = float(q_cmd) / 6.0
+                roll_fm = wm.rollout_autoregressive(
+                    x_fm, dt_s=0.25, prefix_steps=0, mask_scale_inputs=True, puck_log_g0=g0_lp
+                )
+                qp_fm = roll_fm.pump_flow_ml_s.mean(dim=0)
+                p_fm = roll_fm.pressure_bar.mean(dim=0)
+                fm_q_means.append(float(qp_fm[steady_sw].mean().item()))
+                fm_p_means.append(float(p_fm[steady_sw].mean().item()))
+                unclamped = steady_sw & (p_fm < 9.5)
+                track_mask = unclamped if bool(unclamped.any().item()) else steady_sw
+                fm_err_terms.append(float(torch.abs(qp_fm[track_mask] - float(q_cmd)).mean().item()))
+            fm_cf_q_1_5, fm_cf_q_3_5 = fm_q_means
+            fm_cf_p_1_5, fm_cf_p_3_5 = fm_p_means
+            fm_cf_track_mae = float(np.mean(fm_err_terms))
 
     # Measure CPU NAS rollout latency (median of 3 warm runs across all K members on CPU).
     wm_cpu = copy.deepcopy(wm).to(torch.device("cpu")).eval()
@@ -479,6 +514,13 @@ def audit_world_model(
         cf_flow_3bar_gs=cf_flow_3bar,
         cf_flow_6bar_gs=cf_flow_6bar,
         cf_flow_9bar_gs=cf_flow_9bar,
+        low_pressure_command_peak_bar=low_cmd_peak,
+        low_pressure_command_mean_bar=low_cmd_mean,
+        flow_mode_cf_q_1_5_actual_ml_s=fm_cf_q_1_5,
+        flow_mode_cf_q_3_5_actual_ml_s=fm_cf_q_3_5,
+        flow_mode_cf_p_1_5_bar=fm_cf_p_1_5,
+        flow_mode_cf_p_3_5_bar=fm_cf_p_3_5,
+        flow_mode_cf_track_mae_ml_s=fm_cf_track_mae,
     )
     return WorldModelAuditReport(
         ensemble_size=wm.ensemble_size,
@@ -500,6 +542,11 @@ def audit_world_model(
         cf_flow_3bar_gs=cf_flow_3bar,
         cf_flow_6bar_gs=cf_flow_6bar,
         cf_flow_9bar_gs=cf_flow_9bar,
+        flow_mode_cf_q_1_5_actual_ml_s=fm_cf_q_1_5,
+        flow_mode_cf_q_3_5_actual_ml_s=fm_cf_q_3_5,
+        flow_mode_cf_p_1_5_bar=fm_cf_p_1_5,
+        flow_mode_cf_p_3_5_bar=fm_cf_p_3_5,
+        flow_mode_cf_track_mae_ml_s=fm_cf_track_mae,
         cpu_parity=cpu_parity,
         gates=gates,
     )
@@ -2885,4 +2932,64 @@ def audit_sequence_preference_reward(
         gates=gates,
         local_override_checks=tuple(override_checks),
         archetype_competence=archetype_comp,
+    )
+
+
+def audit_unified_stackelberg(
+    *,
+    world_model: VectorizedHydraulicGRUEnsemble,
+    actor_artifact: NeubayActorArtifact,
+    seq_reward: SequencePreferenceRewardEnsembleArtifact,
+    h3_reward: PreferenceRewardArtifact,
+    follower_value: object,
+    eval_contexts: Sequence[PolicyShotContext],
+    control_modes: Sequence[str] = ("adaptive",),
+    n_bags_per_journey: int = 12,
+    horizon: int = 12,
+    device: str = "auto",
+    seed: int = 23,
+    verbose: bool = False,
+) -> UnifiedStackelbergAuditReport:
+    """Run the 7-journey zero-history Unified Stackelberg benchmark across requested pump modes and evaluate gates."""
+    from espresso_rl.domain.stackelberg_follower_value import FollowerValueSurfaceArtifact
+    from espresso_rl.optimizers.unified_stackelberg_benchmark import run_unified_stackelberg_benchmark
+
+    if not isinstance(follower_value, FollowerValueSurfaceArtifact):
+        raise ValueError("follower_value must be a FollowerValueSurfaceArtifact")
+    t0 = time.perf_counter()
+    dev_str = str(resolve_torch_device(device))
+    mode_audits: list[UnifiedStackelbergModeAudit] = []
+    for raw_mode in control_modes:
+        mode_key = str(raw_mode or "adaptive").strip().lower()
+        override = None if mode_key == "adaptive" else mode_key
+        rep = run_unified_stackelberg_benchmark(
+            world_model=world_model,
+            actor_artifact=actor_artifact,
+            seq_reward=seq_reward,
+            h3_reward=h3_reward,
+            follower_value=follower_value,
+            eval_contexts=eval_contexts,
+            n_bags_per_journey=int(n_bags_per_journey),
+            horizon=int(horizon),
+            control_mode_override=override,
+            device=dev_str,
+            seed=int(seed),
+            verbose=verbose,
+        )
+        gates = evaluate_unified_stackelberg_gates(rep, control_mode=mode_key)
+        mode_audits.append(
+            UnifiedStackelbergModeAudit(
+                control_mode=mode_key,
+                n_bags_per_journey=int(rep["n_bags_per_journey"]),
+                horizon=int(rep["horizon"]),
+                journeys=tuple(rep["journeys"]),
+                overall=rep["overall"],
+                metrics=tuple(rep["metrics"]),
+                journey_titles=dict(rep["journey_titles"]),
+                gates=gates,
+            )
+        )
+    return UnifiedStackelbergAuditReport(
+        modes=tuple(mode_audits),
+        elapsed_s=round(time.perf_counter() - t0, 2),
     )

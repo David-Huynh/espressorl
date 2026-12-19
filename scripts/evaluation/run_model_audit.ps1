@@ -9,8 +9,12 @@
 param(
     [string]$WorldModel = "",
     [string]$RewardModel = "",
+    [string]$SequenceReward = "",
     [string]$Policy = "",
     [switch]$All,
+    [switch]$UnifiedBenchmark,
+    [string]$UnifiedModes = "adaptive",
+    [int]$UnifiedBags = 12,
     [switch]$RunH3Cv,
     [switch]$ActorOwnsYield,
     [switch]$StrictGates,
@@ -37,17 +41,23 @@ function Resolve-RepoPath([string]$p) {
 $auditArgs = @(
     (Join-Path $PSScriptRoot "audit_models.py"),
     "--hydraulic-cache", (Join-Path $RepoRoot "data\cache\hydraulic_corpus_v1.npz"),
-    "--rated-cache", (Join-Path $RepoRoot "data\cache\rated_preference_corpus_v1.npz"),
+    "--rated-cache", (Join-Path $RepoRoot "data\cache\rated_preference_corpus_v2.npz"),
     "--device", $Device
 )
 if ($All) {
     $auditArgs += "--all"
+}
+if ($UnifiedBenchmark) {
+    $auditArgs += @("--unified-benchmark", "--unified-modes", $UnifiedModes, "--unified-bags", "$UnifiedBags")
 }
 if (-not [string]::IsNullOrWhiteSpace($WorldModel)) {
     $auditArgs += @("--world-model", (Resolve-RepoPath $WorldModel))
 }
 if (-not [string]::IsNullOrWhiteSpace($RewardModel)) {
     $auditArgs += @("--reward-model", (Resolve-RepoPath $RewardModel))
+}
+if (-not [string]::IsNullOrWhiteSpace($SequenceReward)) {
+    $auditArgs += @("--sequence-reward", (Resolve-RepoPath $SequenceReward))
 }
 if (-not [string]::IsNullOrWhiteSpace($Policy)) {
     $auditArgs += @("--policy", (Resolve-RepoPath $Policy))

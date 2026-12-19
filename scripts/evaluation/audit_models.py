@@ -35,10 +35,12 @@ from espresso_rl.domain.model_audit import (
     format_neubay_policy_audit_markdown,
     format_preference_reward_audit_markdown,
     format_sequence_reward_audit_markdown,
+    format_unified_stackelberg_audit_markdown,
     format_world_model_audit_markdown,
 )
 from espresso_rl.domain.neubay_policy import HISTORY_ENCODER_SEQUENCE_A3
 from espresso_rl.domain.preference_reward import PreferenceRewardEvalMetrics
+from espresso_rl.domain.stackelberg_follower_value import FollowerValueSurfaceArtifact
 from espresso_rl.optimizers.hydraulic_world_model_trainer import (
     VectorizedHydraulicGRUEnsemble,
     load_world_model_checkpoint,
@@ -47,6 +49,7 @@ from espresso_rl.optimizers.model_auditor import (
     audit_neubay_policy,
     audit_preference_reward,
     audit_sequence_preference_reward,
+    audit_unified_stackelberg,
     audit_world_model,
 )
 from espresso_rl.optimizers.preference_reward_trainer import PreferenceRewardConfig
@@ -118,6 +121,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--sequence-lcb-beta", type=float, default=None, help="Optional LCB beta override for A3 scoring.")
     parser.add_argument("--skip-disturbance", action="store_true", help="Skip mid-shot channeling/choke disturbance rejection audit.")
     parser.add_argument("--skip-manifold", action="store_true", help="Skip 4-signal L2-Cond base_emb latent manifold & mass-conservation audit.")
+    parser.add_argument("--unified-benchmark", action="store_true", help="Run the 7-journey zero-history bidirectional Unified Stackelberg closed-loop audit.")
+    parser.add_argument("--unified-modes", type=str, default="adaptive", help="Comma-separated pump modes for --unified-benchmark (e.g. adaptive or adaptive,pressure_only,flow_only).")
+    parser.add_argument("--unified-bags", type=int, default=12, help="Number of bags per journey for --unified-benchmark.")
+    parser.add_argument("--follower-value", type=Path, default=None, help="Path to follower_value_v10.json for --unified-benchmark.")
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--strict-gates", action="store_true", help="Exit with code 2 if any release gate fails.")
@@ -156,8 +163,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
 
-    if wm_path is None and rew_path is None and seq_rew_path is None and pol_path is None:
-        parser.error("specify at least one of --world-model, --reward-model, --sequence-reward, --policy, or --all")
+    if wm_path is None and rew_path is None and seq_rew_path is None and pol_path is None and not args.unified_benchmark:
+        parser.error("specify at least one of --world-model, --reward-model, --sequence-reward, --policy, --unified-benchmark, or --all")
 
     verify_sha = not args.no_verify_checksum
     all_passed = True
@@ -260,6 +267,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print()
         all_passed = all_passed and seq_report.all_gates_passed
 
+    loaded_pol_art = None
+    eval_ctxs_cache = None
     if pol_path is not None:
         # Policy audit requires world model and H3 reward model (default to standard production paths if not passed).
         wm_for_pol_path = wm_path or _first_existing(
@@ -286,6 +295,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         load_ms = (time.perf_counter() - t0) * 1000.0
         if pol_art is None:
             raise FileNotFoundError(f"policy artifact not found: {pol_path}")
+        loaded_pol_art = pol_art
 
         use_seq_enc = pol_art.history_encoder_type == HISTORY_ENCODER_SEQUENCE_A3
         if loaded_seq_rew is None and use_seq_enc:
@@ -316,6 +326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             seed=args.seed,
         )
         tr_ctxs, eval_ctxs = split_contexts_by_user(contexts, eval_user_fraction=0.15, seed=args.seed)
+        eval_ctxs_cache = eval_ctxs
         pol_report = audit_neubay_policy(
             pol_art,
             loaded_wm,
@@ -342,6 +353,86 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(md)
         print()
         all_passed = all_passed and pol_report.all_gates_passed
+
+    if args.unified_benchmark:
+        wm_u_path = wm_path or _first_existing(
+            (
+                repo_root / "data/models/hydraulic_world_model_k100_v3.json",
+                repo_root / "data/models/hydraulic_world_model_k100_v2.json",
+            )
+        )
+        rew_u_path = rew_path or (repo_root / "data/models/preference_reward_h3_v2.json")
+        seq_u_path = seq_rew_path or _first_existing(
+            (
+                repo_root / "data/models/sequence_reward_tcn_v10_k5.json",
+                repo_root / "data/models/sequence_reward_rbrl_k5.json",
+            )
+        )
+        pol_u_path = pol_path or _first_existing(
+            (
+                repo_root / "data/models/neubay_actor_v10.json",
+                repo_root / "data/models/neubay_actor_v9_single.json",
+            )
+        )
+        fv_u_path = args.follower_value or (repo_root / "data/models/follower_value_v10.json")
+        if loaded_wm is None:
+            raw_wm = FileHydraulicWorldModelStore(wm_u_path).load_checkpoint()
+            if raw_wm is None:
+                raise FileNotFoundError(f"world model not found: {wm_u_path}")
+            loaded_wm, _ = load_world_model_checkpoint(raw_wm, device=args.device)
+            if not isinstance(loaded_wm, VectorizedHydraulicGRUEnsemble):
+                raise ValueError("unified benchmark audit requires a v2 VectorizedHydraulicGRUEnsemble")
+        if loaded_rew is None:
+            loaded_rew = FilePreferenceRewardStore(rew_u_path).load_artifact()
+            if loaded_rew is None:
+                raise FileNotFoundError(f"reward artifact not found: {rew_u_path}")
+        if loaded_seq_rew is None:
+            loaded_seq_rew = FileSequencePreferenceRewardStore(seq_u_path).load_ensemble()
+            if loaded_seq_rew is None:
+                raise FileNotFoundError(f"sequence reward artifact not found: {seq_u_path}")
+        if loaded_pol_art is None:
+            loaded_pol_art = FileNeubayPolicyStore(pol_u_path).load_artifact()
+            if loaded_pol_art is None:
+                raise FileNotFoundError(f"policy artifact not found: {pol_u_path}")
+        if not fv_u_path.is_file():
+            raise FileNotFoundError(f"follower value surface not found: {fv_u_path}")
+        fv_art = FollowerValueSurfaceArtifact.from_dict(json.loads(fv_u_path.read_text(encoding="utf-8")))
+        if eval_ctxs_cache is None:
+            eps_u = _get_episodes()
+            r_shots_u, r_pairs_u = _get_rated()
+            ctxs_u = build_policy_shot_contexts(
+                episodes=eps_u,
+                rated_shots=r_shots_u,
+                preference_pairs=r_pairs_u,
+                reward_artifact=loaded_rew,
+                actor_owns_yield=True,
+                dual_limit=loaded_pol_art.dual_limit,
+                history_encoding_mode=loaded_pol_art.history_encoding_mode,
+                sequence_reward_ensemble=loaded_seq_rew,
+                use_sequence_history_encoder=True,
+                device=args.device,
+                seed=args.seed,
+            )
+            _, eval_ctxs_cache = split_contexts_by_user(ctxs_u, eval_user_fraction=0.15, seed=args.seed)
+        modes_list = tuple(m.strip() for m in str(args.unified_modes).split(",") if m.strip())
+        uni_report = audit_unified_stackelberg(
+            world_model=loaded_wm,
+            actor_artifact=loaded_pol_art,
+            seq_reward=loaded_seq_rew,
+            h3_reward=loaded_rew,
+            follower_value=fv_art,
+            eval_contexts=eval_ctxs_cache,
+            control_modes=modes_list,
+            n_bags_per_journey=args.unified_bags,
+            device=args.device,
+            seed=23,
+            verbose=True,
+        )
+        uni_md = format_unified_stackelberg_audit_markdown(uni_report)
+        _write_audit_artifacts(fv_u_path, uni_report.to_dict(), uni_md)
+        print(uni_md)
+        print()
+        all_passed = all_passed and uni_report.all_gates_passed
 
     if args.strict_gates and not all_passed:
         return 2
