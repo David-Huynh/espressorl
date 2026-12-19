@@ -260,6 +260,8 @@ class UnifiedShotObservation:
     timed_out: bool = False
     aborted_or_ignored: bool = False
     temperature_c: float = 92.5
+    applied_target_ratio: float | None = None
+    applied_max_pressure_bar: float | None = None
 
     def __post_init__(self) -> None:
         sid = str(self.shot_id).strip()
@@ -301,6 +303,16 @@ class UnifiedShotObservation:
         object.__setattr__(self, "realized_flow_mode_frac", fm)
         object.__setattr__(self, "shot_time_s", st)
         object.__setattr__(self, "temperature_c", temp)
+        if self.applied_target_ratio is not None:
+            ar = _require_finite(self.applied_target_ratio, "applied_target_ratio")
+            if not self.aborted_or_ignored and not (0.4 <= ar <= 8.0):
+                raise ValueError(f"applied_target_ratio out of physical bounds [0.4, 8.0]: {ar}")
+            object.__setattr__(self, "applied_target_ratio", ar)
+        if self.applied_max_pressure_bar is not None:
+            ap = _require_finite(self.applied_max_pressure_bar, "applied_max_pressure_bar")
+            if not self.aborted_or_ignored and not (0.5 <= ap <= 13.0):
+                raise ValueError(f"applied_max_pressure_bar out of physical bounds [0.5, 13.0]: {ap}")
+            object.__setattr__(self, "applied_max_pressure_bar", ap)
 
 
 @dataclass(frozen=True)
@@ -573,7 +585,9 @@ class UnifiedStackelbergController:
         self._prep_outlier_count: int = 0
         self._last_proposal: UnifiedShotProposal | None = None
         self._last_hw_move_lost: bool = False
+        self._last_unlock_want_fine_up: bool | None = None
         self._pending_post_unlock_intent_probe: bool = False
+        self._pending_unlock_want_fine_up: bool | None = None
         self._post_unlock_eubo_remaining: int = 0
         self._shots_since_incumbent_change: int = 0
         self._hw_moves_proposed: int = 0
@@ -649,10 +663,60 @@ class UnifiedStackelbergController:
         p_norm = (ratio_pressure[:, 1] - _GLOBAL_PRESSURE_MIN) / max(_GLOBAL_PRESSURE_MAX - _GLOBAL_PRESSURE_MIN, 1e-6)
         return np.stack([r_norm, p_norm], axis=-1)
 
-    def _intent_from_obs(self, obs: UnifiedShotObservation) -> Stage2IntentPoint:
-        r = float(np.clip(obs.realized_ratio, self.cfg.ratio_min, self.cfg.ratio_max))
-        p = float(np.clip(obs.realized_peak_pressure_bar, self.cfg.pressure_min_bar, self.cfg.pressure_max_bar))
-        fb = 0.80 if (obs.realized_flow_mode_frac >= 0.50 or p <= self.cfg.flow_mode_pressure_threshold_bar) else 0.45
+    def _is_flow_only_override(self) -> bool:
+        if self.cfg.control_mode_override is None:
+            return False
+        sp = apply_control_mode_override(BrewStylePrior.open_adaptive(), self.cfg.control_mode_override)
+        return sp.primary_pump_mode == STYLE_MODE_FLOW
+
+    def verified_intent_for_observation(self, obs: UnifiedShotObservation) -> Stage2IntentPoint:
+        """Infer a shot's effective control intent via zero-trust follow-through verification.
+
+        `max_pressure_bar` is a profile ceiling, not a realized peak pressure (e.g., Flow Mode
+        voluntarily peaks 1.5-2.5 bar below its ceiling). When `applied_*` telemetry is provided,
+        we verify it against actual realized telemetry:
+          - If realized peak pressure exceeded `applied_max_pressure_bar + 0.6 bar` (or an adaptive
+            high-P request actually ran low-P Flow Mode), the ceiling was not followed -> trust realized P.
+          - Otherwise the shot operated inside the applied ceiling -> preserve `applied_max_pressure_bar`
+            to prevent monotonic pressure-cap ratcheting during hardware moves and incumbent lock-in.
+          - Similarly preserve `applied_target_ratio` only when the shot completed without timeout inside
+            the tight yield corridor; otherwise fall back to `realized_ratio`.
+        """
+        r_real = float(obs.realized_ratio)
+        p_real = float(obs.realized_peak_pressure_bar)
+
+        p_followed = False
+        if obs.applied_max_pressure_bar is not None:
+            ap = float(obs.applied_max_pressure_bar)
+            exceeded_cap = p_real > ap + 0.60
+            unexpected_low_p_flow = (
+                (not self._is_flow_only_override())
+                and ap > float(self.cfg.flow_mode_pressure_threshold_bar) + 1.0
+                and obs.realized_flow_mode_frac >= 0.70
+                and p_real <= float(self.cfg.flow_mode_pressure_threshold_bar) + 0.30
+            )
+            if not exceeded_cap and not unexpected_low_p_flow:
+                p_eff = ap
+                p_followed = True
+            else:
+                p_eff = p_real
+        else:
+            p_eff = p_real
+
+        if obs.applied_target_ratio is not None and not obs.timed_out:
+            ar = float(obs.applied_target_ratio)
+            rel_err = abs(r_real - ar) / max(ar, 0.5)
+            corridor_tol = max(float(self.cfg.yield_corridor_half_width) + 0.04, 0.16)
+            r_eff = ar if rel_err <= corridor_tol else r_real
+        else:
+            r_eff = r_real
+
+        r = float(np.clip(r_eff, self.cfg.ratio_min, self.cfg.ratio_max))
+        p = float(np.clip(p_eff, self.cfg.pressure_min_bar, self.cfg.pressure_max_bar))
+        if p_followed:
+            fb = 0.80 if p <= self.cfg.flow_mode_pressure_threshold_bar else 0.45
+        else:
+            fb = 0.80 if (obs.realized_flow_mode_frac >= 0.50 or p <= self.cfg.flow_mode_pressure_threshold_bar) else 0.45
         temp = float(np.clip(obs.temperature_c, 80.0, 100.0))
         return Stage2IntentPoint(
             target_ratio=round(r, 3),
@@ -660,6 +724,9 @@ class UnifiedStackelbergController:
             flow_mode_bias=round(fb, 3),
             temperature_c=round(temp, 2),
         )
+
+    def _intent_from_obs(self, obs: UnifiedShotObservation) -> Stage2IntentPoint:
+        return self.verified_intent_for_observation(obs)
 
     def _style_for_intent(self, intent: Stage2IntentPoint, *, dose_g: float) -> tuple[BrewStylePrior, float]:
         if self.cfg.mode == UnifiedControlMode.PROFILE_LOCKED:
@@ -1008,6 +1075,7 @@ class UnifiedStackelbergController:
                 self._requested_intents_at_cur_hw.clear()
                 if self._last_proposal.triggered_corridor_unlock:
                     self._pending_post_unlock_intent_probe = True
+                    self._pending_unlock_want_fine_up = self._last_unlock_want_fine_up
                     self._post_unlock_eubo_remaining = max(
                         self._post_unlock_eubo_remaining, int(self.cfg.post_unlock_eubo_shots)
                     )
@@ -1018,6 +1086,7 @@ class UnifiedStackelbergController:
                 )
                 self._requested_intents_at_cur_hw.append(self._normalize_intent_batch(req_rp)[0])
                 self._pending_post_unlock_intent_probe = False
+                self._pending_unlock_want_fine_up = None
                 if self._post_unlock_eubo_remaining > 0:
                     self._post_unlock_eubo_remaining -= 1
         return diag
@@ -1319,29 +1388,50 @@ class UnifiedStackelbergController:
             and float(dream_score[dream_idx]) >= inc_dream_score + float(self.cfg.corridor_unlock_min_r_intent_gain)
         )
         # Condition 2 (bidirectional):
-        #   - Fine-puck floor wall: incumbent is pressed against an elevated `p_min_safe` AND user voted lower-P.
-        #   - Coarse-puck ceiling wall: incumbent is pressed against a depressed `p_max_safe` AND user voted higher-P.
+        #   - Fine-puck floor wall: incumbent is pressed against an elevated `p_min_safe`, user voted lower-P
+        #     consistent with the current incumbent, AND the learned GP posterior does not prefer higher P.
+        #   - Coarse-puck ceiling wall: incumbent is pressed against a depressed `p_max_safe`, user voted higher-P
+        #     consistent with the current incumbent, AND the learned GP posterior does not prefer lower P.
         voted_lower_p = any(
             (
-                (lbl == PreferenceLabel.NEW_BETTER and post["obs_rp"][i_n, 1] < post["obs_rp"][i_a, 1] - 0.8)
-                or (lbl == PreferenceLabel.ANCHOR_BETTER and post["obs_rp"][i_a, 1] < post["obs_rp"][i_n, 1] - 0.8)
+                (
+                    lbl == PreferenceLabel.NEW_BETTER
+                    and post["obs_rp"][i_n, 1] < post["obs_rp"][i_a, 1] - 0.8
+                    and inc_intent.max_pressure_bar <= post["obs_rp"][i_n, 1] + 0.8
+                )
+                or (
+                    lbl == PreferenceLabel.ANCHOR_BETTER
+                    and post["obs_rp"][i_a, 1] < post["obs_rp"][i_n, 1] - 0.8
+                    and inc_intent.max_pressure_bar <= post["obs_rp"][i_a, 1] + 0.8
+                )
             )
             for i_n, i_a, lbl, _ in self._comparisons
         )
         voted_higher_p = any(
             (
-                (lbl == PreferenceLabel.NEW_BETTER and post["obs_rp"][i_n, 1] > post["obs_rp"][i_a, 1] + 0.8)
-                or (lbl == PreferenceLabel.ANCHOR_BETTER and post["obs_rp"][i_a, 1] > post["obs_rp"][i_n, 1] + 0.8)
+                (
+                    lbl == PreferenceLabel.NEW_BETTER
+                    and post["obs_rp"][i_n, 1] > post["obs_rp"][i_a, 1] + 0.8
+                    and inc_intent.max_pressure_bar >= post["obs_rp"][i_n, 1] - 0.8
+                )
+                or (
+                    lbl == PreferenceLabel.ANCHOR_BETTER
+                    and post["obs_rp"][i_a, 1] > post["obs_rp"][i_n, 1] + 0.8
+                    and inc_intent.max_pressure_bar >= post["obs_rp"][i_a, 1] - 0.8
+                )
             )
             for i_n, i_a, lbl, _ in self._comparisons
         )
         pressed_low_p_wall = bool(
             voted_lower_p
+            and u_dream.max_pressure_bar <= inc_intent.max_pressure_bar + 0.50
             and p_min_safe > self.cfg.pressure_min_bar + 0.55
             and inc_intent.max_pressure_bar <= p_min_safe + 1.15
+            and inc_intent.max_pressure_bar < self.cfg.pressure_max_bar - 1.50
         )
         pressed_high_p_wall = bool(
             voted_higher_p
+            and u_dream.max_pressure_bar >= inc_intent.max_pressure_bar - 0.50
             and p_max_safe < self.cfg.pressure_max_bar - 1.20
             and inc_intent.max_pressure_bar >= p_max_safe - 1.15
             and inc_intent.max_pressure_bar < self.cfg.pressure_max_bar - 1.50
@@ -1458,6 +1548,7 @@ class UnifiedStackelbergController:
         hw_opt["p_floor_drop"] = p_floor_drop
         hw_opt["p_ceil_rise"] = p_ceil_rise
         hw_opt["u_dream"] = target_for_unlock
+        hw_opt["want_fine_up"] = want_fine_up
         return hw_opt
 
     def _suggest_profile_intent(
@@ -1569,6 +1660,22 @@ class UnifiedStackelbergController:
                 var_c = var_c[novel]
                 cov_c_inc = cov_c_inc[novel]
                 c_to = c_to[novel]
+
+            # On the immediate shot after a G0-wall corridor unlock, focus EUBO on the newly unlocked
+            # pressure side of `inc_intent` so we actually taste the corridor we moved the grinder to unlock!
+            if self._pending_post_unlock_intent_probe and self._pending_unlock_want_fine_up is not None:
+                cand_p = self._intent_grid_phys[cand_indices, 1]
+                dir_mask = (
+                    cand_p >= float(inc_intent.max_pressure_bar) - 0.40
+                    if self._pending_unlock_want_fine_up
+                    else cand_p <= float(inc_intent.max_pressure_bar) + 0.40
+                )
+                if np.any(dir_mask):
+                    cand_indices = cand_indices[dir_mask]
+                    mu_c = mu_c[dir_mask]
+                    var_c = var_c[dir_mask]
+                    cov_c_inc = cov_c_inc[dir_mask]
+                    c_to = c_to[dir_mask]
 
             var_diff = np.maximum(var_c + var_inc - 2.0 * cov_c_inc, 1e-6)
             s_diff = np.sqrt(var_diff)
@@ -1872,6 +1979,9 @@ class UnifiedStackelbergController:
             )
             hw_w = float(self.cfg.yield_corridor_half_width)
             self._hw_moves_proposed += 1
+            self._last_unlock_want_fine_up = (
+                bool(chosen_hw["want_fine_up"]) if triggered_unlock and "want_fine_up" in chosen_hw else None
+            )
             prop = UnifiedShotProposal(
                 axis=UnifiedDecisionAxis.HARDWARE_GRIND_DOSE,
                 mode=self.cfg.mode,
@@ -1908,6 +2018,7 @@ class UnifiedStackelbergController:
         sp, y_hint = self._style_for_intent(next_intent, dose_g=cur_d)
         hw_w = float(self.cfg.yield_corridor_half_width)
         self._intent_moves_proposed += 1
+        self._last_unlock_want_fine_up = None
         prop = UnifiedShotProposal(
             axis=UnifiedDecisionAxis.PROFILE_INTENT,
             mode=self.cfg.mode,

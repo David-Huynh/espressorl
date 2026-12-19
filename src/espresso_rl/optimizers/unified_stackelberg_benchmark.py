@@ -582,9 +582,11 @@ def run_unified_stackelberg_benchmark(
                             and u_ctrl.incumbent_observation is not None
                         ):
                             inc_o = u_ctrl.incumbent_observation
-                            exp_r = float(np.clip(inc_o.realized_ratio, 1.45, 3.70))
-                            exp_p = float(np.clip(inc_o.realized_peak_pressure_bar, 2.50, 10.20))
-                            if abs(prop.intent.target_ratio - exp_r) > 0.02 or abs(prop.intent.max_pressure_bar - exp_p) > 0.02:
+                            exp_it = u_ctrl.verified_intent_for_observation(inc_o)
+                            if (
+                                abs(prop.intent.target_ratio - exp_it.target_ratio) > 0.02
+                                or abs(prop.intent.max_pressure_bar - exp_it.max_pressure_bar) > 0.02
+                            ):
                                 confounded_moves[b] += 1
                     prev_uni_props[b] = prop
 
@@ -726,7 +728,9 @@ def run_unified_stackelberg_benchmark(
                         # while oracle utility & %Hit above still judge true raw `peak_p = max(P)` honestly!
                         p_series = ep_r.obs[:, 0] * 10.0
                         reg_p = float(np.percentile(p_series, 85)) if p_series.size >= 4 else pk_p
-                        # Zero-trust: record ACTUAL realized grind, dose, log_g0, ratio, regulated_P, flow_mode!
+                        # Zero-trust: record ACTUAL realized telemetry alongside the executed profile ceiling/target
+                        # (the controller independently verifies follow-through against realized telemetry).
+                        prop_b = step_prop_by_bag[b]
                         u_ctrl.record_shot(
                             UnifiedShotObservation(
                                 shot_id=sid,
@@ -740,7 +744,15 @@ def run_unified_stackelberg_benchmark(
                                 shot_time_s=float(np.clip(t_s, 1.5, 120.0)),
                                 timed_out=to_f,
                                 aborted_or_ignored=False,
-                                temperature_c=float(j_spec.equipped_style.default_temperature_c),
+                                temperature_c=float(
+                                    prop_b.style_prior.default_temperature_c
+                                    if prop_b is not None
+                                    else j_spec.equipped_style.default_temperature_c
+                                ),
+                                applied_target_ratio=float(prop_b.intent.target_ratio) if prop_b is not None else None,
+                                applied_max_pressure_bar=(
+                                    float(prop_b.intent.max_pressure_bar) if prop_b is not None else None
+                                ),
                             )
                         )
                         if s > 0:

@@ -34,13 +34,17 @@ from espresso_rl.domain.unified_stackelberg import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DOMAIN_FILE = REPO_ROOT / "src" / "espresso_rl" / "domain" / "unified_stackelberg.py"
 BENCHMARK_FILE = REPO_ROOT / "src" / "espresso_rl" / "optimizers" / "unified_stackelberg_benchmark.py"
-FV_ARTIFACT_PATH = REPO_ROOT / "data" / "models" / "follower_value_v10.json"
+FV_ARTIFACT_CANDIDATES = (
+    REPO_ROOT / "data" / "models" / "follower_value_v11.json",
+    REPO_ROOT / "data" / "models" / "follower_value_v10.json",
+)
 
 
 def _load_real_fv_if_present() -> FollowerValueSurfaceArtifact | None:
-    if not FV_ARTIFACT_PATH.exists():
-        return None
-    return FollowerValueSurfaceArtifact.from_dict(json.loads(FV_ARTIFACT_PATH.read_text(encoding="utf-8")))
+    for path in FV_ARTIFACT_CANDIDATES:
+        if path.exists():
+            return FollowerValueSurfaceArtifact.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    return None
 
 
 class UnifiedStackelbergTests(unittest.TestCase):
@@ -140,6 +144,39 @@ class UnifiedStackelbergTests(unittest.TestCase):
                 realized_ratio=2.0,
                 realized_peak_pressure_bar=9.0,
                 realized_flow_mode_frac=1.5,
+            )
+        with self.assertRaises(ValueError):
+            UnifiedShotObservation(
+                shot_id="s1",
+                timestamp_s=0.0,
+                actual_grind_step=0.0,
+                actual_dose_g=18.0,
+                observed_log_g0=-0.4,
+                realized_ratio=2.0,
+                realized_peak_pressure_bar=9.0,
+                applied_max_pressure_bar=math.nan,
+            )
+        with self.assertRaises(ValueError):
+            UnifiedShotObservation(
+                shot_id="s1",
+                timestamp_s=0.0,
+                actual_grind_step=0.0,
+                actual_dose_g=18.0,
+                observed_log_g0=-0.4,
+                realized_ratio=2.0,
+                realized_peak_pressure_bar=9.0,
+                applied_max_pressure_bar=20.0,
+            )
+        with self.assertRaises(ValueError):
+            UnifiedShotObservation(
+                shot_id="s1",
+                timestamp_s=0.0,
+                actual_grind_step=0.0,
+                actual_dose_g=18.0,
+                observed_log_g0=-0.4,
+                realized_ratio=2.0,
+                realized_peak_pressure_bar=9.0,
+                applied_target_ratio=0.1,
             )
 
         ctrl = UnifiedStackelbergController(initial_grind_step=0.0, initial_dose_g=18.0)
@@ -686,6 +723,138 @@ class UnifiedStackelbergTests(unittest.TestCase):
         self.assertTrue(saw_classic_high_p, "Expected controller to reach >= 8.0 bar Adaptive Classic corridor")
         self.assertTrue(saw_lock_in, "Expected late incumbent lock-in on converged Classic 9-Bar target")
         self.assertLess(obs_list[-1].observed_log_g0 or 0.0, 0.0, "Final puck permeability must fine up into Classic range")
+
+    def test_zero_trust_verified_intent_prevents_flow_mode_pressure_ratchet_and_catches_overrides(self) -> None:
+        """Applied ceilings prevent Flow-Mode pressure ratcheting, while actual telemetry overrides violations."""
+        fv = _load_real_fv_if_present()
+        # 1. Flow-Mode headroom below ceiling: commanded 10.2b realizing 7.8b must NOT ratchet to 7.8b!
+        ctrl_flow = UnifiedStackelbergController(
+            config=UnifiedStackelbergConfig(
+                mode=UnifiedControlMode.FULL_ADAPTIVE,
+                allow_dose_optimization=False,
+                control_mode_override=CONTROL_MODE_FLOW_ONLY,
+                eubo_explore_shots=2,
+                exploit_lock_after_non_improve=1,
+            ),
+            initial_grind_step=0.0,
+            initial_dose_g=18.0,
+            follower_value=fv,
+            grinder_prior=GrinderHydraulicsPrior(beta_g_mean=0.10, beta_g_std=0.03),
+        )
+        # Winning Flow-Mode shot commanded at (2.0x, 10.2b) that naturally peaked at (1.92x, 7.8b).
+        obs_followed = UnifiedShotObservation(
+            shot_id="f0",
+            timestamp_s=0.0,
+            actual_grind_step=0.0,
+            actual_dose_g=18.0,
+            observed_log_g0=-0.50,
+            realized_ratio=1.92,
+            realized_peak_pressure_bar=7.8,
+            realized_flow_mode_frac=1.0,
+            shot_time_s=28.0,
+            applied_target_ratio=2.0,
+            applied_max_pressure_bar=10.2,
+        )
+        it_followed = ctrl_flow.verified_intent_for_observation(obs_followed)
+        self.assertAlmostEqual(it_followed.max_pressure_bar, 10.2, places=2)
+        self.assertAlmostEqual(it_followed.target_ratio, 2.0, places=2)
+
+        # 2. Zero-trust override detection: user ignored 3.5b cap (pulled 9.1b) and ignored 2.0x target (pulled 3.4x)!
+        obs_override = UnifiedShotObservation(
+            shot_id="f1",
+            timestamp_s=600.0,
+            actual_grind_step=0.0,
+            actual_dose_g=18.0,
+            observed_log_g0=-0.50,
+            realized_ratio=3.4,
+            realized_peak_pressure_bar=9.1,
+            realized_flow_mode_frac=0.0,
+            shot_time_s=31.0,
+            applied_target_ratio=2.0,
+            applied_max_pressure_bar=3.5,
+        )
+        it_override = ctrl_flow.verified_intent_for_observation(obs_override)
+        self.assertAlmostEqual(it_override.max_pressure_bar, 9.1, places=2)
+        self.assertAlmostEqual(it_override.target_ratio, 3.4, places=2)
+
+        # 3. Zero-trust mode-override detection in Adaptive: requested 10.2b Adaptive but user ran 3.0b Flow SOUP!
+        ctrl_adapt = UnifiedStackelbergController(
+            config=UnifiedStackelbergConfig(mode=UnifiedControlMode.FULL_ADAPTIVE),
+            initial_grind_step=0.0,
+            initial_dose_g=18.0,
+            follower_value=fv,
+        )
+        obs_manual_soup = UnifiedShotObservation(
+            shot_id="a0",
+            timestamp_s=0.0,
+            actual_grind_step=0.0,
+            actual_dose_g=18.0,
+            observed_log_g0=0.40,
+            realized_ratio=3.2,
+            realized_peak_pressure_bar=2.9,
+            realized_flow_mode_frac=1.0,
+            shot_time_s=24.0,
+            applied_target_ratio=2.0,
+            applied_max_pressure_bar=10.2,
+        )
+        it_manual_soup = ctrl_adapt.verified_intent_for_observation(obs_manual_soup)
+        self.assertAlmostEqual(it_manual_soup.max_pressure_bar, 2.9, places=2)
+        self.assertAlmostEqual(it_manual_soup.target_ratio, 3.2, places=2)
+
+        # 4. Closed-loop Flow-Only coarse -> Classic 9-Bar with realistic 2.3 bar headroom below ceiling must
+        #    fine up and hold 10.2b without ratcheting down or triggering a false late SOUP reverse-unlock!
+        ctrl_coarse_flow = UnifiedStackelbergController(
+            config=UnifiedStackelbergConfig(
+                mode=UnifiedControlMode.FULL_ADAPTIVE,
+                allow_dose_optimization=False,
+                control_mode_override=CONTROL_MODE_FLOW_ONLY,
+                step_direction=GrinderStepDirection.HIGHER_IS_COARSER,
+                max_grind_step_uncalibrated=4.0,
+                max_grind_step_calibrated=8.0,
+            ),
+            initial_grind_step=0.0,
+            initial_dose_g=18.0,
+            follower_value=fv,
+            grinder_prior=GrinderHydraulicsPrior(beta_g_mean=0.10, beta_g_std=0.03),
+        )
+        inc_id = "cf0"
+        inc_score = -1e9
+        for s in range(10):
+            prop = ctrl_coarse_flow.suggest_next_shot(now_timestamp_s=float(s * 600))
+            lg = 0.60 + 0.10 * prop.grind_step
+            # Realistic Flow-Mode headroom: realized peak P is ~2.3 bar below cap (clamped by coarse puck).
+            p_cap = prop.intent.max_pressure_bar
+            p_real = max(2.0, min(p_cap - 2.3, 8.2 - max(0.0, lg) * 2.5))
+            r_real = 3.8 if s == 0 else prop.intent.target_ratio * 0.96
+            sid = f"cf{s}"
+            ctrl_coarse_flow.record_shot(
+                UnifiedShotObservation(
+                    shot_id=sid,
+                    timestamp_s=float(s * 600),
+                    actual_grind_step=prop.grind_step,
+                    actual_dose_g=18.0,
+                    observed_log_g0=lg,
+                    realized_ratio=r_real,
+                    realized_peak_pressure_bar=p_real,
+                    realized_flow_mode_frac=1.0,
+                    shot_time_s=28.0 if lg < -0.2 else 20.0,
+                    applied_target_ratio=prop.intent.target_ratio,
+                    applied_max_pressure_bar=p_cap,
+                )
+            )
+            sc = -0.60 * abs(p_real - 7.9) - 0.80 * abs(r_real - 2.0) - 0.50 * abs(lg + 0.50)
+            if s == 0:
+                inc_id, inc_score = sid, sc
+            else:
+                lbl = PreferenceLabel.NEW_BETTER if sc > inc_score + 0.02 else PreferenceLabel.ANCHOR_BETTER
+                ctrl_coarse_flow.record_comparison(sid, inc_id, lbl)
+                if lbl == PreferenceLabel.NEW_BETTER:
+                    inc_id, inc_score = sid, sc
+
+        final_p = ctrl_coarse_flow.suggest_next_shot(now_timestamp_s=6600.0)
+        self.assertGreaterEqual(final_p.intent.max_pressure_bar, 9.0, "Flow-Only ceiling ratcheted down!")
+        self.assertLess(final_p.predicted_log_g0, -0.10, "Flow-Only failed to fine up from coarse puck!")
+        self.assertFalse(final_p.triggered_corridor_unlock, "Converged Classic 9-Bar falsely triggered reverse unlock!")
 
 
 if __name__ == "__main__":

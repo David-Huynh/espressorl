@@ -159,6 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         pol_path = pol_path or _first_existing(
             (
+                repo_root / "data/models/neubay_actor_v11.json",
                 repo_root / "data/models/neubay_actor_v10.json",
                 repo_root / "data/models/neubay_actor_v9_single.json",
             )
@@ -373,11 +374,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         pol_u_path = pol_path or _first_existing(
             (
+                repo_root / "data/models/neubay_actor_v11.json",
                 repo_root / "data/models/neubay_actor_v10.json",
                 repo_root / "data/models/neubay_actor_v9_single.json",
             )
         )
-        fv_u_path = args.follower_value or (repo_root / "data/models/follower_value_v10.json")
+        fv_u_path = args.follower_value or _first_existing(
+            (
+                repo_root / "data/models/follower_value_v11.json",
+                repo_root / "data/models/follower_value_v10.json",
+            )
+        )
         if loaded_wm is None:
             raw_wm = FileHydraulicWorldModelStore(wm_u_path).load_checkpoint()
             if raw_wm is None:
