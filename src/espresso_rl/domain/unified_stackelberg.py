@@ -1278,17 +1278,32 @@ class UnifiedStackelbergController:
         v_max_inc = self._style_hyd_summary(sp_inc, cur_dose)[0]
         inc_dream_score = r_in_inc + dream_pop_w * v_max_inc
 
-        # Effective safe pressure floor near the incumbent's ratio (not distorted by unrelated tiny ratios!).
+        # Effective safe pressure floor AND ceiling near the incumbent's ratio (symmetric across fine & coarse pucks!).
+        # - For `p_min_safe` (fine-puck floor): preserve `ratio_band` priority so unrelated tiny ratios (1.45x) never
+        #   artificially lower the pressure floor for high-ratio SOUP targets.
+        # - For `p_max_safe` (coarse-puck ceiling): preserve `hyd_deficit <= 0.16` priority before relaxing to
+        #   timeout-only so coarse gushing pucks never report a fake 10.2 bar safe ceiling.
         ratio_band = np.abs(self._intent_grid_phys[:, 0] - float(inc_intent.target_ratio)) <= 0.65
-        safe_mask = ratio_band & (to_grid <= float(self.cfg.max_allowed_timeout_prob)) & (hyd_deficit_grid <= 0.16)
-        if not np.any(safe_mask):
-            safe_mask = ratio_band & (to_grid <= float(self.cfg.max_allowed_timeout_prob))
-        if not np.any(safe_mask):
-            safe_mask = to_grid <= float(self.cfg.max_allowed_timeout_prob)
+        safe_mask_both = ratio_band & (to_grid <= float(self.cfg.max_allowed_timeout_prob)) & (hyd_deficit_grid <= 0.16)
+        safe_mask_lo = safe_mask_both
+        if not np.any(safe_mask_lo):
+            safe_mask_lo = ratio_band & (to_grid <= float(self.cfg.max_allowed_timeout_prob))
+        if not np.any(safe_mask_lo):
+            safe_mask_lo = to_grid <= float(self.cfg.max_allowed_timeout_prob)
         p_min_safe = (
-            float(np.min(self._intent_grid_phys[safe_mask, 1]))
-            if np.any(safe_mask)
+            float(np.min(self._intent_grid_phys[safe_mask_lo, 1]))
+            if np.any(safe_mask_lo)
             else float(np.min(self._intent_grid_phys[:, 1]))
+        )
+        safe_mask_hi = safe_mask_both
+        if not np.any(safe_mask_hi):
+            safe_mask_hi = (to_grid <= float(self.cfg.max_allowed_timeout_prob)) & (hyd_deficit_grid <= 0.16)
+        if not np.any(safe_mask_hi):
+            safe_mask_hi = safe_mask_lo
+        p_max_safe = (
+            float(np.max(self._intent_grid_phys[safe_mask_hi, 1]))
+            if np.any(safe_mask_hi)
+            else float(np.max(self._intent_grid_phys[:, 1]))
         )
 
         # Condition 1: u_dream itself is timeout-blocked or hydraulically penalized at cur_lg,
@@ -1303,7 +1318,9 @@ class UnifiedStackelbergController:
             and (dream_to_cur > float(self.cfg.max_allowed_timeout_prob) or dream_def_cur > 0.15)
             and float(dream_score[dream_idx]) >= inc_dream_score + float(self.cfg.corridor_unlock_min_r_intent_gain)
         )
-        # Condition 2: incumbent is pressed right against an elevated safe pressure floor AND user voted lower-P!
+        # Condition 2 (bidirectional):
+        #   - Fine-puck floor wall: incumbent is pressed against an elevated `p_min_safe` AND user voted lower-P.
+        #   - Coarse-puck ceiling wall: incumbent is pressed against a depressed `p_max_safe` AND user voted higher-P.
         voted_lower_p = any(
             (
                 (lbl == PreferenceLabel.NEW_BETTER and post["obs_rp"][i_n, 1] < post["obs_rp"][i_a, 1] - 0.8)
@@ -1311,32 +1328,79 @@ class UnifiedStackelbergController:
             )
             for i_n, i_a, lbl, _ in self._comparisons
         )
-        pressed_against_wall = bool(
+        voted_higher_p = any(
+            (
+                (lbl == PreferenceLabel.NEW_BETTER and post["obs_rp"][i_n, 1] > post["obs_rp"][i_a, 1] + 0.8)
+                or (lbl == PreferenceLabel.ANCHOR_BETTER and post["obs_rp"][i_a, 1] > post["obs_rp"][i_n, 1] + 0.8)
+            )
+            for i_n, i_a, lbl, _ in self._comparisons
+        )
+        pressed_low_p_wall = bool(
             voted_lower_p
             and p_min_safe > self.cfg.pressure_min_bar + 0.55
             and inc_intent.max_pressure_bar <= p_min_safe + 1.15
         )
+        pressed_high_p_wall = bool(
+            voted_higher_p
+            and p_max_safe < self.cfg.pressure_max_bar - 1.20
+            and inc_intent.max_pressure_bar >= p_max_safe - 1.15
+            and inc_intent.max_pressure_bar < self.cfg.pressure_max_bar - 1.50
+        )
 
-        if not (dream_blocked or pressed_against_wall):
+        if not (dream_blocked or pressed_low_p_wall or pressed_high_p_wall):
             return None
 
-        # Target intent to evaluate hydraulic unlock against: if pressed against wall, test low-P Flow target
-        # cleanly below the flow-mode threshold so V_hyd evaluates the true SOUP permeability optimum!
-        target_for_unlock = u_dream if dream_blocked else Stage2IntentPoint(
-            target_ratio=round(float(np.clip(max(inc_intent.target_ratio, 3.0), self.cfg.ratio_min, self.cfg.ratio_max)), 3),
-            max_pressure_bar=round(
-                float(
-                    np.clip(
-                        min(self.cfg.flow_mode_pressure_threshold_bar - 0.5, p_min_safe - 2.0),
-                        self.cfg.pressure_min_bar,
-                        self.cfg.pressure_max_bar,
-                    )
+        # Target intent & required hydraulic direction (coarsen vs. fine-up).
+        if dream_blocked:
+            target_for_unlock = u_dream
+            want_fine_up = bool(
+                dream_to_cur <= float(self.cfg.max_allowed_timeout_prob)
+                and u_dream.max_pressure_bar > inc_intent.max_pressure_bar + 0.50
+                and p_max_safe < self.cfg.pressure_max_bar - 1.00
+            )
+            unlock_ref_idx = dream_idx
+        elif pressed_low_p_wall and (not pressed_high_p_wall or u_dream.max_pressure_bar <= inc_intent.max_pressure_bar):
+            target_for_unlock = Stage2IntentPoint(
+                target_ratio=round(float(np.clip(max(inc_intent.target_ratio, 3.0), self.cfg.ratio_min, self.cfg.ratio_max)), 3),
+                max_pressure_bar=round(
+                    float(
+                        np.clip(
+                            min(self.cfg.flow_mode_pressure_threshold_bar - 0.5, p_min_safe - 2.0),
+                            self.cfg.pressure_min_bar,
+                            self.cfg.pressure_max_bar,
+                        )
+                    ),
+                    3,
                 ),
-                3,
-            ),
-            flow_mode_bias=0.80,
-            temperature_c=self.cfg.soup_temperature_c,
-        )
+                flow_mode_bias=0.80,
+                temperature_c=self.cfg.soup_temperature_c,
+            )
+            want_fine_up = False
+            t_norm = self._normalize_intent_batch(
+                np.array([[target_for_unlock.target_ratio, target_for_unlock.max_pressure_bar]], dtype=np.float64)
+            )[0]
+            unlock_ref_idx = int(np.argmin(np.linalg.norm(self._intent_grid_norm - t_norm[None, :], axis=-1)))
+        else:
+            target_for_unlock = Stage2IntentPoint(
+                target_ratio=round(float(np.clip(min(inc_intent.target_ratio, 2.2), self.cfg.ratio_min, self.cfg.ratio_max)), 3),
+                max_pressure_bar=round(
+                    float(
+                        np.clip(
+                            max(self.cfg.flow_mode_pressure_threshold_bar + 4.3, p_max_safe + 3.0),
+                            self.cfg.pressure_min_bar,
+                            self.cfg.pressure_max_bar,
+                        )
+                    ),
+                    3,
+                ),
+                flow_mode_bias=0.45,
+                temperature_c=self.cfg.default_temperature_c,
+            )
+            want_fine_up = True
+            t_norm = self._normalize_intent_batch(
+                np.array([[target_for_unlock.target_ratio, target_for_unlock.max_pressure_bar]], dtype=np.float64)
+            )[0]
+            unlock_ref_idx = int(np.argmin(np.linalg.norm(self._intent_grid_norm - t_norm[None, :], axis=-1)))
 
         hw_opt = self._evaluate_hw_axis_option(
             target_intent=target_for_unlock,
@@ -1346,24 +1410,33 @@ class UnifiedStackelbergController:
             post=post,
             include_ucb_explore=False,
         )
-        # A G0-wall corridor unlock specifically widens the low-pressure / high-ratio envelope via
-        # coarsening (`pred_lg > cur_lg`); fining up is always handled by `hw_direct` (e.g. aging recovery).
+        # Bidirectional G0-wall corridor unlock: coarsen (`pred_lg > cur_lg + 0.05`) to drop a fine-puck
+        # pressure floor (Classic -> SOUP), or fine up (`pred_lg < cur_lg - 0.05`) to raise a coarse-puck
+        # pressure ceiling (SOUP -> Classic / Turbo).
         if abs(hw_opt["grind_step"] - cur_grind) < 0.5 * self.cfg.grind_resolution:
             return None
-        if float(hw_opt["pred_lg"]) <= float(cur_lg) + 0.05:
-            return None
+        if want_fine_up:
+            if float(hw_opt["pred_lg"]) >= float(cur_lg) - 0.05:
+                return None
+        else:
+            if float(hw_opt["pred_lg"]) <= float(cur_lg) + 0.05:
+                return None
 
         # Verify the new log_g0 materially drops timeout OR hydraulic deficit for `target_for_unlock`!
         _, raw_hyd_new, v_max_new, to_grid_new = self._eval_unified_prior_intent_grid(
             mean_log_g0=hw_opt["pred_lg"], std_log_g0=hw_opt["pred_lg_std"], dose_g=hw_opt["dose_g"]
         )
         def_new = v_max_new - raw_hyd_new
-        hyd_def_drop = float(dream_def_cur - def_new[dream_idx])
+        ref_def_cur = float(hyd_deficit_grid[unlock_ref_idx])
+        hyd_def_drop = float(ref_def_cur - def_new[unlock_ref_idx])
         safe_new = ratio_band & (to_grid_new <= float(self.cfg.max_allowed_timeout_prob)) & (def_new <= 0.16)
         if not np.any(safe_new):
             safe_new = (to_grid_new <= float(self.cfg.max_allowed_timeout_prob)) & (def_new <= 0.16)
         p_min_new = float(np.min(self._intent_grid_phys[safe_new, 1])) if np.any(safe_new) else p_min_safe
+        p_max_new = float(np.max(self._intent_grid_phys[safe_new, 1])) if np.any(safe_new) else p_max_safe
         p_floor_drop = p_min_safe - p_min_new
+        p_ceil_rise = p_max_new - p_max_safe
+        corridor_widened = p_ceil_rise if want_fine_up else p_floor_drop
 
         material_unlock = bool(
             hw_opt["to_drop"] >= float(self.cfg.corridor_unlock_min_to_drop)
@@ -1372,17 +1445,18 @@ class UnifiedStackelbergController:
         )
         if not material_unlock:
             return None
-        dream_unlocked = bool(
-            float(to_grid_new[dream_idx]) <= float(self.cfg.max_allowed_timeout_prob)
-            and float(def_new[dream_idx]) <= max(0.16, dream_def_cur - 0.10)
+        target_unlocked = bool(
+            float(to_grid_new[unlock_ref_idx]) <= float(self.cfg.max_allowed_timeout_prob)
+            and float(def_new[unlock_ref_idx]) <= max(0.16, ref_def_cur - 0.10)
         )
-        if not (dream_unlocked or p_floor_drop >= float(self.cfg.corridor_unlock_min_p_drop_bar) or hyd_def_drop >= 0.12):
+        if not (target_unlocked or corridor_widened >= float(self.cfg.corridor_unlock_min_p_drop_bar) or hyd_def_drop >= 0.12):
             return None
 
-        # Exact joint switching value: direct hydraulic+r_hw gain on u_dream PLUS learned preference gain over u_inc.
+        # Exact joint switching value: direct hydraulic+r_hw gain on target PLUS learned preference gain over u_inc.
         unlock_gain = float(max(0.0, hw_opt["direct_gain"]) + max(0.0, float(dream_score[dream_idx] - inc_dream_score)))
         hw_opt["unlock_gain"] = unlock_gain
         hw_opt["p_floor_drop"] = p_floor_drop
+        hw_opt["p_ceil_rise"] = p_ceil_rise
         hw_opt["u_dream"] = target_for_unlock
         return hw_opt
 
@@ -1433,9 +1507,13 @@ class UnifiedStackelbergController:
             if not np.any(band):
                 band = dists >= float(self.cfg.min_shot2_norm_dist)
             if np.any(band):
-                sub_idx = np.flatnonzero(band)
-                # Reward contrasting BOTH ratio AND pressure while staying in a high-prior safe corridor!
-                score = 0.45 * c_m[sub_idx] + 0.45 * np.minimum(dists[sub_idx], 0.65) + 0.50 * both_axes_sep[sub_idx]
+                # Prefer genuine 2-axis contrast (both ratio AND pressure separated) when timeout-safe
+                # candidates exist, so starting in Coarse SOUP probes above the 4.2 bar Flow-Mode boundary
+                # just as symmetrically as Fine Classic probes below 6 bar.
+                diag_band = band & (both_axes_sep >= 0.24)
+                sub_idx = np.flatnonzero(diag_band if np.any(diag_band) else band)
+                c_m_soft = np.maximum(c_m[sub_idx], -0.45)
+                score = 0.45 * c_m_soft + 0.45 * np.minimum(dists[sub_idx], 0.65) + 0.50 * both_axes_sep[sub_idx]
                 pick_local = int(sub_idx[int(np.argmax(score))])
             else:
                 pick_local = int(np.argmax(dists))

@@ -604,6 +604,89 @@ class UnifiedStackelbergTests(unittest.TestCase):
         )
         self.assertGreaterEqual(dist, 0.075, f"EUBO looped on unachievable request: p2={p2.intent}, p3={p3.intent}")
 
+    def test_bidirectional_coarse_soup_to_classic9_fine_up_unlock(self) -> None:
+        """Starting from Coarse SOUP (+0.65, Flow Mode), FULL_ADAPTIVE must probe higher P and fine up to Classic 9-Bar."""
+        fv = _load_real_fv_if_present()
+        if fv is None:
+            self.skipTest("follower_value_v10.json not present")
+        ctrl = UnifiedStackelbergController(
+            config=UnifiedStackelbergConfig(
+                mode=UnifiedControlMode.FULL_ADAPTIVE,
+                allow_dose_optimization=False,
+                step_direction=GrinderStepDirection.HIGHER_IS_COARSER,
+            ),
+            initial_grind_step=0.0,
+            initial_dose_g=18.0,
+            equipped_style_prior=BrewStylePrior.soup(),
+            follower_value=fv,
+            grinder_prior=GrinderHydraulicsPrior(beta_g_mean=0.10, beta_g_std=0.03),
+        )
+
+        def classic9_score(lg: float, r: float, p: float) -> float:
+            return -0.50 * abs(p - 9.0) - 0.80 * abs(r - 2.0) - 0.40 * abs(lg + 0.35)
+
+        obs_list: list[UnifiedShotObservation] = []
+        inc_idx = 0
+        saw_fine_up_unlock = False
+        saw_classic_high_p = False
+        saw_lock_in = False
+
+        for s in range(12):
+            prop = ctrl.suggest_next_shot(now_timestamp_s=float(s * 600))
+            # Zero-trust safety bounds & strict single-axis non-confounding on every shot!
+            self.assertGreaterEqual(prop.grind_step, -25.0)
+            self.assertLessEqual(prop.grind_step, 25.0)
+            if prop.axis == UnifiedDecisionAxis.PROFILE_INTENT:
+                self.assertEqual(prop.grind_delta_steps, 0.0)
+                self.assertEqual(prop.dose_delta_g, 0.0)
+            if s == 1:
+                # Shot 2 diagonal contrast probe must escape low-P Flow Mode (> 4.2 bar)!
+                self.assertEqual(prop.acquisition_regime, "initial_contrast_probe")
+                self.assertGreater(prop.intent.max_pressure_bar, 4.5)
+                self.assertEqual(prop.style_prior.primary_pump_mode, STYLE_MODE_ADAPTIVE)
+            if prop.axis == UnifiedDecisionAxis.HARDWARE_GRIND_DOSE and prop.triggered_corridor_unlock:
+                self.assertLess(prop.grind_delta_steps, 0.0, "Coarse SOUP -> Classic unlock must grind finer")
+                saw_fine_up_unlock = True
+            if prop.intent.max_pressure_bar >= 8.0 and prop.style_prior.primary_pump_mode == STYLE_MODE_ADAPTIVE:
+                saw_classic_high_p = True
+            if prop.acquisition_regime == "incumbent_lock_in":
+                saw_lock_in = True
+
+            lg = 0.65 + 0.10 * prop.grind_step
+            r_real = 3.0 if s == 0 else prop.intent.target_ratio
+            p_real = 2.5 if s == 0 else prop.intent.max_pressure_bar
+            fm = 1.0 if prop.style_prior.primary_pump_mode == STYLE_MODE_FLOW else 0.0
+            o = UnifiedShotObservation(
+                shot_id=f"r{s}",
+                timestamp_s=float(s * 600),
+                actual_grind_step=prop.grind_step,
+                actual_dose_g=18.0,
+                observed_log_g0=lg,
+                realized_ratio=r_real,
+                realized_peak_pressure_bar=p_real,
+                realized_flow_mode_frac=fm,
+                shot_time_s=20.0 if lg > 0.1 else 32.0,
+                timed_out=False,
+            )
+            ctrl.record_shot(o)
+            obs_list.append(o)
+            if s > 0:
+                sc_new = classic9_score(lg, r_real, p_real)
+                sc_anc = classic9_score(
+                    obs_list[inc_idx].observed_log_g0 or 0.0,
+                    obs_list[inc_idx].realized_ratio,
+                    obs_list[inc_idx].realized_peak_pressure_bar,
+                )
+                lbl = PreferenceLabel.NEW_BETTER if sc_new > sc_anc + 0.02 else PreferenceLabel.ANCHOR_BETTER
+                ctrl.record_comparison(f"r{s}", f"r{inc_idx}", lbl)
+                if lbl == PreferenceLabel.NEW_BETTER:
+                    inc_idx = s
+
+        self.assertTrue(saw_fine_up_unlock, "Expected fine-up G0-wall corridor unlock from Coarse SOUP to Classic 9-Bar")
+        self.assertTrue(saw_classic_high_p, "Expected controller to reach >= 8.0 bar Adaptive Classic corridor")
+        self.assertTrue(saw_lock_in, "Expected late incumbent lock-in on converged Classic 9-Bar target")
+        self.assertLess(obs_list[-1].observed_log_g0 or 0.0, 0.0, "Final puck permeability must fine up into Classic range")
+
 
 if __name__ == "__main__":
     unittest.main()

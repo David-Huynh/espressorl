@@ -38,6 +38,7 @@ def main() -> None:
     parser.add_argument("--horizon", type=int, default=12)
     parser.add_argument("--seed", type=int, default=23)
     parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--control-mode", type=str, default=None, choices=("adaptive", "pressure_only", "flow_only"))
     parser.add_argument("--output-stem", type=str, default="unified_stackelberg_benchmark_v1")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
@@ -84,6 +85,7 @@ def main() -> None:
         eval_contexts=eval_ctxs,
         n_bags_per_journey=args.n_bags,
         horizon=args.horizon,
+        control_mode_override=None if args.control_mode in (None, "adaptive") else args.control_mode,
         device=args.device,
         seed=args.seed,
         verbose=args.verbose,

@@ -1,8 +1,8 @@
 """6-Journey 12-Shot Closed-Loop GPU Benchmark for `UnifiedStackelbergController`.
 
 Hexagonal Architecture (Optimizers Layer):
-  - Imports ONLY `espresso_rl.domain.*`, `espresso_rl.optimizers.*`, NumPy, and PyTorch.
-  - Zero `espresso_rl.adapters.*` imports.
+  - Imports ONLY domain, optimizers, NumPy, and PyTorch.
+  - Zero adapter imports.
 
 Evaluates 3 controllers apples-to-apples inside the mass-conserving K=100 Hydraulic World Model
 (`hydraulic_world_model_k100_v3`) using the real frozen inner RL actor (`neubay_actor_v10`), real
@@ -44,6 +44,7 @@ from espresso_rl.domain.neubay_policy import (
     NeubayActorArtifact,
     PolicySafetyConfig,
     STYLE_MODE_FLOW,
+    apply_control_mode_override,
     extract_shot_physical_summary_8d_from_sequence,
 )
 from espresso_rl.domain.preference_reward import PreferenceRewardArtifact
@@ -311,6 +312,27 @@ def default_six_journeys() -> tuple[JourneySpec, ...]:
     )
 
 
+def default_seven_journeys() -> tuple[JourneySpec, ...]:
+    """Canonical 7 end-to-end 12-shot journeys adding reverse Coarse SOUP -> Classic 9-Bar."""
+    six = default_six_journeys()
+    return (
+        six[0],
+        JourneySpec(
+            journey_id="coarse_soup_to_classic9",
+            title="7. Coarse SOUP (+0.65) -> Classic 9-Bar (FULL_ADAPTIVE)",
+            control_mode=UnifiedControlMode.FULL_ADAPTIVE,
+            archetype="classic9",
+            start_log_g0=0.65,
+            equipped_style=BrewStylePrior.soup(),
+        ),
+        six[1],
+        six[2],
+        six[3],
+        six[4],
+        six[5],
+    )
+
+
 def run_unified_stackelberg_benchmark(
     *,
     world_model: VectorizedHydraulicGRUEnsemble,
@@ -324,13 +346,14 @@ def run_unified_stackelberg_benchmark(
     horizon: int = 12,
     prep_jitter_std: float = 0.06,
     bt_temperature: float = 0.30,
+    control_mode_override: str | int | None = None,
     device: str = "cuda",
     seed: int = 23,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """Run the complete 6-journey 12-shot closed-loop GPU benchmark comparing 3 controllers."""
+    """Run the complete end-to-end closed-loop GPU benchmark comparing 3 controllers."""
     dev = torch.device(device if (device != "cuda" or torch.cuda.is_available()) else "cpu")
-    specs = tuple(journeys) if journeys is not None else default_six_journeys()
+    specs = tuple(journeys) if journeys is not None else default_seven_journeys()
     n_j = len(specs)
     n_bags = int(n_bags_per_journey)
     total_bags = n_j * n_bags
@@ -459,6 +482,7 @@ def run_unified_stackelberg_benchmark(
                         step_direction=GrinderStepDirection.HIGHER_IS_COARSER,
                         max_grind_step_uncalibrated=4.0,
                         max_grind_step_calibrated=8.0,
+                        control_mode_override=control_mode_override,
                     ),
                     initial_grind_step=0.0,
                     initial_dose_g=dose_g,
@@ -491,10 +515,14 @@ def run_unified_stackelberg_benchmark(
                     next_g = 0.0
                     next_d = dose_g
                     sp_b = j_spec.equipped_style
+                    if control_mode_override is not None:
+                        sp_b = apply_control_mode_override(sp_b, control_mode_override)
                     y_hint = float(sp_b.suggested_yield_g(next_d))
 
                 elif ctrl_id == "current_system":
                     sp_b = j_spec.equipped_style
+                    if control_mode_override is not None:
+                        sp_b = apply_control_mode_override(sp_b, control_mode_override)
                     next_d = dose_g
                     y_hint = float(sp_b.suggested_yield_g(next_d))
                     if s == 0:
@@ -805,6 +833,7 @@ def run_unified_stackelberg_benchmark(
         "horizon": horizon,
         "prep_jitter_std": prep_jitter_std,
         "bt_temperature": bt_temperature,
+        "control_mode_override": control_mode_override,
         "seed": seed,
         "journeys": [j.journey_id for j in specs],
         "journey_titles": {j.journey_id: j.title for j in specs},
@@ -815,13 +844,15 @@ def run_unified_stackelberg_benchmark(
 
 def render_unified_benchmark_markdown(report: dict[str, Any]) -> str:
     """Format benchmark results into a readable Markdown report."""
+    n_j = len(report["journeys"])
+    mode_lbl = report.get("control_mode_override") or "adaptive"
     lines = [
-        "# Unified Switching-Cost Block-Coordinate Stackelberg Benchmark (6 Journeys x 12 Shots)",
+        f"# Unified Switching-Cost Block-Coordinate Stackelberg Benchmark ({n_j} Journeys x {report['horizon']} Shots)",
         "",
-        f"- **Bags per journey**: {report['n_bags_per_journey']} | **Horizon**: {report['horizon']} shots | **Initial History**: `H_0 = empty`",
+        f"- **Bags per journey**: {report['n_bags_per_journey']} | **Horizon**: {report['horizon']} shots | **Initial History**: `H_0 = empty` | **Pump Mode**: `{mode_lbl}`",
         f"- **Prep Jitter**: `sigma = {report['prep_jitter_std']:.2f}` | **BT Comparison Temp**: `tau = {report['bt_temperature']:.2f}` | **Seed**: `{report['seed']}`",
         "",
-        "## Overall Average Across All 6 Journeys",
+        f"## Overall Average Across All {n_j} Journeys",
         "",
         "| Controller | Cum-12 Mean | vs Cold | vs Current | Shots 9-12 | Best-12 | H3-v2 vs Cold | % Target (S9-12) | HW Moves/Bag | Timeout % | Safety Viols | Confounded |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
